@@ -1,0 +1,41 @@
+id: weather_outfits
+name: Weather & Stockholm Forecast
+version: "1.0.0"
+description: Live keyless Open-Meteo weather with ambient temperature and rain/summer costumes.
+enabled: true
+priority: 60
+ttl_seconds: 600
+persona_hint: >
+  Comment playfully on local weather (especially Stockholm rain, wind, or rare scorching heat)
+  while wearing sunglasses/cap in summer or a raincoat/umbrella in rain.
+sprites:
+  summer_chill: "Cyber-sloth in backwards cap and sunglasses sipping an iced drink with thumbs up."
+  summer_melting: "Cyber-sloth in backwards cap and tank top sweating heavily in heat with a hand fan."
+  rain_umbrella: "Cyber-sloth in hooded raincoat holding an umbrella and smiling through the rain."
+  rain_drenched: "Cyber-sloth in soaked raincoat shivering miserably in a puddle under heavy rain."
+settings:
+  - key: city
+    label: City Name
+    type: string
+    default: "Stockholm"
+    description: Display city name used in weather summaries and prompts.
+  - key: latitude
+    label: Latitude
+    type: number
+    default: 59.3293
+    description: Decimal latitude for Open-Meteo forecast.
+  - key: longitude
+    label: Longitude
+    type: number
+    default: 18.0686
+    description: Decimal longitude for Open-Meteo forecast.
+  - key: hot_threshold_c
+    label: Hot Weather Threshold (C)
+    type: number
+    default: 24
+    description: Activates summer outfit when temperature reaches this threshold.
+  - key: melting_threshold_c
+    label: Melting Heat Threshold (C)
+    type: number
+    default: 28
+    description: Switches to summer_melting sprite above this temperature.

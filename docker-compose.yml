@@ -1,0 +1,25 @@
+services:
+  bytesloth:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        INSTALL_PI_DEPS: "false"
+    image: bytesloth:local
+    container_name: bytesloth-dev
+    platform: linux/arm64
+    ports:
+      - "8080:8080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DISPLAY_BACKEND: mock
+      TZ: Europe/Stockholm
+    volumes:
+      - ./plugins:/app/plugins
+      - ./data:/app/data
+      - ./hub_registry:/app/hub_registry
+    restart: unless-stopped

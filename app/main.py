@@ -1,0 +1,502 @@
+"""FastAPI entrypoint for ByteSloth — Live Dashboard, Simulator & Plugin Hub."""
+
+from __future__ import annotations
+
+import logging
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from app.config import Settings, get_settings
+from app.core.service import ByteSlothService
+from app.models import (
+    AddMemoryRequest,
+    AnimationConfigRequest,
+    CustomMessageRequest,
+    ModelFetchRequest,
+    ModelMoveRequest,
+    ModelProviderCreateRequest,
+    ModelProviderUpdateRequest,
+    ModelReorderRequest,
+    PluginDateEventRequest,
+    PluginUpdateRequest,
+    PreviewRequest,
+    ProposalStatusRequest,
+    SimulateIsolationRequest,
+    SimulateReconnectionRequest,
+)
+
+WEB_DIR = Path(__file__).resolve().parent / "web"
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    service: ByteSlothService | None = None,
+    run_scheduler: bool = True,
+) -> FastAPI:
+    cfg = settings or get_settings()
+    logging.basicConfig(
+        level=getattr(logging, cfg.log_level.upper(), logging.INFO),
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+
+    sloth_service = service or ByteSlothService(cfg)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.service = sloth_service
+        await sloth_service.start(run_scheduler=run_scheduler)
+        try:
+            yield
+        finally:
+            await sloth_service.stop()
+
+    app = FastAPI(
+        title="ByteSloth",
+        description="ByteSloth v2.0 — Autonomous Soul & Priority Model Failover E-Ink Companion.",
+        version="2.0.0",
+        lifespan=lifespan,
+    )
+    app.state.service = sloth_service
+
+    if WEB_DIR.exists():
+        app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
+
+    @app.get("/", include_in_schema=False)
+    async def index() -> FileResponse:
+        return FileResponse(WEB_DIR / "index.html")
+
+    @app.get("/health")
+    async def health() -> dict[str, Any]:
+        status = app.state.service.display.get_status()
+        return {
+            "status": "ok",
+            "version": "2.0.0",
+            "backend": status.backend,
+            "total_updates": status.total_updates,
+            "plugins_loaded": len(app.state.service.plugin_manager.list_plugins()),
+            "active_brain": app.state.service.model_router.get_active_brain_info(),
+        }
+
+    # ---- Live Frame, State & Simulator ----
+
+    @app.get("/api/frame.png")
+    async def get_frame_png() -> Response:
+        png = app.state.service.get_latest_png()
+        if png is None:
+            raise HTTPException(status_code=503, detail="Frame not rendered yet.")
+        return Response(
+            content=png,
+            media_type="image/png",
+            headers={"Cache-Control": "no-store, max-age=0"},
+        )
+
+    @app.get("/api/screen/stream")
+    async def stream_screen() -> StreamingResponse:
+        """Live MJPEG stream of crisp 1-bit 250x122 PNG frames driven by the Animation Ticker."""
+
+        async def mjpeg_generator():
+            async for png_bytes in app.state.service.stream_frames():
+                header = (
+                    b"--frame\r\n"
+                    b"Content-Type: image/png\r\n"
+                    + f"Content-Length: {len(png_bytes)}\r\n\r\n".encode("ascii")
+                )
+                yield header + png_bytes + b"\r\n"
+
+        return StreamingResponse(
+            mjpeg_generator(),
+            media_type="multipart/x-mixed-replace; boundary=frame",
+            headers={
+                "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                "Pragma": "no-cache",
+            },
+        )
+
+    @app.get("/api/state")
+    async def get_state() -> dict[str, Any]:
+        return app.state.service.get_state_payload()
+
+    @app.get("/api/history")
+    async def get_history(limit: int = Query(default=20, ge=1, le=100)) -> dict[str, Any]:
+        entries = app.state.service.history.get_recent_entries(limit=limit)
+        return {"items": [e.model_dump(by_alias=True) for e in entries]}
+
+    @app.get("/api/behavior-log")
+    async def get_behavior_log_jsonl() -> Response:
+        """Serve the raw AI-native JSON Lines behavior log (`./data/behavior_log.jsonl`)."""
+        log_path = app.state.service.history.log_path
+        content = log_path.read_text(encoding="utf-8") if log_path.exists() else ""
+        return Response(
+            content=content,
+            media_type="application/x-ndjson",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/api/refresh")
+    async def force_refresh(force_full: bool = False) -> dict[str, Any]:
+        return await app.state.service.refresh(source="manual_refresh", force_full=force_full)
+
+    @app.post("/api/preview")
+    async def preview_sprite(req: PreviewRequest) -> dict[str, Any]:
+        try:
+            return await app.state.service.preview_sprite(
+                plugin_id=req.plugin_id,
+                emotion=req.emotion,
+                caption=req.caption,
+                is_sleep=req.is_sleep,
+            )
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/say")
+    async def custom_message(req: CustomMessageRequest) -> dict[str, Any]:
+        return await app.state.service.say_custom(
+            caption=req.caption,
+            plugin_id=req.plugin_id,
+            emotion=req.emotion,
+        )
+
+    @app.post("/api/simulate/{scenario_id}")
+    async def simulate_scenario(scenario_id: str) -> dict[str, Any]:
+        try:
+            return await app.state.service.run_scenario(scenario_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/animation")
+    async def get_animation() -> dict[str, Any]:
+        return app.state.service.get_animation_status()
+
+    @app.post("/api/animation")
+    async def configure_animation(req: AnimationConfigRequest) -> dict[str, Any]:
+        return await app.state.service.configure_animation(
+            enabled=req.enabled,
+            interval_seconds=req.interval_seconds,
+            cadence_mode=req.cadence_mode,
+        )
+
+    # ---- Plugin Manager & Local Hub Registry ----
+
+    @app.get("/api/plugins")
+    async def list_plugins() -> dict[str, Any]:
+        svc: ByteSlothService = app.state.service
+        active_pid = svc._current_frame.plugin_id if svc._current_frame else None
+        return {
+            "plugins": [
+                svc.plugin_manager.serialize_plugin(lp, active_plugin_id=active_pid)
+                for lp in svc.plugin_manager.list_plugins()
+            ]
+        }
+
+    @app.patch("/api/plugins/{plugin_id}")
+    async def update_plugin(plugin_id: str, req: PluginUpdateRequest) -> dict[str, Any]:
+        svc: ByteSlothService = app.state.service
+        try:
+            lp = svc.plugin_manager.update_plugin(
+                plugin_id, enabled=req.enabled, new_settings=req.settings
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        active_pid = svc._current_frame.plugin_id if svc._current_frame else None
+        return {"plugin": svc.plugin_manager.serialize_plugin(lp, active_plugin_id=active_pid)}
+
+    @app.post("/api/plugins/{plugin_id}/test")
+    async def test_plugin(plugin_id: str) -> dict[str, Any]:
+        try:
+            return await app.state.service.test_plugin_now(plugin_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/plugins/{plugin_id}/events")
+    async def add_plugin_date_event(
+        plugin_id: str, req: PluginDateEventRequest
+    ) -> dict[str, Any]:
+        try:
+            return await app.state.service.add_plugin_date_event(
+                plugin_id=plugin_id,
+                setting_key=req.setting_key,
+                date_str=req.date,
+                description=req.description,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/plugins/{plugin_id}/events/{event_id}")
+    async def delete_plugin_date_event(
+        plugin_id: str, event_id: str, setting_key: str = Query(default="events")
+    ) -> dict[str, Any]:
+        try:
+            return await app.state.service.delete_plugin_date_event(
+                plugin_id=plugin_id,
+                setting_key=setting_key,
+                event_id=event_id,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/plugins/reload")
+    async def reload_plugins() -> dict[str, Any]:
+        ids = await app.state.service.hot_reload_plugins()
+        return {"reloaded": ids}
+
+    @app.get("/api/hub")
+    async def list_hub() -> dict[str, Any]:
+        return {"packages": app.state.service.plugin_manager.list_hub_catalog()}
+
+    @app.post("/api/hub/install/{plugin_id}")
+    async def install_hub_plugin(plugin_id: str) -> dict[str, Any]:
+        svc: ByteSlothService = app.state.service
+        try:
+            lp = svc.plugin_manager.install_from_hub(plugin_id)
+            svc.renderer.clear_cache()
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "installed": lp.manifest.id,
+            "plugin": svc.plugin_manager.serialize_plugin(lp),
+        }
+
+    @app.post("/api/hub/upload")
+    async def upload_plugin_zip(file: UploadFile = File(...)) -> dict[str, Any]:
+        svc: ByteSlothService = app.state.service
+        if not (file.filename or "").lower().endswith(".zip"):
+            raise HTTPException(status_code=400, detail="Please upload a .zip plugin archive.")
+        data = await file.read()
+        if len(data) > 10 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Plugin archive exceeds 10 MB limit.")
+        try:
+            lp = svc.plugin_manager.install_from_zip_bytes(data)
+            svc.renderer.clear_cache()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "installed": lp.manifest.id,
+            "plugin": svc.plugin_manager.serialize_plugin(lp),
+        }
+
+    # ---- Remote GitHub Plugin Registry (`./data/config/registry_sources.json`) ----
+
+    @app.get("/api/registry")
+    async def get_remote_registry() -> dict[str, Any]:
+        return app.state.service.registry.get_registry_payload()
+
+    @app.post("/api/registry/check")
+    async def check_remote_registry() -> dict[str, Any]:
+        return await app.state.service.registry.check_for_updates()
+
+    @app.post("/api/registry/install/{plugin_id}")
+    async def install_remote_registry_plugin(plugin_id: str) -> dict[str, Any]:
+        svc: ByteSlothService = app.state.service
+        try:
+            lp, entry = await svc.registry.install_plugin(plugin_id)
+            svc.renderer.clear_cache()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Failed to download plugin '{plugin_id}': {type(exc).__name__}: {exc}",
+            ) from exc
+        active_pid = svc._current_frame.plugin_id if svc._current_frame else None
+        return {
+            "installed": lp.manifest.id,
+            "version": lp.manifest.version,
+            "plugin": svc.plugin_manager.serialize_plugin(lp, active_plugin_id=active_pid),
+            "registry_entry": entry.model_dump(),
+            "registry": svc.registry.get_registry_payload(),
+        }
+
+    # ---- Character Progression & Daily Evolution Proposals (`agy` CLI) ----
+
+    @app.get("/api/evolution")
+    async def get_evolution() -> dict[str, Any]:
+        return app.state.service.get_evolution_payload()
+
+    @app.get("/api/evolution/snapshot-sheet.png")
+    async def get_evolution_snapshot_sheet() -> Response:
+        svc: ByteSlothService = app.state.service
+        from datetime import datetime as _dt
+
+        day_key = _dt.now(svc.plugin_manager._tz).date().isoformat()
+        sheet_png, _ = svc.evolution.sampler.build_contact_sheet_png(day_key)
+        if sheet_png is None:
+            raise HTTPException(status_code=404, detail="No daily screen snapshots captured yet.")
+        return Response(
+            content=sheet_png,
+            media_type="image/png",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/api/evolution/propose")
+    async def trigger_evolution_proposal() -> dict[str, Any]:
+        proposal = await app.state.service.generate_evolution_proposal()
+        return {"proposal": proposal}
+
+    @app.patch("/api/evolution/proposals/{proposal_id}")
+    async def update_evolution_proposal(
+        proposal_id: str, req: ProposalStatusRequest
+    ) -> dict[str, Any]:
+        try:
+            updated = app.state.service.evolution.update_status(proposal_id, req.status)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"proposal": updated.model_dump()}
+
+    # ---- v2.0 Priority Model Chain Manager (`./data/models_chain.json`) ----
+
+    @app.get("/api/models")
+    async def list_models() -> dict[str, Any]:
+        return app.state.service.model_router.get_chain_payload()
+
+    @app.post("/api/models")
+    async def create_model_provider(req: ModelProviderCreateRequest) -> dict[str, Any]:
+        router = app.state.service.model_router
+        try:
+            prov = router.add_provider(req)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "provider": router.serialize_provider(prov),
+            "chain": router.get_chain_payload(),
+        }
+
+    @app.post("/api/models/fetch")
+    async def fetch_provider_models(req: ModelFetchRequest) -> dict[str, Any]:
+        router = app.state.service.model_router
+        try:
+            models = await router.fetch_available_models(
+                provider_type=req.provider_type,
+                base_url=req.base_url,
+                api_key=req.api_key,
+                provider_id=req.provider_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Could not fetch models from endpoint: {type(exc).__name__}: {exc}",
+            ) from exc
+        return {"models": models}
+
+    @app.post("/api/models/reorder")
+    async def reorder_model_providers(req: ModelReorderRequest) -> dict[str, Any]:
+        router = app.state.service.model_router
+        router.reorder_providers(req.ordered_ids)
+        return {"chain": router.get_chain_payload()}
+
+    @app.patch("/api/models/{provider_id}")
+    async def update_model_provider(
+        provider_id: str, req: ModelProviderUpdateRequest
+    ) -> dict[str, Any]:
+        router = app.state.service.model_router
+        try:
+            prov = router.update_provider(provider_id, req)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "provider": router.serialize_provider(prov),
+            "chain": router.get_chain_payload(),
+        }
+
+    @app.delete("/api/models/{provider_id}")
+    async def delete_model_provider(provider_id: str) -> dict[str, Any]:
+        router = app.state.service.model_router
+        try:
+            router.delete_provider(provider_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"deleted": provider_id, "chain": router.get_chain_payload()}
+
+    @app.post("/api/models/{provider_id}/move")
+    async def move_model_provider(provider_id: str, req: ModelMoveRequest) -> dict[str, Any]:
+        router = app.state.service.model_router
+        try:
+            router.move_provider(provider_id, req.direction)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"chain": router.get_chain_payload()}
+
+    @app.post("/api/models/{provider_id}/ping")
+    async def ping_model_provider(provider_id: str) -> dict[str, Any]:
+        router = app.state.service.model_router
+        try:
+            res = await router.ping_provider(provider_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {**res, "chain": router.get_chain_payload()}
+
+    # ---- v2.0 Living Soul & Memory Engine (`./data/soul/`) ----
+
+    @app.get("/api/soul")
+    async def get_soul() -> dict[str, Any]:
+        return app.state.service.soul.get_soul_payload()
+
+    @app.get("/api/soul/episodic-log")
+    async def get_soul_episodic_jsonl() -> Response:
+        path = app.state.service.soul.episodic_path
+        content = path.read_text(encoding="utf-8") if path.exists() else ""
+        return Response(
+            content=content,
+            media_type="application/x-ndjson",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/api/soul/memories")
+    async def add_soul_memory(req: AddMemoryRequest) -> dict[str, Any]:
+        mem = app.state.service.soul.add_memory(
+            req.text, category=req.category, source="user", provider_imprint="Manual Entry"
+        )
+        return {"memory": mem.model_dump(), "soul": app.state.service.soul.get_soul_payload()}
+
+    @app.delete("/api/soul/memories/{memory_id}")
+    async def delete_soul_memory(memory_id: str) -> dict[str, Any]:
+        try:
+            app.state.service.soul.delete_memory(memory_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"deleted": memory_id, "soul": app.state.service.soul.get_soul_payload()}
+
+    @app.post("/api/soul/reset")
+    async def reset_soul() -> dict[str, Any]:
+        return await app.state.service.reset_soul()
+
+    @app.post("/api/soul/reflect")
+    async def trigger_soul_reflection() -> dict[str, Any]:
+        return await app.state.service.trigger_soul_reflection()
+
+    @app.post("/api/soul/simulate-isolation")
+    async def simulate_isolation(req: SimulateIsolationRequest | None = None) -> dict[str, Any]:
+        body = req or SimulateIsolationRequest()
+        return await app.state.service.simulate_isolation(
+            offline_minutes=body.offline_minutes,
+            cabin_fever=body.cabin_fever,
+        )
+
+    @app.post("/api/soul/simulate-reconnection")
+    async def simulate_reconnection(
+        req: SimulateReconnectionRequest | None = None,
+    ) -> dict[str, Any]:
+        body = req or SimulateReconnectionRequest()
+        return await app.state.service.simulate_reconnection(
+            offline_minutes=body.offline_minutes,
+        )
+
+    return app
+
+
+app = create_app()

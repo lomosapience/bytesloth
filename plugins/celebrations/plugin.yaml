@@ -1,0 +1,27 @@
+id: celebrations
+name: Birthdays & Special Dates
+version: "1.1.0"
+description: Generic birthdays, anniversaries, and custom recurring dates managed from the Admin Dashboard with AI face suggestions and winter holiday mode.
+enabled: true
+priority: 98
+ttl_seconds: 900
+persona_hint: >
+  Festive, warm, and charming cyber-sloth celebrating personal milestones configured by
+  the user: party hats and cakes for birthdays, formal tuxedo and roses for romantic or
+  VIP occasions, and cozy Santa vibes for winter holidays and New Year.
+sprites:
+  birthday_party: "Close-up cyber-sloth in party hat blowing a noisemaker amid confetti with party HUD on visor."
+  birthday_cake: "Close-up cyber-sloth smiling brightly holding a lit birthday cake with cake HUD on visor."
+  wife_birthday: "Close-up cyber-sloth dressed sharply in a tuxedo and bow tie holding a bouquet of roses with heart HUD."
+  new_year_santa: "Close-up cyber-sloth in Santa hat and coat waving amid snowflakes with snowflake HUD on visor."
+settings:
+  - key: events
+    label: Birthdays & Special Dates
+    type: date_events
+    default: []
+    description: Add any date and description — AI picks the best matching face or opens an Evolution Proposal for a custom portrait.
+  - key: celebrate_winter_holidays
+    label: Enable Christmas & New Year Santa Mode (Dec 24-Jan 1)
+    type: boolean
+    default: true
+    description: Switches to festive Santa sloth during winter holidays and New Year.

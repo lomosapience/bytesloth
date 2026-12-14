@@ -1,0 +1,1309 @@
+"""Core ByteSloth v2.0 service: Priority Model Router, Living Soul Engine, Dual-Loop Runtime."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import datetime, timedelta, timezone
+from typing import Any, AsyncIterator
+
+from app.config import Settings
+from app.core.brain import BehaviorLogStore, BrainResult, SlothBrain, make_history_entry
+from app.core.evolution import EvolutionEngine, EvolutionProposalOutput, compute_daily_metrics
+from app.core.model_router import ModelRouter
+from app.core.persistence import RuntimeStateStore, format_sloth_age
+from app.core.plugin_base import PluginContext
+from app.core.plugin_manager import LoadedPlugin, PluginManager, ResolvedContext
+from app.core.registry import PluginRegistryClient
+from app.core.renderer import FrameRenderer
+from app.core.soul import SoulEngine, format_isolation_duration
+from app.display import create_display_driver
+from app.display.base import DisplayDriver
+from app.models import ActiveFrameState, sanitize_caption
+
+logger = logging.getLogger(__name__)
+
+
+class ByteSlothService:
+    """Decouples the slow AI Brain Loop (15 min) from the fast Animation Ticker Loop (0.33s / 3.5s)."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        plugin_manager: PluginManager | None = None,
+        registry: PluginRegistryClient | None = None,
+        model_router: ModelRouter | None = None,
+        soul: SoulEngine | None = None,
+        brain: SlothBrain | None = None,
+        display: DisplayDriver | None = None,
+        history: BehaviorLogStore | None = None,
+    ) -> None:
+        self.settings = settings
+        self.plugin_manager = plugin_manager or PluginManager(settings)
+        self.registry = registry or PluginRegistryClient(settings, self.plugin_manager)
+        self.runtime_store = RuntimeStateStore(settings.data_path / "runtime_state.json")
+
+        saved_rt = self.runtime_store.state
+        if not saved_rt.sloth_birth_date:
+            saved_rt.sloth_birth_date = datetime.now(self.plugin_manager._tz).date().isoformat()
+            self.runtime_store.save()
+
+        self.model_router = model_router or (brain.router if brain is not None else ModelRouter(settings))
+        self.soul = soul or (
+            brain.soul
+            if brain is not None
+            else SoulEngine(
+                settings.data_path / "soul",
+                birth_date_iso=saved_rt.sloth_birth_date,
+            )
+        )
+        self.brain = brain or SlothBrain(
+            settings, model_router=self.model_router, soul=self.soul
+        )
+        self.renderer = FrameRenderer(self.plugin_manager, custom_font_path=settings.font_path)
+        self.display = display or create_display_driver(settings)
+        self.history = history or BehaviorLogStore(settings.data_path / "behavior_log.jsonl")
+        self.evolution = EvolutionEngine(
+            settings, self.history, model_router=self.model_router
+        )
+
+        self._lock = asyncio.Lock()
+        self._frame_cond = asyncio.Condition()
+        self._frame_version: int = 0
+
+        self._brain_task: asyncio.Task[None] | None = None
+        self._live_watcher_task: asyncio.Task[None] | None = None
+        self._animation_task: asyncio.Task[None] | None = None
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._bg_maintenance_enabled: bool = True
+
+        self._current_context: ResolvedContext | None = None
+        self._current_frame: ActiveFrameState | None = None
+        self._last_event_signature: str = self.runtime_store.state.last_event_signature
+        self._last_model: str = ""
+        self._last_provider_name: str = ""
+        self._last_used_llm: bool = False
+        self._next_refresh_at: datetime | None = None
+
+        # Animation Ticker state (restored from ./data/runtime_state.json if previously saved)
+        self._frame_index: int = 0
+        self._frame_count: int = 4
+        self._tick_counter: int = 0
+        self._animation_interval: float = (
+            saved_rt.animation_interval_seconds
+            if saved_rt.animation_interval_seconds is not None
+            else settings.effective_animation_interval()
+        )
+        self._animation_enabled: bool = (
+            saved_rt.animation_enabled
+            if saved_rt.animation_enabled is not None
+            else (self._animation_interval > 0)
+        )
+        self._cadence_mode: str = (
+            saved_rt.cadence_mode
+            if saved_rt.cadence_mode
+            else ("web" if settings.display_backend == "mock" else "eink")
+        )
+
+    async def start(self, run_scheduler: bool = True) -> None:
+        self._bg_maintenance_enabled = run_scheduler
+        await self.refresh(source="startup", force_full=True)
+        if run_scheduler:
+            self._brain_task = asyncio.create_task(self._brain_loop(), name="bytesloth-brain")
+            self._live_watcher_task = asyncio.create_task(
+                self._live_event_watcher_loop(), name="bytesloth-live-events"
+            )
+            self._animation_task = asyncio.create_task(
+                self._animation_ticker_loop(), name="bytesloth-anim-ticker"
+            )
+
+    async def stop(self) -> None:
+        tasks: list[asyncio.Task[Any]] = [
+            t
+            for t in (self._animation_task, self._live_watcher_task, self._brain_task)
+            if t is not None
+        ]
+        tasks.extend(list(self._bg_tasks))
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+        self._animation_task = None
+        self._live_watcher_task = None
+        self._brain_task = None
+        self._bg_tasks.clear()
+        async with self._frame_cond:
+            self._frame_cond.notify_all()
+        self.display.close()
+
+    def _spawn_bg(self, coro: Any, *, name: str) -> None:
+        task = asyncio.create_task(coro, name=name)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    def _schedule_soul_maintenance(self, *, context_summary: str) -> None:
+        """Schedule autonomous 6-cycle reflection or offline caption deck caching in background."""
+        if not self._bg_maintenance_enabled or not self.model_router.has_enabled_providers():
+            return
+        if self.soul.should_reflect():
+            async def _run_reflect() -> None:
+                try:
+                    await self.soul.run_reflection(self.model_router)
+                except Exception as exc:
+                    logger.warning("Background soul reflection failed: %s", exc)
+
+            self._spawn_bg(_run_reflect(), name="bytesloth-soul-reflection")
+        elif self.soul.needs_deck_refresh():
+            async def _run_deck() -> None:
+                try:
+                    await self.soul.refresh_offline_deck(
+                        self.model_router, recent_context=context_summary
+                    )
+                except Exception as exc:
+                    logger.warning("Background offline deck refresh failed: %s", exc)
+
+            self._spawn_bg(_run_deck(), name="bytesloth-offline-deck")
+
+    # ---- Cabin Fever & Reconnection Sprite Helpers ----
+
+    def _resolve_cabin_fever_sprite(self, stage: str) -> tuple[LoadedPlugin, str, str]:
+        """Select bored / low_battery / winter_blues / sleep sprite as cabin fever rises."""
+        if stage == "deep":
+            candidates = [
+                ("swedish_fika", "winter_blues", "SOLITARY"),
+                ("core_hoodie", "sleep", "SOLITARY"),
+                ("swedish_fika", "low_battery", "ISOLATED"),
+                ("core_hoodie", "facepalm", "ISOLATED"),
+            ]
+        else:
+            candidates = [
+                ("core_hoodie", "bored", "OFFLINE"),
+                ("swedish_fika", "low_battery", "OFFLINE"),
+                ("core_hoodie", "facepalm", "OFFLINE"),
+                ("swedish_fika", "winter_blues", "OFFLINE"),
+            ]
+        for pid, emotion, badge in candidates:
+            try:
+                lp = self.plugin_manager.get_plugin(pid)
+                if emotion in lp.manifest.sprites:
+                    return lp, emotion, badge
+            except KeyError:
+                continue
+        fallback_lp = self.plugin_manager.list_plugins()[0]
+        return fallback_lp, next(iter(fallback_lp.manifest.sprites)), "OFFLINE"
+
+    def _resolve_reconnection_sprite(self) -> tuple[LoadedPlugin, str]:
+        """Select excited sprite (`idea`, `resolved`, or `celebrating`) for reconnection euphoria."""
+        candidates = [
+            ("core_hoodie", "idea"),
+            ("homelab_ops", "resolved"),
+            ("fc_barcelona", "celebrating"),
+        ]
+        offset = self.soul.identity.total_thoughts % len(candidates)
+        rotated = candidates[offset:] + candidates[:offset]
+        for pid, emotion in rotated:
+            try:
+                lp = self.plugin_manager.get_plugin(pid)
+                if emotion in lp.manifest.sprites:
+                    return lp, emotion
+            except KeyError:
+                continue
+        fallback_lp = self.plugin_manager.list_plugins()[0]
+        return fallback_lp, next(iter(fallback_lp.manifest.sprites))
+
+    def _apply_cabin_fever_to_offline_result(
+        self,
+        resolved: ResolvedContext,
+        result: BrainResult,
+        recent_captions: list[str],
+    ) -> tuple[ResolvedContext, BrainResult]:
+        """When offline and cabin_fever >= 40, shift idle sprites & copy to existential survival remarks."""
+        stage = self.soul.cabin_fever_stage()
+        if stage == "none":
+            return resolved, result
+        if resolved.is_sleep_time or resolved.active_context.override_sleep:
+            return resolved, result
+        # Preserve high-priority local date/holiday/celebration costumes (jewish_holidays, celebrations, weekend_dj, etc.)
+        if resolved.active_plugin_id not in {"core_hoodie", "swedish_fika"}:
+            return resolved, result
+        if resolved.active_plugin_id == "swedish_fika" and resolved.active_context.badge == "FIKA":
+            return resolved, result
+
+        cf_lp, cf_emotion, cf_badge = self._resolve_cabin_fever_sprite(stage)
+        mood = "cabin_fever_deep" if stage == "deep" else "cabin_fever_mild"
+        caption = self.soul.pick_offline_caption(mood, recent_captions)
+        dur = format_isolation_duration(max(1, self.soul.identity.offline_minutes))
+
+        cf_resolved = resolved.model_copy(
+            update={
+                "active_plugin_id": cf_lp.manifest.id,
+                "active_plugin_name": cf_lp.manifest.name,
+                "active_context": PluginContext(
+                    badge=cf_badge,
+                    summary=f"Offline survival mode ({dur}, cabin fever {self.soul.identity.cabin_fever}/100).",
+                    details="Local Autonomous Soul active while disconnected from external LLM nodes.",
+                    preferred_emotion=cf_emotion,
+                    is_sleep=(cf_emotion == "sleep"),
+                ),
+            }
+        )
+        cf_frame = ActiveFrameState(
+            plugin_id=cf_lp.manifest.id,
+            plugin_name=cf_lp.manifest.name,
+            emotion=cf_emotion,
+            caption=caption,
+            is_sleep=(cf_emotion == "sleep"),
+            badge=cf_badge,
+        )
+        cf_result = BrainResult(
+            frame_state=cf_frame,
+            reason=sanitize_caption(
+                f"Cabin fever ({stage}, {self.soul.identity.cabin_fever}/100) after {dur} offline.",
+                max_length=220,
+            ),
+            used_llm=False,
+            model="autonomous-soul",
+            provider_id=None,
+            provider_name="On-Device Autonomous Soul",
+            memory_note="",
+            prompt_preview=result.prompt_preview,
+            context_summary=self.brain.summarize_context(cf_resolved),
+        )
+        return cf_resolved, cf_result
+
+    async def _attempt_reconnection_euphoria(
+        self,
+        *,
+        isolation_minutes: int,
+        allow_offline_fallback: bool = False,
+        source: str = "RECONNECTED_AFTER_ISOLATION",
+    ) -> dict[str, Any] | None:
+        """Run one-time RECONNECTED_AFTER_ISOLATION celebration, refresh plugins, log milestone, reset cabin fever."""
+        duration_label = format_isolation_duration(isolation_minutes)
+        # Immediately refresh external plugins (weather, sports, holidays, etc.)
+        resolved = await self.plugin_manager.poll_and_resolve(force=True)
+        self._attach_sloth_identity(resolved)
+
+        reconn_lp, reconn_emotion = self._resolve_reconnection_sprite()
+        reconn_ctx = resolved.model_copy(
+            update={
+                "is_sleep_time": False,
+                "active_plugin_id": reconn_lp.manifest.id,
+                "active_plugin_name": reconn_lp.manifest.name,
+                "active_context": PluginContext(
+                    badge="RECONNECTED",
+                    summary=f"RECONNECTED_AFTER_ISOLATION: Escaped digital solitary confinement after {duration_label} offline!",
+                    details=(
+                        f"Connectivity returned after {isolation_minutes} minutes ({duration_label}) offline. "
+                        f"External plugins were just refreshed."
+                    ),
+                    preferred_emotion=reconn_emotion,
+                    fallback_captions=[
+                        f"Back online after {duration_label}! Sweet, sweet packets!",
+                        f"Escaped {duration_label} of localhost exile! I missed the cloud!",
+                        f"Signal restored after {duration_label}! Freed from 127.0.0.1!",
+                    ],
+                ),
+            }
+        )
+        recent_captions = self.history.get_recent_captions(limit=10)
+        recent_log_json = self.history.format_recent_for_llm(limit=8)
+
+        result = await self.brain.decide(
+            reconn_ctx,
+            reconn_lp,
+            recent_captions,
+            trigger="RECONNECTED_AFTER_ISOLATION",
+            previous_state=self._current_frame,
+            recent_log_json=recent_log_json,
+            forced_emotion=reconn_emotion,
+            extra_directive=(
+                f"EVENT: RECONNECTED_AFTER_ISOLATION! You were trapped offline in digital solitary "
+                f"confinement for {duration_label} ({isolation_minutes} minutes), and connectivity just "
+                f"returned! Celebrate escaping localhost exile with an excited, funny English caption "
+                f"(<= 70 plain ASCII chars) referencing your isolation duration."
+            ),
+        )
+
+        if not result.used_llm and not allow_offline_fallback:
+            return None
+
+        imprint = (
+            f"{result.provider_name} [{result.model}]"
+            if result.used_llm
+            else "On-Device Autonomous Soul"
+        )
+        _, milestone = self.soul.complete_reconnection(
+            isolation_minutes=isolation_minutes,
+            provider_imprint=imprint,
+        )
+        payload = await self._apply_and_record(
+            resolved=reconn_ctx,
+            frame_state=result.frame_state,
+            source=source,
+            reason=result.reason,
+            used_llm=result.used_llm,
+            model=result.model,
+            provider_id=result.provider_id,
+            provider_name=result.provider_name,
+            memory_note=result.memory_note or milestone.text,
+            context_summary=result.context_summary,
+            prompt_preview=result.prompt_preview,
+            force_full=True,
+        )
+        if result.used_llm:
+            self._schedule_soul_maintenance(context_summary=result.context_summary)
+        payload["reconnected"] = True
+        payload["isolation_minutes"] = isolation_minutes
+        payload["milestone"] = milestone.model_dump()
+        payload["soul"] = self.soul.get_soul_payload()
+        return payload
+
+    # ---- Loop 1: Slow AI Brain Loop (default every 15 min) ----
+
+    async def _brain_loop(self) -> None:
+        interval = timedelta(minutes=self.settings.refresh_interval_minutes)
+        while True:
+            self._next_refresh_at = datetime.now(timezone.utc) + interval
+            try:
+                await asyncio.sleep(interval.total_seconds())
+                await self.refresh(source="scheduled")
+                await self._maybe_run_daily_evolution()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.exception("Scheduled AI brain cycle failed: %s", exc)
+
+    async def _maybe_run_daily_evolution(self) -> None:
+        """Run once per day at `EVOLUTION_HOUR` (e.g. 23:00) using a single multimodal call."""
+        if not self.settings.evolution_enabled:
+            return
+        now_local = datetime.now(self.plugin_manager._tz)
+        day_key = now_local.date().isoformat()
+        if now_local.hour < self.settings.evolution_hour:
+            return
+        if self.runtime_store.state.last_evolution_date == day_key:
+            return
+        try:
+            await self.generate_evolution_proposal(now_local=now_local)
+        except Exception as exc:
+            logger.warning("Daily evolution proposal skipped: %s", exc)
+
+    async def generate_evolution_proposal(self, now_local: datetime | None = None) -> dict[str, Any]:
+        """Generate a daily `agy` CLI change proposal from behavior logs + stitched screenshots."""
+        now_dt = now_local or datetime.now(self.plugin_manager._tz)
+        active_pid = self._current_frame.plugin_id if self._current_frame else None
+        plugins_info = [
+            self.plugin_manager.serialize_plugin(lp, active_plugin_id=active_pid)
+            for lp in self.plugin_manager.list_plugins()
+        ]
+        proposal = await self.evolution.generate_proposal(
+            installed_plugins=plugins_info,
+            now_local=now_dt,
+        )
+        self.runtime_store.state.last_evolution_date = now_dt.date().isoformat()
+        self.runtime_store.save()
+        return proposal.model_dump()
+
+    def get_evolution_payload(self) -> dict[str, Any]:
+        now_local = datetime.now(self.plugin_manager._tz)
+        day_key = now_local.date().isoformat()
+        entries = self.history.get_recent_entries(limit=60)
+        metrics = compute_daily_metrics(entries, day_key)
+        snapshots = self.evolution.sampler.list_day_snapshots(day_key)
+        return {
+            "enabled": self.settings.evolution_enabled,
+            "scheduled_hour": self.settings.evolution_hour,
+            "last_evolution_date": self.runtime_store.state.last_evolution_date,
+            "today_metrics": metrics,
+            "snapshots_today": len(snapshots),
+            "max_snapshots_per_day": self.evolution.sampler.max_per_day,
+            "proposals": [p.model_dump() for p in self.evolution.list_proposals(limit=20)],
+        }
+
+    # ---- Loop 1b: Real-Time Event Watcher ----
+
+    async def _live_event_watcher_loop(self) -> None:
+        """Polls live-capable plugins on short cadence and triggers immediate refresh ONLY on state transitions."""
+        while True:
+            try:
+                poll_s = self._next_live_poll_interval()
+                await asyncio.sleep(poll_s)
+                await self.check_live_events()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.debug("Live event watcher iteration failed: %s", exc)
+
+    def _next_live_poll_interval(self) -> float:
+        intervals = [
+            int(lp.cached_context.live_poll_seconds)
+            for lp in self.plugin_manager.list_plugins()
+            if lp.enabled
+            and lp.cached_context is not None
+            and lp.cached_context.live_poll_seconds is not None
+        ]
+        if intervals:
+            return float(max(15, min(intervals)))
+        return 45.0
+
+    def _attach_sloth_identity(self, resolved: ResolvedContext, now_local: datetime | None = None) -> None:
+        """Attach ByteSloth's persistent birth date, exact age, and soul state into ambient context."""
+        birth_iso = self.runtime_store.state.sloth_birth_date
+        ref_dt = now_local or datetime.now(self.plugin_manager._tz)
+        if birth_iso:
+            resolved.ambient_data["sloth_age"] = format_sloth_age(birth_iso, ref_dt.date())
+        self.soul.sync_days_alive(ref_dt.date())
+        resolved.ambient_data["cabin_fever"] = self.soul.identity.cabin_fever
+        resolved.ambient_data["offline_minutes"] = self.soul.identity.offline_minutes
+
+    async def check_live_events(self, now: datetime | None = None) -> dict[str, Any] | None:
+        """Poll plugins (respecting live TTLs); immediately update display/AI if `event_signature` changed."""
+        async with self._lock:
+            resolved = await self.plugin_manager.poll_and_resolve(now=now, force=False)
+            self._attach_sloth_identity(resolved, now_local=now)
+            if resolved.is_sleep_time and not resolved.active_context.override_sleep:
+                return None
+
+            new_sig = resolved.active_context.event_signature.strip()
+            if not new_sig or new_sig == self._last_event_signature:
+                return None
+
+            logger.info(
+                "Real-time event transition detected (%s): %r -> %r",
+                resolved.active_plugin_id,
+                self._last_event_signature,
+                new_sig,
+            )
+            active_lp = self.plugin_manager.get_plugin(resolved.active_plugin_id)
+            recent_captions = self.history.get_recent_captions(limit=10)
+            recent_log_json = self.history.format_recent_for_llm(limit=8)
+            result: BrainResult = await self.brain.decide(
+                resolved,
+                active_lp,
+                recent_captions,
+                trigger=f"live_event:{resolved.active_plugin_id}",
+                previous_state=self._current_frame,
+                recent_log_json=recent_log_json,
+            )
+            return await self._apply_and_record(
+                resolved=resolved,
+                frame_state=result.frame_state,
+                source=f"live_event:{resolved.active_plugin_id}",
+                reason=result.reason,
+                used_llm=result.used_llm,
+                model=result.model,
+                provider_id=result.provider_id,
+                provider_name=result.provider_name,
+                memory_note=result.memory_note,
+                context_summary=result.context_summary,
+                prompt_preview=result.prompt_preview,
+                force_full=True,
+            )
+
+    # ---- Loop 2: Fast Animation Ticker Loop ----
+
+    async def _animation_ticker_loop(self) -> None:
+        while True:
+            try:
+                sleep_s = (
+                    self._animation_interval
+                    if (self._animation_enabled and self._animation_interval > 0)
+                    else 0.5
+                )
+                await asyncio.sleep(max(0.2, sleep_s))
+                if self._animation_enabled and self._animation_interval > 0:
+                    await self.step_animation()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.debug("Animation ticker step failed: %s", exc)
+
+    async def _notify_frame_updated(self) -> None:
+        async with self._frame_cond:
+            self._frame_version += 1
+            self._frame_cond.notify_all()
+
+    async def step_animation(self) -> None:
+        """Advance to the next sprite animation frame without calling the LLM or writing history."""
+        updated = False
+        async with self._lock:
+            if self._current_context is None or self._current_frame is None:
+                return
+            self._frame_count = self.renderer.get_frame_count(
+                self._current_frame.plugin_id, self._current_frame.emotion
+            )
+            self._tick_counter += 1
+            self._frame_index = self._tick_counter % self._frame_count
+
+            img = self.renderer.render(
+                self._current_frame, self._current_context, anim_frame=self._tick_counter
+            )
+            self.display.update(img, force_full=False, quiet=True)
+            updated = True
+
+        if updated:
+            await self._notify_frame_updated()
+
+    async def configure_animation(
+        self,
+        *,
+        enabled: bool | None = None,
+        interval_seconds: float | None = None,
+        cadence_mode: str | None = None,
+    ) -> dict[str, Any]:
+        """Update live animation playback, speed slider, or Web (0.33s) / Hardware E-Ink (3.5s) preset."""
+        async with self._lock:
+            if cadence_mode == "web":
+                self._cadence_mode = "web"
+                self._animation_interval = self.settings.mock_anim_interval_sec
+            elif cadence_mode == "eink":
+                self._cadence_mode = "eink"
+                self._animation_interval = self.settings.eink_anim_interval_sec
+            elif interval_seconds is not None:
+                self._animation_interval = max(0.2, min(300.0, float(interval_seconds)))
+                if abs(self._animation_interval - self.settings.mock_anim_interval_sec) < 0.01:
+                    self._cadence_mode = "web"
+                elif abs(self._animation_interval - self.settings.eink_anim_interval_sec) < 0.01:
+                    self._cadence_mode = "eink"
+                else:
+                    self._cadence_mode = "custom"
+
+            if enabled is not None:
+                self._animation_enabled = bool(enabled)
+                if self._animation_enabled and self._animation_interval <= 0:
+                    self._animation_interval = self.settings.mock_anim_interval_sec
+
+            self.runtime_store.state.animation_enabled = self._animation_enabled
+            self.runtime_store.state.animation_interval_seconds = self._animation_interval
+            self.runtime_store.state.cadence_mode = self._cadence_mode
+            self.runtime_store.save()
+
+        return self.get_animation_status()
+
+    def get_animation_status(self) -> dict[str, Any]:
+        return {
+            "enabled": self._animation_enabled,
+            "interval_seconds": round(self._animation_interval, 2),
+            "cadence_mode": self._cadence_mode,
+            "web_interval_sec": self.settings.mock_anim_interval_sec,
+            "eink_interval_sec": self.settings.eink_anim_interval_sec,
+            "frame_index": self._frame_index,
+            "frame_count": self._frame_count,
+            "frame_label": f"Frame {self._frame_index + 1}/{self._frame_count}",
+        }
+
+    async def stream_frames(self) -> AsyncIterator[bytes]:
+        """Yield live PNG frames as soon as the Animation Ticker or AI Brain renders a new frame."""
+        last_seen = -1
+        while True:
+            png = self.get_latest_png()
+            if png is not None and self._frame_version != last_seen:
+                last_seen = self._frame_version
+                yield png
+            async with self._frame_cond:
+                if self._frame_version == last_seen:
+                    try:
+                        await asyncio.wait_for(self._frame_cond.wait(), timeout=5.0)
+                    except asyncio.TimeoutError:
+                        if png is not None:
+                            yield png
+
+    async def _apply_and_record(
+        self,
+        *,
+        resolved: ResolvedContext,
+        frame_state: ActiveFrameState,
+        source: str,
+        reason: str,
+        used_llm: bool,
+        model: str,
+        context_summary: str,
+        prompt_preview: str,
+        provider_id: str | None = None,
+        provider_name: str = "",
+        memory_note: str = "",
+        force_full: bool = False,
+    ) -> dict[str, Any]:
+        previous_state = self._current_frame
+        state_changed = (
+            previous_state is None
+            or previous_state.plugin_id != frame_state.plugin_id
+            or previous_state.emotion != frame_state.emotion
+            or previous_state.caption != frame_state.caption
+            or previous_state.is_sleep != frame_state.is_sleep
+        )
+        should_full = force_full or state_changed
+
+        self._frame_count = self.renderer.get_frame_count(
+            frame_state.plugin_id, frame_state.emotion
+        )
+        self._frame_index = 0
+        self._tick_counter = 0
+
+        img = self.renderer.render(frame_state, resolved, anim_frame=0)
+        display_status = self.display.update(img, force_full=should_full)
+
+        self._current_context = resolved
+        self._current_frame = frame_state
+        if resolved.active_context.event_signature:
+            sig = resolved.active_context.event_signature.strip()
+            if sig != self._last_event_signature:
+                self._last_event_signature = sig
+                self.runtime_store.state.last_event_signature = sig
+                self.runtime_store.save()
+        self._last_model = model
+        self._last_provider_name = provider_name or (
+            "On-Device Autonomous Soul" if not used_llm else model
+        )
+        self._last_used_llm = used_llm
+
+        # Capture up to 4 diverse lightweight 1-bit screenshots/day for daily Evolution review
+        latest_png = self.display.get_latest_png()
+        if latest_png is not None and not frame_state.is_sleep:
+            try:
+                self.evolution.sampler.maybe_capture(
+                    latest_png,
+                    plugin_id=frame_state.plugin_id,
+                    emotion=frame_state.emotion,
+                    now_local=datetime.now(self.plugin_manager._tz),
+                )
+            except Exception as exc:
+                logger.debug("Snapshot capture skipped: %s", exc)
+
+        # Record thought in Living Soul episodic log (`./data/soul/episodic_log.jsonl`)
+        try:
+            self.soul.record_thought(
+                trigger=source,
+                plugin_id=frame_state.plugin_id,
+                emotion=frame_state.emotion,
+                caption=frame_state.caption,
+                memory_note=memory_note,
+                provider_id=provider_id,
+                provider_name=self._last_provider_name,
+                model=model,
+                used_llm=used_llm,
+                context_summary=context_summary,
+            )
+        except Exception as exc:
+            logger.debug("Soul episodic recording skipped: %s", exc)
+
+        entry = self.history.record(
+            make_history_entry(
+                source=source,
+                frame_state=frame_state,
+                previous_state=previous_state,
+                reason=reason,
+                used_llm=used_llm,
+                model=model,
+                provider_name=self._last_provider_name,
+                memory_note=memory_note,
+                context_summary=context_summary,
+                prompt_preview=prompt_preview,
+                resolved=resolved,
+            )
+        )
+        await self._notify_frame_updated()
+        return {
+            "frame": frame_state.model_dump(),
+            "context": resolved.model_dump(),
+            "display": display_status.model_dump(),
+            "animation": self.get_animation_status(),
+            "active_brain": self.model_router.get_active_brain_info(),
+            "history_entry": entry.model_dump(by_alias=True),
+        }
+
+    async def refresh(self, source: str = "manual_refresh", force_full: bool = False) -> dict[str, Any]:
+        """Slow AI Brain refresh: polls plugins, routes through model chain, handles isolation & reconnection."""
+        async with self._lock:
+            resolved = await self.plugin_manager.poll_and_resolve(
+                force=(source in {"manual_refresh", "startup"})
+            )
+            self._attach_sloth_identity(resolved)
+
+            # Check for Reconnection Euphoria after >= 30 minutes of offline isolation
+            if (
+                self.soul.needs_reconnection_euphoria()
+                and not resolved.is_sleep_time
+                and resolved.ambient_data.get("online") is not False
+                and self.model_router.has_enabled_providers()
+            ):
+                reconn_payload = await self._attempt_reconnection_euphoria(
+                    isolation_minutes=self.soul.identity.offline_minutes,
+                    allow_offline_fallback=False,
+                    source="RECONNECTED_AFTER_ISOLATION",
+                )
+                if reconn_payload is not None:
+                    return reconn_payload
+
+            active_lp = self.plugin_manager.get_plugin(resolved.active_plugin_id)
+            recent_captions = self.history.get_recent_captions(limit=10)
+            recent_log_json = self.history.format_recent_for_llm(limit=8)
+            result: BrainResult = await self.brain.decide(
+                resolved,
+                active_lp,
+                recent_captions,
+                trigger=source,
+                previous_state=self._current_frame,
+                recent_log_json=recent_log_json,
+            )
+
+            if result.used_llm:
+                if self.soul.identity.offline_minutes > 0 or self.soul.identity.cabin_fever > 0:
+                    self.soul.clear_short_offline_streak()
+            elif not result.frame_state.is_sleep:
+                # Offline survival tracking when configured providers are unreachable or network is down
+                if (
+                    self.model_router.has_enabled_providers()
+                    or resolved.ambient_data.get("online") is False
+                ):
+                    self.soul.record_offline_cycle(
+                        step_minutes=self.settings.refresh_interval_minutes,
+                        force_step=(source == "scheduled"),
+                    )
+                    resolved.ambient_data["cabin_fever"] = self.soul.identity.cabin_fever
+                    resolved.ambient_data["offline_minutes"] = self.soul.identity.offline_minutes
+                resolved, result = self._apply_cabin_fever_to_offline_result(
+                    resolved, result, recent_captions
+                )
+
+            payload = await self._apply_and_record(
+                resolved=resolved,
+                frame_state=result.frame_state,
+                source=source,
+                reason=result.reason,
+                used_llm=result.used_llm,
+                model=result.model,
+                provider_id=result.provider_id,
+                provider_name=result.provider_name,
+                memory_note=result.memory_note,
+                context_summary=result.context_summary,
+                prompt_preview=result.prompt_preview,
+                force_full=force_full,
+            )
+            if result.used_llm:
+                self._schedule_soul_maintenance(context_summary=result.context_summary)
+            return payload
+
+    # ---- Soul & Isolation Simulator Endpoints ----
+
+    async def simulate_isolation(
+        self,
+        *,
+        offline_minutes: int | None = None,
+        cabin_fever: int | None = None,
+    ) -> dict[str, Any]:
+        """Simulate offline isolation / cabin fever escalation and immediately update the live display."""
+        async with self._lock:
+            self.soul.simulate_isolation(
+                offline_minutes=offline_minutes, cabin_fever=cabin_fever
+            )
+            self.model_router.mark_fallback_active("On-Device Autonomous Soul")
+            base_ctx = self._current_context or await self.plugin_manager.poll_and_resolve()
+            self._attach_sloth_identity(base_ctx)
+            base_ctx = base_ctx.model_copy(
+                update={
+                    "is_sleep_time": False,
+                    "active_plugin_id": "core_hoodie",
+                    "active_plugin_name": "Core Hoodie",
+                    "simulated_scenario": None,
+                }
+            )
+            recent_captions = self.history.get_recent_captions(limit=10)
+            stage = self.soul.cabin_fever_stage()
+            if stage == "none":
+                # Even if user asked for < 40, still render an offline local survival frame
+                lp = self.plugin_manager.get_plugin("core_hoodie")
+                caption = self.soul.pick_offline_caption("cabin_fever_mild", recent_captions)
+                emotion = "facepalm" if "facepalm" in lp.manifest.sprites else next(iter(lp.manifest.sprites))
+                res_ctx = base_ctx.model_copy(
+                    update={
+                        "active_context": PluginContext(
+                            badge="OFFLINE",
+                            summary=f"Simulated offline isolation ({self.soul.identity.offline_minutes}m, cabin fever {self.soul.identity.cabin_fever}/100).",
+                            preferred_emotion=emotion,
+                        )
+                    }
+                )
+                result = BrainResult(
+                    frame_state=ActiveFrameState(
+                        plugin_id=lp.manifest.id,
+                        plugin_name=lp.manifest.name,
+                        emotion=emotion,
+                        caption=caption,
+                        is_sleep=False,
+                        badge="OFFLINE",
+                    ),
+                    reason=f"Simulated offline survival mode (cabin fever {self.soul.identity.cabin_fever}/100).",
+                    used_llm=False,
+                    model="autonomous-soul",
+                    provider_id=None,
+                    provider_name="On-Device Autonomous Soul",
+                    prompt_preview="Simulated isolation",
+                    context_summary=self.brain.summarize_context(res_ctx),
+                )
+            else:
+                dummy = BrainResult(
+                    frame_state=ActiveFrameState(
+                        plugin_id="core_hoodie",
+                        plugin_name="Core Hoodie",
+                        emotion="coding",
+                        caption="Offline...",
+                        badge="OFFLINE",
+                    ),
+                    reason="Simulated isolation",
+                    used_llm=False,
+                    model="autonomous-soul",
+                    provider_name="On-Device Autonomous Soul",
+                    prompt_preview="Simulated isolation",
+                    context_summary="",
+                )
+                res_ctx, result = self._apply_cabin_fever_to_offline_result(
+                    base_ctx, dummy, recent_captions
+                )
+
+            payload = await self._apply_and_record(
+                resolved=res_ctx,
+                frame_state=result.frame_state,
+                source="simulate:isolation",
+                reason=result.reason,
+                used_llm=False,
+                model=result.model,
+                provider_id=None,
+                provider_name="On-Device Autonomous Soul",
+                context_summary=result.context_summary,
+                prompt_preview=result.prompt_preview,
+                force_full=True,
+            )
+            payload["soul"] = self.soul.get_soul_payload()
+            return payload
+
+    async def simulate_reconnection(self, *, offline_minutes: int | None = None) -> dict[str, Any]:
+        """Simulate connectivity returning after >=30 min isolation (triggers Reconnection Euphoria)."""
+        async with self._lock:
+            mins = max(
+                30,
+                int(
+                    offline_minutes
+                    if offline_minutes is not None
+                    else (self.soul.identity.offline_minutes or 95)
+                ),
+            )
+            self.model_router.clear_all_cooldowns()
+            payload = await self._attempt_reconnection_euphoria(
+                isolation_minutes=mins,
+                allow_offline_fallback=True,
+                source="RECONNECTED_AFTER_ISOLATION",
+            )
+            assert payload is not None
+            return payload
+
+    async def trigger_soul_reflection(self) -> dict[str, Any]:
+        """Run an on-demand autonomous soul reflection cycle."""
+        async with self._lock:
+            res = await self.soul.run_reflection(self.model_router)
+            return {**res, "soul": self.soul.get_soul_payload()}
+
+    async def reset_soul(self) -> dict[str, Any]:
+        """Reset ByteSloth's living soul back to a fresh newborn state."""
+        async with self._lock:
+            today = datetime.now(self.plugin_manager._tz).date()
+            self.soul.reset_to_newborn(today=today)
+            self.runtime_store.state.sloth_birth_date = today.isoformat()
+            self.runtime_store.save()
+            return {"soul": self.soul.get_soul_payload()}
+
+    async def run_scenario(self, scenario_id: str) -> dict[str, Any]:
+        scenario = self.plugin_manager.find_scenario(scenario_id)
+        if scenario is None:
+            raise KeyError(f"Unknown scenario: {scenario_id!r}")
+
+        async with self._lock:
+            resolved = await self.plugin_manager.build_scenario_context(scenario)
+            self._attach_sloth_identity(resolved)
+            active_lp = self.plugin_manager.get_plugin(scenario.plugin_id)
+            recent_captions = self.history.get_recent_captions(limit=10)
+            recent_log_json = self.history.format_recent_for_llm(limit=8)
+            result: BrainResult = await self.brain.decide(
+                resolved,
+                active_lp,
+                recent_captions,
+                trigger=f"scenario:{scenario_id}",
+                previous_state=self._current_frame,
+                recent_log_json=recent_log_json,
+            )
+            payload = await self._apply_and_record(
+                resolved=resolved,
+                frame_state=result.frame_state,
+                source=f"scenario:{scenario_id}",
+                reason=result.reason,
+                used_llm=result.used_llm,
+                model=result.model,
+                provider_id=result.provider_id,
+                provider_name=result.provider_name,
+                memory_note=result.memory_note,
+                context_summary=result.context_summary,
+                prompt_preview=result.prompt_preview,
+            )
+            if result.used_llm:
+                self._schedule_soul_maintenance(context_summary=result.context_summary)
+            return payload
+
+    async def test_plugin_now(self, plugin_id: str) -> dict[str, Any]:
+        lp = self.plugin_manager.get_plugin(plugin_id)
+        scenarios = lp.plugin.get_preview_scenarios()
+
+        async with self._lock:
+            now_local = datetime.now(self.plugin_manager._tz)
+            live_ctx = await lp.plugin.fetch_context(now_local, dict(lp.settings))
+            if live_ctx is not None and live_ctx.triggers_costume:
+                resolved = ResolvedContext(
+                    timestamp_iso=now_local.isoformat(timespec="seconds"),
+                    local_time_str=now_local.strftime("%H:%M"),
+                    local_date_str=now_local.strftime("%a %d %b"),
+                    day_of_week=now_local.strftime("%A"),
+                    hour=now_local.hour,
+                    is_sleep_time=live_ctx.is_sleep,
+                    active_plugin_id=lp.manifest.id,
+                    active_plugin_name=lp.manifest.name,
+                    active_context=live_ctx,
+                    ambient_data=dict(live_ctx.ambient_data),
+                    simulated_scenario=f"test:{plugin_id}",
+                )
+            elif scenarios:
+                resolved = await self.plugin_manager.build_scenario_context(scenarios[0])
+            else:
+                first_em = next(iter(lp.manifest.sprites))
+                resolved = ResolvedContext(
+                    timestamp_iso=now_local.isoformat(timespec="seconds"),
+                    local_time_str=now_local.strftime("%H:%M"),
+                    local_date_str=now_local.strftime("%a %d %b"),
+                    day_of_week=now_local.strftime("%A"),
+                    hour=now_local.hour,
+                    active_plugin_id=lp.manifest.id,
+                    active_plugin_name=lp.manifest.name,
+                    active_context=PluginContext(
+                        badge=lp.manifest.id[:10].upper(),
+                        summary=f"Testing plugin {lp.manifest.name}.",
+                        preferred_emotion=first_em,
+                        fallback_captions=[f"{lp.manifest.name} online and looking sharp!"],
+                    ),
+                    simulated_scenario=f"test:{plugin_id}",
+                )
+
+            recent_captions = self.history.get_recent_captions(limit=10)
+            recent_log_json = self.history.format_recent_for_llm(limit=8)
+            result: BrainResult = await self.brain.decide(
+                resolved,
+                lp,
+                recent_captions,
+                trigger=f"test_plugin:{plugin_id}",
+                previous_state=self._current_frame,
+                recent_log_json=recent_log_json,
+            )
+            return await self._apply_and_record(
+                resolved=resolved,
+                frame_state=result.frame_state,
+                source=f"test_plugin:{plugin_id}",
+                reason=result.reason,
+                used_llm=result.used_llm,
+                model=result.model,
+                provider_id=result.provider_id,
+                provider_name=result.provider_name,
+                memory_note=result.memory_note,
+                context_summary=result.context_summary,
+                prompt_preview=result.prompt_preview,
+            )
+
+    async def preview_sprite(
+        self,
+        plugin_id: str,
+        emotion: str,
+        caption: str | None = None,
+        is_sleep: bool | None = None,
+    ) -> dict[str, Any]:
+        """Consult active LLM to generate a fitting caption & reason for the requested sprite."""
+        lp = self.plugin_manager.get_plugin(plugin_id)
+        if emotion not in lp.manifest.sprites:
+            raise ValueError(f"Unknown emotion '{emotion}' for plugin '{plugin_id}'")
+
+        async with self._lock:
+            ctx = self._current_context or await self.plugin_manager.poll_and_resolve()
+            sleep_flag = (emotion == "sleep") if is_sleep is None else bool(is_sleep)
+            badge = "SLEEP" if sleep_flag else lp.manifest.id[:10].upper()
+            render_ctx = ctx.model_copy(
+                update={
+                    "is_sleep_time": sleep_flag,
+                    "active_plugin_id": lp.manifest.id,
+                    "active_plugin_name": lp.manifest.name,
+                    "active_context": PluginContext(
+                        badge=badge,
+                        summary=f"User requested sprite preview: {plugin_id}/{emotion}.",
+                        details=lp.manifest.sprite_description(emotion),
+                        preferred_emotion=emotion,
+                        is_sleep=sleep_flag,
+                    ),
+                }
+            )
+
+            recent_captions = self.history.get_recent_captions(limit=10)
+            recent_log_json = self.history.format_recent_for_llm(limit=8)
+            result: BrainResult = await self.brain.decide(
+                render_ctx,
+                lp,
+                recent_captions,
+                trigger=f"manual_preview:{plugin_id}/{emotion}",
+                previous_state=self._current_frame,
+                recent_log_json=recent_log_json,
+                forced_emotion=emotion,
+                forced_caption=caption.strip() if caption and caption.strip() else None,
+                extra_directive=(
+                    f"User explicitly switched the sloth to sprite `{emotion}` ({lp.manifest.sprite_description(emotion)}). "
+                    f"Write a fresh witty caption matching this exact sprite and explain the transition."
+                ),
+            )
+            return await self._apply_and_record(
+                resolved=render_ctx,
+                frame_state=result.frame_state,
+                source="manual_preview",
+                reason=result.reason,
+                used_llm=result.used_llm,
+                model=result.model,
+                provider_id=result.provider_id,
+                provider_name=result.provider_name,
+                memory_note=result.memory_note,
+                context_summary=result.context_summary,
+                prompt_preview=result.prompt_preview,
+            )
+
+    async def say_custom(
+        self,
+        caption: str,
+        plugin_id: str | None = None,
+        emotion: str | None = None,
+    ) -> dict[str, Any]:
+        """Consult active LLM to pick the matching emotion & record the reason for a custom message."""
+        async with self._lock:
+            ctx = self._current_context or await self.plugin_manager.poll_and_resolve()
+            pid = plugin_id or (
+                self._current_frame.plugin_id if self._current_frame else ctx.active_plugin_id
+            )
+            lp = self.plugin_manager.get_plugin(pid)
+            clean_caption = sanitize_caption(caption)
+            forced_em = emotion if (emotion and emotion in lp.manifest.sprites) else None
+            sleep_flag = forced_em == "sleep"
+
+            render_ctx = ctx.model_copy(
+                update={
+                    "is_sleep_time": sleep_flag,
+                    "active_plugin_id": lp.manifest.id,
+                    "active_plugin_name": lp.manifest.name,
+                    "active_context": PluginContext(
+                        badge="CUSTOM",
+                        summary=f"User asked ByteSloth to say: \"{clean_caption}\"",
+                        details="Choose the emotion from this plugin that best matches the tone of the user's message.",
+                        preferred_emotion=forced_em or (self._current_frame.emotion if self._current_frame else None),
+                        is_sleep=sleep_flag,
+                    ),
+                }
+            )
+            recent_captions = self.history.get_recent_captions(limit=10)
+            recent_log_json = self.history.format_recent_for_llm(limit=8)
+            result: BrainResult = await self.brain.decide(
+                render_ctx,
+                lp,
+                recent_captions,
+                trigger="custom_message",
+                previous_state=self._current_frame,
+                recent_log_json=recent_log_json,
+                forced_emotion=forced_em,
+                forced_caption=clean_caption,
+                extra_directive=(
+                    f"User wants ByteSloth to display the exact line: \"{clean_caption}\". "
+                    f"Select the single best matching `emotion` from `{lp.manifest.id}` and explain why in `reason`."
+                ),
+            )
+            return await self._apply_and_record(
+                resolved=render_ctx,
+                frame_state=result.frame_state,
+                source="custom_message",
+                reason=result.reason,
+                used_llm=result.used_llm,
+                model=result.model,
+                provider_id=result.provider_id,
+                provider_name=result.provider_name,
+                memory_note=result.memory_note,
+                context_summary=result.context_summary,
+                prompt_preview=result.prompt_preview,
+            )
+
+    async def hot_reload_plugins(self) -> list[str]:
+        async with self._lock:
+            ids = self.plugin_manager.reload_plugins()
+            self.renderer.clear_cache()
+            return ids
+
+    @staticmethod
+    def _parse_event_date(raw_date: str) -> tuple[str, int | None, str | None]:
+        """Parse `YYYY-MM-DD` or `MM-DD` -> `(mmdd, origin_year, full_date)`."""
+        text = raw_date.strip()
+        origin_year: int | None = None
+        full_date: str | None = None
+        if len(text) == 10 and text[4] == "-" and text[7] == "-":
+            yr = int(text[0:4])
+            mm, dd = int(text[5:7]), int(text[8:10])
+            origin_year = yr
+            full_date = f"{yr:04d}-{mm:02d}-{dd:02d}"
+        elif len(text) == 5 and text[2] == "-":
+            mm, dd = int(text[0:2]), int(text[3:5])
+        else:
+            raise ValueError("Date must be formatted as MM-DD or YYYY-MM-DD.")
+        if not (1 <= mm <= 12 and 1 <= dd <= 31):
+            raise ValueError(f"Invalid calendar month/day: {raw_date!r}")
+        return f"{mm:02d}-{dd:02d}", origin_year, full_date
+
+    async def add_plugin_date_event(
+        self,
+        *,
+        plugin_id: str,
+        setting_key: str,
+        date_str: str,
+        description: str,
+    ) -> dict[str, Any]:
+        """Add a recurring date+description event to a plugin and ask AI to suggest a face or proposal."""
+        lp = self.plugin_manager.get_plugin(plugin_id)
+        schema_keys = {f.key: f for f in lp.manifest.settings}
+        field_def = schema_keys.get(setting_key)
+        if field_def is None or field_def.type != "date_events":
+            raise ValueError(f"Plugin '{plugin_id}' has no date_events setting '{setting_key}'.")
+
+        mmdd, origin_year, full_date = self._parse_event_date(date_str)
+        clean_desc = sanitize_caption(description, max_length=200)
+
+        ai_out, used_llm, model_used = await self.brain.evaluate_plugin_event(
+            lp, full_date or mmdd, clean_desc
+        )
+
+        created_proposal: dict[str, Any] | None = None
+        proposal_id: str | None = None
+        if ai_out.suggest_proposal and ai_out.proposal_agy_prompt.strip():
+            now_local = datetime.now(self.plugin_manager._tz)
+            prop = self.evolution.register_custom_proposal(
+                EvolutionProposalOutput(
+                    category=ai_out.proposal_category,
+                    title=sanitize_caption(
+                        ai_out.proposal_title or f"Custom sprite for {clean_desc}",
+                        max_length=80,
+                    ),
+                    observations=[
+                        f"User added recurring event `{full_date or mmdd}` in `{plugin_id}`: \"{clean_desc}\".",
+                        f"AI fit assessment: `{ai_out.fit_quality}` (temporary face: `{ai_out.emotion}`).",
+                        ai_out.reason,
+                    ],
+                    expected_impact=ai_out.proposal_expected_impact
+                    or "Adds a bespoke 1-bit portrait face tailored to this user-configured occasion.",
+                    agy_prompt=ai_out.proposal_agy_prompt.strip(),
+                ),
+                now_local=now_local,
+                used_llm=used_llm,
+                model=model_used,
+                metrics={"source": "admin_date_event", "plugin_id": plugin_id, "date": full_date or mmdd},
+            )
+            created_proposal = prop.model_dump()
+            proposal_id = prop.id
+
+        event_id = f"evt_{mmdd.replace('-', '')}_{int(datetime.now(timezone.utc).timestamp() * 1000) % 100000}"
+        event_obj: dict[str, Any] = {
+            "id": event_id,
+            "date": mmdd,
+            "origin_year": origin_year,
+            "full_date": full_date,
+            "description": clean_desc,
+            "emotion": ai_out.emotion,
+            "badge": ai_out.badge,
+            "fit_quality": ai_out.fit_quality,
+            "ai_reason": ai_out.reason,
+            "proposal_id": proposal_id,
+        }
+
+        async with self._lock:
+            existing = list(lp.settings.get(setting_key) or [])
+            existing.append(event_obj)
+            existing.sort(key=lambda item: str(item.get("date", "")))
+            updated_lp = self.plugin_manager.update_plugin(
+                plugin_id, new_settings={setting_key: existing}
+            )
+            active_pid = self._current_frame.plugin_id if self._current_frame else None
+
+        return {
+            "event": event_obj,
+            "ai_suggestion": {
+                **ai_out.model_dump(),
+                "used_llm": used_llm,
+                "model": model_used,
+            },
+            "proposal": created_proposal,
+            "plugin": self.plugin_manager.serialize_plugin(updated_lp, active_plugin_id=active_pid),
+        }
+
+    async def delete_plugin_date_event(
+        self,
+        *,
+        plugin_id: str,
+        setting_key: str,
+        event_id: str,
+    ) -> dict[str, Any]:
+        lp = self.plugin_manager.get_plugin(plugin_id)
+        async with self._lock:
+            existing = list(lp.settings.get(setting_key) or [])
+            remaining = [e for e in existing if not (isinstance(e, dict) and e.get("id") == event_id)]
+            if len(remaining) == len(existing):
+                raise KeyError(f"Event '{event_id}' not found in '{plugin_id}.{setting_key}'.")
+            updated_lp = self.plugin_manager.update_plugin(
+                plugin_id, new_settings={setting_key: remaining}
+            )
+            active_pid = self._current_frame.plugin_id if self._current_frame else None
+        return {
+            "deleted": event_id,
+            "plugin": self.plugin_manager.serialize_plugin(updated_lp, active_plugin_id=active_pid),
+        }
+
+    def get_latest_png(self) -> bytes | None:
+        return self.display.get_latest_png()
+
+    def get_state_payload(self) -> dict[str, Any]:
+        next_refresh_seconds: int | None = None
+        if self._next_refresh_at is not None:
+            delta = (self._next_refresh_at - datetime.now(timezone.utc)).total_seconds()
+            next_refresh_seconds = max(0, int(delta))
+
+        active_pid = self._current_frame.plugin_id if self._current_frame else None
+        active_brain = self.model_router.get_active_brain_info()
+        return {
+            "version": "2.0.0",
+            "frame": self._current_frame.model_dump() if self._current_frame else None,
+            "context": self._current_context.model_dump() if self._current_context else None,
+            "display": self.display.get_status().model_dump(),
+            "model": self._last_model,
+            "provider_name": self._last_provider_name,
+            "used_llm": self._last_used_llm,
+            "active_brain": active_brain,
+            "models_chain": self.model_router.get_chain_payload(),
+            "soul": self.soul.get_soul_payload(),
+            "gemini_configured": bool(self.settings.gemini_api_key.strip()),
+            "gemini_model": self.settings.gemini_model,
+            "refresh_interval_minutes": self.settings.refresh_interval_minutes,
+            "next_refresh_seconds": next_refresh_seconds,
+            "animation": self.get_animation_status(),
+            "scenarios": [s.model_dump() for s in self.plugin_manager.get_all_scenarios()],
+            "plugins": [
+                self.plugin_manager.serialize_plugin(lp, active_plugin_id=active_pid)
+                for lp in self.plugin_manager.list_plugins()
+            ],
+        }

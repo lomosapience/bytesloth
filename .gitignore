@@ -1,0 +1,21 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Environment & local runtime / personal data
+.env
+.env.local
+.env.*.local
+data/
+instance/
+raw/
+*.db
+*.sqlite3
+
+# OS & editor files
+.DS_Store
+Thumbs.db

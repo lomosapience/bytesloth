@@ -1,0 +1,5 @@
+# Hardware GPIO & SPI drivers for Raspberry Pi Zero 2 W (64-bit Bookworm)
+# Uses gpiozero + lgpio + spidev (no deprecated RPi.GPIO).
+gpiozero==2.0.1
+lgpio==0.2.2.0
+spidev==3.6

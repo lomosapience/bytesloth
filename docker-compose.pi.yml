@@ -1,0 +1,25 @@
+services:
+  bytesloth:
+    image: bytesloth:arm64
+    container_name: bytesloth
+    platform: linux/arm64
+    ports:
+      - "8080:8080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DISPLAY_BACKEND: waveshare_v4
+      TZ: Europe/Stockholm
+      GPIOZERO_PIN_FACTORY: lgpio
+    devices:
+      - /dev/spidev0.0:/dev/spidev0.0
+      - /dev/gpiochip0:/dev/gpiochip0
+    volumes:
+      - ./plugins:/app/plugins
+      - ./data:/app/data
+      - ./hub_registry:/app/hub_registry
+    mem_limit: 200m
+    restart: unless-stopped

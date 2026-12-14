@@ -1,0 +1,186 @@
+"""Integration tests for FastAPI endpoints, Dashboard tabs, and Plugin Hub hot-reload/.zip install."""
+
+from __future__ import annotations
+
+import shutil
+from io import BytesIO
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from app.config import Settings
+from app.core.plugin_manager import PluginManager
+from app.core.service import ByteSlothService
+from app.main import create_app
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+def test_api_dashboard_and_plugin_hub_install(tmp_path: Path) -> None:
+    plugins_dir = tmp_path / "plugins"
+    shutil.copytree(PROJECT_ROOT / "plugins", plugins_dir)
+
+    settings = Settings(
+        display_backend="mock",
+        gemini_api_key="",
+        plugins_dir=str(plugins_dir),
+        data_dir=str(tmp_path / "data"),
+        hub_registry_dir=str(PROJECT_ROOT / "hub_registry"),
+        full_refresh_every=3,
+    )
+    pm = PluginManager(settings)
+    # Disable external HTTP / TCP probes during fast offline test
+    pm.update_plugin("weather_outfits", enabled=False)
+    pm.update_plugin("system_vitals", new_settings={"check_connectivity": False})
+    pm.update_plugin("swedish_fika", new_settings={"enable_winter_blues": False})
+
+    service = ByteSlothService(settings, plugin_manager=pm)
+    app = create_app(settings, service=service, run_scheduler=False)
+
+    with TestClient(app) as client:
+        # 1. Dashboard & Health
+        r_home = client.get("/")
+        assert r_home.status_code == 200
+        assert "Plugin Hub" in r_home.text
+
+        r_health = client.get("/health")
+        assert r_health.status_code == 200
+        assert r_health.json()["plugins_loaded"] == 10
+
+        # 2. Live 250x122 1-bit PNG
+        r_png = client.get("/api/frame.png")
+        assert r_png.status_code == 200
+        img = Image.open(BytesIO(r_png.content))
+        assert img.size == (250, 122)
+        assert img.mode == "1"
+
+        # 3. Preview sprite & custom message
+        r_prev = client.post(
+            "/api/preview",
+            json={"plugin_id": "celebrations", "emotion": "wife_birthday"},
+        )
+        assert r_prev.status_code == 200
+        assert r_prev.json()["frame"]["plugin_id"] == "celebrations"
+
+        r_say = client.post("/api/say", json={"caption": "Plugin Hub online!"})
+        assert r_say.status_code == 200
+        assert r_say.json()["frame"]["caption"] == "Plugin Hub online!"
+
+        # 4. List Hub Registry & one-click install docker_health_monitor without restarting!
+        r_hub = client.get("/api/hub")
+        assert r_hub.status_code == 200
+        pkg_ids = {p["id"] for p in r_hub.json()["packages"]}
+        assert "docker_health_monitor" in pkg_ids
+        assert "stockholm_transit_alert" in pkg_ids
+
+        r_install = client.post("/api/hub/install/docker_health_monitor")
+        assert r_install.status_code == 200
+        assert r_install.json()["installed"] == "docker_health_monitor"
+        assert (plugins_dir / "docker_health_monitor" / "plugin.yaml").exists()
+
+        # Newly installed plugin's scenario is immediately runnable!
+        r_sim = client.post("/api/simulate/docker_service_down")
+        assert r_sim.status_code == 200
+        assert r_sim.json()["frame"]["plugin_id"] == "docker_health_monitor"
+        assert r_sim.json()["frame"]["emotion"] == "alert_down"
+
+        # 5. Upload .zip directly via /api/hub/upload
+        sl_zip_bytes = (PROJECT_ROOT / "hub_registry" / "stockholm_transit_alert.zip").read_bytes()
+        r_upload = client.post(
+            "/api/hub/upload",
+            files={"file": ("stockholm_transit_alert.zip", sl_zip_bytes, "application/zip")},
+        )
+        assert r_upload.status_code == 200
+        assert r_upload.json()["installed"] == "stockholm_transit_alert"
+
+        # 6. Test Now & Inline settings update
+        r_patch = client.patch(
+            "/api/plugins/stockholm_transit_alert",
+            json={"enabled": True, "settings": {"line_filter": "14"}},
+        )
+        assert r_patch.status_code == 200
+        assert r_patch.json()["plugin"]["settings"]["line_filter"] == "14"
+
+        r_test_now = client.post("/api/plugins/stockholm_transit_alert/test")
+        assert r_test_now.status_code == 200
+        assert r_test_now.json()["frame"]["plugin_id"] == "stockholm_transit_alert"
+
+        # 7. Behavior log persisted in AI-native JSONL (`behavior_log.jsonl`) & served via /api/behavior-log
+        r_hist = client.get("/api/history?limit=15")
+        assert r_hist.status_code == 200
+        hist_items = r_hist.json()["items"]
+        hist_count_before = len(hist_items)
+        assert hist_count_before >= 5
+        assert hist_items[0]["reason"]
+        assert hist_items[0]["transition"]["to"]["plugin_id"] == hist_items[0]["plugin_id"]
+
+        r_jsonl = client.get("/api/behavior-log")
+        assert r_jsonl.status_code == 200
+        assert "application/x-ndjson" in r_jsonl.headers["content-type"]
+        assert len([l for l in r_jsonl.text.splitlines() if l.strip()]) == hist_count_before
+
+        # 8. Animation cadence controls (Web 0.33s vs Hardware E-Ink 3.5s + custom slider)
+        r_eink = client.post("/api/animation", json={"enabled": True, "cadence_mode": "eink"})
+        assert r_eink.status_code == 200
+        assert r_eink.json()["cadence_mode"] == "eink"
+        assert r_eink.json()["interval_seconds"] == 3.5
+
+        r_web = client.post("/api/animation", json={"enabled": True, "cadence_mode": "web"})
+        assert r_web.status_code == 200
+        assert r_web.json()["cadence_mode"] == "web"
+        assert r_web.json()["interval_seconds"] == 0.33
+
+        r_custom = client.post("/api/animation", json={"enabled": True, "interval_seconds": 1.25})
+        assert r_custom.status_code == 200
+        assert r_custom.json()["cadence_mode"] == "custom"
+        assert r_custom.json()["interval_seconds"] == 1.25
+
+        # 9. Animation ticker advances frame without spamming history.json
+        import asyncio
+        asyncio.run(service.step_animation())
+        r_anim_status = client.get("/api/animation")
+        assert r_anim_status.status_code == 200
+        assert r_anim_status.json()["frame_index"] == 1
+        assert r_anim_status.json()["frame_count"] >= 2
+        assert len(client.get("/api/history?limit=15").json()["items"]) == hist_count_before
+
+        # 10. Live MJPEG stream yields valid multipart PNG frame
+        with client.stream("GET", "/api/screen/stream") as resp:
+            assert resp.status_code == 200
+            assert "multipart/x-mixed-replace" in resp.headers["content-type"]
+            chunk = next(resp.iter_bytes())
+            assert b"--frame" in chunk
+            assert b"Content-Type: image/png" in chunk
+
+        # 11. Generic Admin Date Events: add birthday (AI picks face) + add exotic occasion (AI creates proposal) + delete
+        r_bday = client.post(
+            "/api/plugins/celebrations/events",
+            json={"date": "2026-09-22", "description": "My wife's birthday with roses and dinner"},
+        )
+        assert r_bday.status_code == 200
+        bday_data = r_bday.json()
+        assert bday_data["event"]["date"] == "09-22"
+        assert bday_data["event"]["emotion"] == "wife_birthday"
+        assert bday_data["proposal"] is None
+
+        r_hal = client.post(
+            "/api/plugins/celebrations/events",
+            json={"date": "10-31", "description": "Spooky Halloween pumpkin costume night"},
+        )
+        assert r_hal.status_code == 200
+        hal_data = r_hal.json()
+        assert hal_data["event"]["date"] == "10-31"
+        assert hal_data["proposal"] is not None
+        assert hal_data["event"]["proposal_id"] == hal_data["proposal"]["id"]
+
+        # Proposal is visible in /api/evolution immediately
+        r_evo = client.get("/api/evolution")
+        assert any(p["id"] == hal_data["proposal"]["id"] for p in r_evo.json()["proposals"])
+
+        # Delete the event cleanly
+        r_del = client.delete(f"/api/plugins/celebrations/events/{hal_data['event']['id']}")
+        assert r_del.status_code == 200
+        remaining_ids = [e["id"] for e in r_del.json()["plugin"]["settings"]["events"]]
+        assert hal_data["event"]["id"] not in remaining_ids
+        assert bday_data["event"]["id"] in remaining_ids

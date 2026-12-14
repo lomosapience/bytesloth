@@ -1,0 +1,898 @@
+"""Priority-based LLM Model Router with circuit breaker, fast probes, and zero-breakage auto-seeding."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, TypeVar
+
+import httpx
+from pydantic import BaseModel
+
+from app.config import Settings
+from app.core.persistence import atomic_write_json
+from app.models import (
+    ModelProviderConfig,
+    ModelProviderCreateRequest,
+    ModelProviderUpdateRequest,
+)
+
+logger = logging.getLogger(__name__)
+
+TModel = TypeVar("TModel", bound=BaseModel)
+
+GEMINI_OPENAI_COMPAT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
+GEMINI_NATIVE_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
+DEFAULT_COOLDOWN_SECONDS = 300.0  # 5-minute circuit-breaker backoff
+FAST_PROBE_TIMEOUT_SECONDS = 1.5
+PROBE_CACHE_TTL_SECONDS = 25.0
+
+
+@dataclass
+class _ProviderHealth:
+    status: str = "idle"  # "online" | "cooldown" | "offline" | "disabled" | "idle"
+    cooldown_until: float = 0.0
+    last_latency_ms: int | None = None
+    last_error: str | None = None
+    last_checked_iso: str | None = None
+    last_probe_ok_mono: float = 0.0
+
+
+@dataclass
+class LLMCompletionResult:
+    parsed: Any
+    provider_id: str
+    provider_name: str
+    provider_type: str
+    model: str
+    latency_ms: int
+
+
+def mask_api_key(key: str) -> str:
+    clean = (key or "").strip()
+    if not clean:
+        return ""
+    if len(clean) <= 8:
+        return "*" * len(clean)
+    return f"{clean[:4]}...{clean[-4:]}"
+
+
+def normalize_openai_base_url(raw_url: str) -> str:
+    """Normalize an OpenAI-compatible base URL (strips trailing slash and /chat/completions)."""
+    url = (raw_url or "").strip().rstrip("/")
+    if not url:
+        return ""
+    for suffix in ("/chat/completions", "/models"):
+        if url.endswith(suffix):
+            url = url[: -len(suffix)].rstrip("/")
+    return url
+
+
+def extract_json_object(raw_text: str) -> dict[str, Any]:
+    """Resiliently parse a JSON object from small/local LLM responses (handles fences and <think> tags)."""
+    text = (raw_text or "").strip()
+    if not text:
+        raise ValueError("Empty model response")
+
+    # Strip reasoning blocks emitted by local reasoning models (e.g. DeepSeek-R1, Qwen3)
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
+
+    # Strip fenced markdown code blocks
+    fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL | re.IGNORECASE)
+    if fence_match:
+        text = fence_match.group(1).strip()
+
+    # Fast path
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    # Balanced-brace scan for first JSON object in mixed output
+    start = text.find("{")
+    if start == -1:
+        raise ValueError(f"No JSON object found in response: {text[:120]!r}")
+
+    depth = 0
+    in_string = False
+    escaped = False
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                candidate = text[start : idx + 1]
+                parsed = json.loads(candidate)
+                if isinstance(parsed, dict):
+                    return parsed
+                break
+
+    raise ValueError(f"Malformed JSON object in response: {text[:120]!r}")
+
+
+class ModelRouter:
+    """Ordered priority failover router across OpenAI-compatible endpoints and native Google Gemini."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        chain_path: Path | None = None,
+        cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS,
+        probe_timeout_seconds: float = FAST_PROBE_TIMEOUT_SECONDS,
+        http_transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self.settings = settings
+        self.chain_path = chain_path or (settings.data_path / "models_chain.json")
+        self.cooldown_seconds = float(cooldown_seconds)
+        self.probe_timeout_seconds = float(probe_timeout_seconds)
+        self._http_transport = http_transport
+
+        self._providers: list[ModelProviderConfig] = []
+        self._health: dict[str, _ProviderHealth] = {}
+        self._genai_clients: dict[str, Any] = {}
+
+        self._active_provider_id: str | None = None
+        self._active_provider_name: str = ""
+        self._active_model: str = ""
+        self._using_fallback: bool = True
+
+        self._load_or_seed()
+
+    # ---- Persistence & Zero-Breakage Auto-Seeding ----
+
+    def _load_or_seed(self) -> None:
+        self.chain_path.parent.mkdir(parents=True, exist_ok=True)
+        if self.chain_path.exists():
+            try:
+                raw = json.loads(self.chain_path.read_text(encoding="utf-8"))
+                items = raw.get("providers", raw) if isinstance(raw, dict) else raw
+                loaded: list[ModelProviderConfig] = []
+                if isinstance(items, list):
+                    for item in items:
+                        try:
+                            loaded.append(ModelProviderConfig.model_validate(item))
+                        except Exception as exc:
+                            logger.warning("Skipping invalid provider entry in models_chain.json: %s", exc)
+                self._providers = loaded
+                self._normalize_priorities(save=False)
+                self._sync_health_map()
+                return
+            except Exception as exc:
+                logger.warning("Failed to read %s, re-seeding from .env: %s", self.chain_path, exc)
+
+        # Auto-seed from .env on first startup
+        seeded: list[ModelProviderConfig] = []
+        next_prio = 1
+
+        llm_url = normalize_openai_base_url(self.settings.llm_base_url)
+        llm_model = self.settings.llm_model.strip()
+        if llm_url and llm_model:
+            seeded.append(
+                ModelProviderConfig(
+                    id="env_local_llm",
+                    name=self.settings.llm_provider_name.strip() or "Local LLM",
+                    provider_type="openai_compat",
+                    base_url=llm_url,
+                    api_key=self.settings.llm_api_key.strip(),
+                    model=llm_model,
+                    timeout_sec=10.0,
+                    enabled=True,
+                    priority=next_prio,
+                )
+            )
+            next_prio += 1
+
+        gemini_key = self.settings.gemini_api_key.strip()
+        if gemini_key:
+            gemini_model = self.settings.gemini_model.strip() or "gemini-2.5-flash-lite"
+            seeded.append(
+                ModelProviderConfig(
+                    id="gemini_cloud",
+                    name="Gemini Cloud",
+                    provider_type="gemini_native",
+                    base_url=GEMINI_OPENAI_COMPAT_BASE_URL,
+                    api_key=gemini_key,
+                    model=gemini_model,
+                    timeout_sec=10.0,
+                    enabled=True,
+                    priority=next_prio,
+                )
+            )
+
+        self._providers = seeded
+        self._normalize_priorities(save=True)
+        self._sync_health_map()
+
+    def _normalize_priorities(self, *, save: bool = True) -> None:
+        self._providers.sort(key=lambda p: (p.priority, p.name.lower(), p.id))
+        for idx, prov in enumerate(self._providers, start=1):
+            prov.priority = idx
+        if save:
+            self._save()
+
+    def _save(self) -> None:
+        payload = {
+            "version": 2,
+            "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "providers": [p.model_dump() for p in self._providers],
+        }
+        atomic_write_json(self.chain_path, payload)
+
+    def _sync_health_map(self) -> None:
+        valid_ids = {p.id for p in self._providers}
+        for pid in list(self._health):
+            if pid not in valid_ids:
+                self._health.pop(pid, None)
+        for p in self._providers:
+            h = self._health.setdefault(p.id, _ProviderHealth())
+            if not p.enabled:
+                h.status = "disabled"
+            elif h.status == "disabled":
+                h.status = "idle"
+
+    # ---- CRUD & Reordering ----
+
+    def list_providers(self) -> list[ModelProviderConfig]:
+        return list(self._providers)
+
+    def get_provider(self, provider_id: str) -> ModelProviderConfig:
+        for p in self._providers:
+            if p.id == provider_id:
+                return p
+        raise KeyError(f"Unknown model provider: {provider_id!r}")
+
+    def has_enabled_providers(self) -> bool:
+        return any(p.enabled for p in self._providers)
+
+    def add_provider(self, req: ModelProviderCreateRequest) -> ModelProviderConfig:
+        slug = re.sub(r"[^a-z0-9]+", "_", req.name.lower()).strip("_")[:24] or "provider"
+        pid = f"{slug}_{uuid.uuid4().hex[:6]}"
+        base_url = (
+            normalize_openai_base_url(req.base_url)
+            if req.base_url.strip()
+            else (GEMINI_OPENAI_COMPAT_BASE_URL if req.provider_type == "gemini_native" else "")
+        )
+        if req.provider_type == "openai_compat" and not base_url:
+            raise ValueError("Base URL is required for OpenAI-compatible providers.")
+
+        target_prio = req.priority if req.priority is not None else (len(self._providers) + 1)
+        provider = ModelProviderConfig(
+            id=pid,
+            name=req.name.strip(),
+            provider_type=req.provider_type,
+            base_url=base_url,
+            api_key=req.api_key.strip(),
+            model=req.model.strip(),
+            timeout_sec=float(req.timeout_sec),
+            enabled=bool(req.enabled),
+            priority=max(1, target_prio),
+        )
+        insert_idx = min(len(self._providers), max(0, provider.priority - 1))
+        self._providers.insert(insert_idx, provider)
+        for idx, p in enumerate(self._providers, start=1):
+            p.priority = idx
+        self._save()
+        self._health[pid] = _ProviderHealth(status="idle" if provider.enabled else "disabled")
+        return provider
+
+    def update_provider(
+        self, provider_id: str, req: ModelProviderUpdateRequest
+    ) -> ModelProviderConfig:
+        prov = self.get_provider(provider_id)
+        if req.name is not None:
+            prov.name = req.name.strip()
+        if req.provider_type is not None:
+            prov.provider_type = req.provider_type
+        if req.base_url is not None:
+            prov.base_url = normalize_openai_base_url(req.base_url)
+        if req.clear_api_key:
+            prov.api_key = ""
+        elif req.api_key is not None and req.api_key.strip() != "":
+            prov.api_key = req.api_key.strip()
+        if req.model is not None:
+            prov.model = req.model.strip()
+        if req.timeout_sec is not None:
+            prov.timeout_sec = float(req.timeout_sec)
+        if req.enabled is not None:
+            prov.enabled = bool(req.enabled)
+
+        if prov.provider_type == "openai_compat" and not prov.base_url:
+            raise ValueError("Base URL is required for OpenAI-compatible providers.")
+        if prov.provider_type == "gemini_native" and not prov.base_url:
+            prov.base_url = GEMINI_OPENAI_COMPAT_BASE_URL
+
+        if req.priority is not None:
+            self._providers = [p for p in self._providers if p.id != provider_id]
+            idx = min(len(self._providers), max(0, int(req.priority) - 1))
+            self._providers.insert(idx, prov)
+
+        for idx, p in enumerate(self._providers, start=1):
+            p.priority = idx
+        self._save()
+
+        # Reset cooldown on edit/toggle so updated settings take effect immediately
+        self._health[provider_id] = _ProviderHealth(status="idle" if prov.enabled else "disabled")
+        return prov
+
+    def delete_provider(self, provider_id: str) -> None:
+        before = len(self._providers)
+        self._providers = [p for p in self._providers if p.id != provider_id]
+        if len(self._providers) == before:
+            raise KeyError(f"Unknown model provider: {provider_id!r}")
+        self._health.pop(provider_id, None)
+        if self._active_provider_id == provider_id:
+            self._active_provider_id = None
+        for idx, p in enumerate(self._providers, start=1):
+            p.priority = idx
+        self._save()
+
+    def move_provider(self, provider_id: str, direction: str) -> list[ModelProviderConfig]:
+        idx = next((i for i, p in enumerate(self._providers) if p.id == provider_id), None)
+        if idx is None:
+            raise KeyError(f"Unknown model provider: {provider_id!r}")
+        if direction == "up" and idx > 0:
+            self._providers[idx - 1], self._providers[idx] = (
+                self._providers[idx],
+                self._providers[idx - 1],
+            )
+        elif direction == "down" and idx < len(self._providers) - 1:
+            self._providers[idx + 1], self._providers[idx] = (
+                self._providers[idx],
+                self._providers[idx + 1],
+            )
+        for i, p in enumerate(self._providers, start=1):
+            p.priority = i
+        self._save()
+        return list(self._providers)
+
+    def reorder_providers(self, ordered_ids: list[str]) -> list[ModelProviderConfig]:
+        by_id = {p.id: p for p in self._providers}
+        reordered: list[ModelProviderConfig] = []
+        seen: set[str] = set()
+        for pid in ordered_ids:
+            if pid in by_id and pid not in seen:
+                reordered.append(by_id[pid])
+                seen.add(pid)
+        for p in self._providers:
+            if p.id not in seen:
+                reordered.append(p)
+        self._providers = reordered
+        for i, p in enumerate(self._providers, start=1):
+            p.priority = i
+        self._save()
+        return list(self._providers)
+
+    # ---- Health & Circuit Breaker ----
+
+    def is_in_cooldown(self, provider_id: str) -> bool:
+        h = self._health.get(provider_id)
+        if h is None:
+            return False
+        return time.monotonic() < h.cooldown_until
+
+    def cooldown_remaining_sec(self, provider_id: str) -> int:
+        h = self._health.get(provider_id)
+        if h is None:
+            return 0
+        rem = h.cooldown_until - time.monotonic()
+        return max(0, int(rem))
+
+    def _mark_success(self, provider: ModelProviderConfig, latency_ms: int) -> None:
+        now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        h = self._health.setdefault(provider.id, _ProviderHealth())
+        h.status = "online"
+        h.cooldown_until = 0.0
+        h.last_latency_ms = latency_ms
+        h.last_error = None
+        h.last_checked_iso = now_iso
+        h.last_probe_ok_mono = time.monotonic()
+        self._active_provider_id = provider.id
+        self._active_provider_name = provider.name
+        self._active_model = provider.model
+        self._using_fallback = False
+
+    def _mark_failure(self, provider: ModelProviderConfig, error: str, *, cooldown: bool = True) -> None:
+        now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        h = self._health.setdefault(provider.id, _ProviderHealth())
+        h.status = "cooldown" if cooldown else "offline"
+        h.cooldown_until = (time.monotonic() + self.cooldown_seconds) if cooldown else 0.0
+        h.last_error = error[:220]
+        h.last_checked_iso = now_iso
+        h.last_probe_ok_mono = 0.0
+
+    def mark_fallback_active(self, label: str = "On-Device Autonomous Soul") -> None:
+        self._using_fallback = True
+        self._active_provider_id = None
+        self._active_provider_name = label
+        self._active_model = "autonomous-soul"
+
+    def clear_all_cooldowns(self) -> None:
+        for p in self._providers:
+            h = self._health.setdefault(p.id, _ProviderHealth())
+            h.cooldown_until = 0.0
+            h.status = "idle" if p.enabled else "disabled"
+
+    def get_active_brain_info(self) -> dict[str, Any]:
+        if not self._using_fallback and self._active_provider_name:
+            return {
+                "mode": "llm",
+                "provider_id": self._active_provider_id,
+                "provider_name": self._active_provider_name,
+                "model": self._active_model,
+                "banner": f"Active Brain: {self._active_provider_name} [{self._active_model}]",
+            }
+        return {
+            "mode": "fallback",
+            "provider_id": None,
+            "provider_name": "On-Device Autonomous Soul",
+            "model": self._active_model or "autonomous-soul",
+            "banner": "Fallback: On-Device Autonomous Soul",
+        }
+
+    def serialize_provider(self, provider: ModelProviderConfig) -> dict[str, Any]:
+        h = self._health.setdefault(provider.id, _ProviderHealth())
+        rem = self.cooldown_remaining_sec(provider.id)
+        if not provider.enabled:
+            effective_status = "disabled"
+        elif rem > 0:
+            effective_status = "cooldown"
+        else:
+            effective_status = h.status if h.status != "cooldown" else "idle"
+
+        return {
+            "id": provider.id,
+            "name": provider.name,
+            "provider_type": provider.provider_type,
+            "base_url": provider.base_url,
+            "has_api_key": bool(provider.api_key.strip()),
+            "api_key_masked": mask_api_key(provider.api_key),
+            "model": provider.model,
+            "timeout_sec": provider.timeout_sec,
+            "enabled": provider.enabled,
+            "priority": provider.priority,
+            "status": effective_status,
+            "cooldown_remaining_sec": rem,
+            "last_latency_ms": h.last_latency_ms,
+            "last_error": h.last_error,
+            "last_checked_iso": h.last_checked_iso,
+            "is_active": (not self._using_fallback and self._active_provider_id == provider.id),
+        }
+
+    def get_chain_payload(self) -> dict[str, Any]:
+        return {
+            "active_brain": self.get_active_brain_info(),
+            "cooldown_seconds": int(self.cooldown_seconds),
+            "providers": [self.serialize_provider(p) for p in self._providers],
+            "fallback_tier": {
+                "name": "On-Device Autonomous Soul",
+                "model": "autonomous-soul",
+                "enabled": True,
+                "always_active": True,
+                "description": "Built-in local memory, offline caption deck, and cabin-fever survival engine.",
+            },
+        }
+
+    def _make_async_client(self, timeout_sec: float) -> httpx.AsyncClient:
+        if self._http_transport is not None:
+            return httpx.AsyncClient(timeout=timeout_sec, transport=self._http_transport)
+        return httpx.AsyncClient(timeout=timeout_sec)
+
+    # ---- Discovery & Ping Probes ----
+
+    async def fetch_available_models(
+        self,
+        *,
+        provider_type: str,
+        base_url: str = "",
+        api_key: str = "",
+        provider_id: str | None = None,
+        timeout_sec: float = 5.0,
+    ) -> list[str]:
+        """Query `<base_url>/models` (or Gemini native models list) to populate UI dropdowns."""
+        effective_key = (api_key or "").strip()
+        if not effective_key and provider_id:
+            try:
+                effective_key = self.get_provider(provider_id).api_key.strip()
+            except KeyError:
+                pass
+
+        if provider_type == "gemini_native":
+            if not effective_key:
+                raise ValueError("API key is required to fetch Gemini models.")
+            url = f"{GEMINI_NATIVE_API_BASE}/models"
+            async with self._make_async_client(timeout_sec) as client:
+                resp = await client.get(url, params={"key": effective_key})
+                resp.raise_for_status()
+                data = resp.json()
+            names: list[str] = []
+            for m in data.get("models", []):
+                methods = m.get("supportedGenerationMethods") or []
+                if methods and "generateContent" not in methods:
+                    continue
+                raw_name = str(m.get("name", ""))
+                if raw_name.startswith("models/"):
+                    raw_name = raw_name[len("models/") :]
+                if raw_name:
+                    names.append(raw_name)
+            return sorted(set(names))
+
+        norm_base = normalize_openai_base_url(base_url)
+        if not norm_base:
+            raise ValueError("Base URL is required to fetch OpenAI-compatible models.")
+
+        headers: dict[str, str] = {"Accept": "application/json"}
+        if effective_key:
+            headers["Authorization"] = f"Bearer {effective_key}"
+
+        async with self._make_async_client(timeout_sec) as client:
+            resp = await client.get(f"{norm_base}/models", headers=headers)
+            if resp.status_code == 404 and not norm_base.endswith("/v1"):
+                # Helpful fallback for raw Ollama host URLs like http://host.docker.internal:11434
+                alt = await client.get(f"{norm_base}/v1/models", headers=headers)
+                if alt.is_success:
+                    resp = alt
+                else:
+                    tags = await client.get(f"{norm_base}/api/tags", headers=headers)
+                    if tags.is_success:
+                        tag_data = tags.json()
+                        return sorted(
+                            {
+                                str(item.get("name", "")).strip()
+                                for item in tag_data.get("models", [])
+                                if item.get("name")
+                            }
+                        )
+            resp.raise_for_status()
+            payload = resp.json()
+
+        models: list[str] = []
+        if isinstance(payload, dict):
+            for entry in payload.get("data", []):
+                if isinstance(entry, dict) and entry.get("id"):
+                    models.append(str(entry["id"]).strip())
+            for entry in payload.get("models", []):
+                if isinstance(entry, dict):
+                    mid = entry.get("id") or entry.get("name")
+                    if mid:
+                        models.append(str(mid).strip())
+        elif isinstance(payload, list):
+            for entry in payload:
+                if isinstance(entry, dict) and entry.get("id"):
+                    models.append(str(entry["id"]).strip())
+                elif isinstance(entry, str):
+                    models.append(entry.strip())
+
+        return sorted({m for m in models if m})
+
+    async def _fast_probe_openai(self, provider: ModelProviderConfig) -> tuple[bool, int, str | None]:
+        """Fast 1.5s GET /models reachability probe so sleeping local hosts never stall the loop."""
+        norm_base = normalize_openai_base_url(provider.base_url)
+        if not norm_base:
+            return False, 0, "Missing base URL"
+
+        headers: dict[str, str] = {"Accept": "application/json"}
+        if provider.api_key.strip():
+            headers["Authorization"] = f"Bearer {provider.api_key.strip()}"
+
+        t0 = time.perf_counter()
+        try:
+            async with self._make_async_client(self.probe_timeout_seconds) as client:
+                resp = await client.get(f"{norm_base}/models", headers=headers)
+            latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+            if resp.status_code in (401, 403):
+                return False, latency_ms, f"Auth rejected (HTTP {resp.status_code})"
+            if resp.status_code >= 500:
+                return False, latency_ms, f"Server error (HTTP {resp.status_code})"
+            # 200 or 404/405 both confirm the host is awake and accepting HTTP
+            return True, latency_ms, None
+        except Exception as exc:
+            latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+            return False, latency_ms, f"Probe failed ({type(exc).__name__}): {exc}"
+
+    async def ping_provider(self, provider_id: str) -> dict[str, Any]:
+        """Actively test reachability and measure real-time latency for one provider row."""
+        provider = self.get_provider(provider_id)
+        t0 = time.perf_counter()
+        models_found: list[str] = []
+        try:
+            if provider.provider_type == "gemini_native":
+                if not provider.api_key.strip():
+                    raise ValueError("Missing Gemini API key")
+                url = f"{GEMINI_NATIVE_API_BASE}/models/{provider.model}"
+                async with self._make_async_client(min(5.0, provider.timeout_sec)) as client:
+                    resp = await client.get(url, params={"key": provider.api_key.strip()})
+                    if resp.status_code == 404:
+                        # Check general API connectivity + model list so we give an actionable message
+                        list_resp = await client.get(
+                            f"{GEMINI_NATIVE_API_BASE}/models",
+                            params={"key": provider.api_key.strip()},
+                        )
+                        list_resp.raise_for_status()
+                        raise ValueError(f"Model '{provider.model}' not found on Gemini API (HTTP 404)")
+                    resp.raise_for_status()
+                latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+                h = self._health.setdefault(provider.id, _ProviderHealth())
+                h.status = "online" if provider.enabled else "disabled"
+                h.cooldown_until = 0.0
+                h.last_latency_ms = latency_ms
+                h.last_error = None
+                h.last_checked_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                h.last_probe_ok_mono = time.monotonic()
+                return {
+                    "ok": True,
+                    "latency_ms": latency_ms,
+                    "status": h.status,
+                    "error": None,
+                    "models_count": 1,
+                    "provider": self.serialize_provider(provider),
+                }
+
+            # OpenAI-compatible ping
+            norm_base = normalize_openai_base_url(provider.base_url)
+            headers: dict[str, str] = {"Accept": "application/json"}
+            if provider.api_key.strip():
+                headers["Authorization"] = f"Bearer {provider.api_key.strip()}"
+            async with self._make_async_client(min(5.0, provider.timeout_sec)) as client:
+                resp = await client.get(f"{norm_base}/models", headers=headers)
+                resp.raise_for_status()
+                body = resp.json()
+                if isinstance(body, dict) and isinstance(body.get("data"), list):
+                    models_found = [str(m.get("id", "")) for m in body["data"] if isinstance(m, dict)]
+            latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+            h = self._health.setdefault(provider.id, _ProviderHealth())
+            h.status = "online" if provider.enabled else "disabled"
+            h.cooldown_until = 0.0
+            h.last_latency_ms = latency_ms
+            h.last_error = None
+            h.last_checked_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            h.last_probe_ok_mono = time.monotonic()
+            return {
+                "ok": True,
+                "latency_ms": latency_ms,
+                "status": h.status,
+                "error": None,
+                "models_count": len(models_found),
+                "provider": self.serialize_provider(provider),
+            }
+        except Exception as exc:
+            latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+            err_msg = f"{type(exc).__name__}: {exc}"
+            self._mark_failure(provider, err_msg, cooldown=True)
+            return {
+                "ok": False,
+                "latency_ms": latency_ms,
+                "status": "cooldown" if provider.enabled else "disabled",
+                "error": err_msg[:220],
+                "models_count": 0,
+                "provider": self.serialize_provider(provider),
+            }
+
+    # ---- Provider Invocation Adapters ----
+
+    def _get_genai_client(self, api_key: str) -> Any:
+        key = api_key.strip()
+        if key not in self._genai_clients:
+            from google import genai
+
+            self._genai_clients[key] = genai.Client(api_key=key)
+        return self._genai_clients[key]
+
+    async def _invoke_gemini_native(
+        self,
+        provider: ModelProviderConfig,
+        schema_cls: type[TModel],
+        *,
+        system_instruction: str,
+        user_prompt: str,
+        temperature: float,
+        max_output_tokens: int,
+        timeout_sec: float,
+        image_bytes: bytes | None = None,
+        image_mime: str = "image/png",
+    ) -> TModel:
+        if not provider.api_key.strip():
+            raise ValueError("Gemini API key is empty")
+        from google.genai import types
+
+        client = self._get_genai_client(provider.api_key)
+        contents: Any = user_prompt
+        if image_bytes is not None:
+            contents = [user_prompt, types.Part.from_bytes(data=image_bytes, mime_type=image_mime)]
+
+        coro = asyncio.to_thread(
+            client.models.generate_content,
+            model=provider.model,
+            contents=contents,
+            config=types.GenerateContentConfig(
+                system_instruction=system_instruction,
+                response_mime_type="application/json",
+                response_schema=schema_cls,
+                temperature=temperature,
+                max_output_tokens=max_output_tokens,
+            ),
+        )
+        response = await asyncio.wait_for(coro, timeout=timeout_sec)
+        parsed = getattr(response, "parsed", None)
+        if isinstance(parsed, schema_cls):
+            return parsed
+        raw_text = (getattr(response, "text", None) or "").strip()
+        data = extract_json_object(raw_text)
+        return schema_cls.model_validate(data)
+
+    async def _invoke_openai_compat(
+        self,
+        provider: ModelProviderConfig,
+        schema_cls: type[TModel],
+        *,
+        system_instruction: str,
+        user_prompt: str,
+        temperature: float,
+        max_output_tokens: int,
+        timeout_sec: float,
+    ) -> TModel:
+        norm_base = normalize_openai_base_url(provider.base_url)
+        if not norm_base:
+            raise ValueError("OpenAI-compatible base_url is empty")
+
+        # Fast 1.5s reachability probe unless probed OK very recently
+        h = self._health.setdefault(provider.id, _ProviderHealth())
+        if (time.monotonic() - h.last_probe_ok_mono) > PROBE_CACHE_TTL_SECONDS:
+            ok, _, probe_err = await self._fast_probe_openai(provider)
+            if not ok:
+                raise ConnectionError(probe_err or "Fast probe failed")
+            h.last_probe_ok_mono = time.monotonic()
+
+        schema_json = json.dumps(schema_cls.model_json_schema(), ensure_ascii=True)
+        sys_prompt = (
+            f"{system_instruction.strip()}\n\n"
+            f"IMPORTANT: Respond ONLY with a single valid JSON object matching this JSON Schema "
+            f"(no markdown fences, no commentary):\n{schema_json}"
+        )
+
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if provider.api_key.strip():
+            headers["Authorization"] = f"Bearer {provider.api_key.strip()}"
+
+        payload: dict[str, Any] = {
+            "model": provider.model,
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": temperature,
+            "max_tokens": max_output_tokens,
+            "response_format": {"type": "json_object"},
+        }
+
+        async with self._make_async_client(timeout_sec) as client:
+            resp = await client.post(f"{norm_base}/chat/completions", headers=headers, json=payload)
+            if resp.status_code in (400, 422) and "response_format" in payload:
+                # Some minimal OpenAI-compatible servers reject response_format; retry cleanly once
+                payload_retry = dict(payload)
+                payload_retry.pop("response_format", None)
+                resp = await client.post(
+                    f"{norm_base}/chat/completions", headers=headers, json=payload_retry
+                )
+            resp.raise_for_status()
+            body = resp.json()
+
+        choices = body.get("choices") or []
+        if not choices:
+            raise ValueError("OpenAI-compatible response contained no choices")
+        msg = choices[0].get("message") or {}
+        content = msg.get("content") or ""
+        if isinstance(content, list):
+            content = "".join(
+                str(part.get("text", "")) for part in content if isinstance(part, dict)
+            )
+        data = extract_json_object(str(content))
+        return schema_cls.model_validate(data)
+
+    # ---- Unified Priority Failover Entrypoint ----
+
+    async def generate_structured(
+        self,
+        schema_cls: type[TModel],
+        *,
+        system_instruction: str,
+        user_prompt: str,
+        temperature: float = 0.85,
+        max_output_tokens: int = 260,
+        timeout_override: float | None = None,
+        image_bytes: bytes | None = None,
+        image_mime: str = "image/png",
+    ) -> LLMCompletionResult | None:
+        """Iterate enabled providers in ascending priority (1..N) with circuit-breaker failover."""
+        ordered = sorted(
+            (p for p in self._providers if p.enabled),
+            key=lambda p: (p.priority, p.id),
+        )
+        if not ordered:
+            self.mark_fallback_active()
+            return None
+
+        for provider in ordered:
+            if self.is_in_cooldown(provider.id):
+                logger.debug(
+                    "Skipping provider '%s' (priority %d): in cooldown for %ds",
+                    provider.name,
+                    provider.priority,
+                    self.cooldown_remaining_sec(provider.id),
+                )
+                continue
+
+            eff_timeout = float(
+                min(provider.timeout_sec, timeout_override)
+                if timeout_override is not None
+                else provider.timeout_sec
+            )
+            t0 = time.perf_counter()
+            try:
+                if provider.provider_type == "gemini_native":
+                    parsed = await self._invoke_gemini_native(
+                        provider,
+                        schema_cls,
+                        system_instruction=system_instruction,
+                        user_prompt=user_prompt,
+                        temperature=temperature,
+                        max_output_tokens=max_output_tokens,
+                        timeout_sec=eff_timeout,
+                        image_bytes=image_bytes,
+                        image_mime=image_mime,
+                    )
+                else:
+                    parsed = await self._invoke_openai_compat(
+                        provider,
+                        schema_cls,
+                        system_instruction=system_instruction,
+                        user_prompt=user_prompt,
+                        temperature=temperature,
+                        max_output_tokens=max_output_tokens,
+                        timeout_sec=eff_timeout,
+                    )
+                latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+                self._mark_success(provider, latency_ms)
+                return LLMCompletionResult(
+                    parsed=parsed,
+                    provider_id=provider.id,
+                    provider_name=provider.name,
+                    provider_type=provider.provider_type,
+                    model=provider.model,
+                    latency_ms=latency_ms,
+                )
+            except Exception as exc:
+                err_msg = f"{type(exc).__name__}: {exc}"
+                logger.warning(
+                    "Provider '%s' (%s, priority %d) failed; entering %ds cooldown: %s",
+                    provider.name,
+                    provider.model,
+                    provider.priority,
+                    int(self.cooldown_seconds),
+                    err_msg,
+                )
+                self._mark_failure(provider, err_msg, cooldown=True)
+
+        self.mark_fallback_active()
+        return None

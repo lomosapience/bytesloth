@@ -1,0 +1,12 @@
+---
+description: ByteSloth project standards and mandatory local Agent Skills
+globs: ["**/*"]
+alwaysApply: true
+---
+
+# ByteSloth Project Rules
+
+1. **Strictly English:** All code, comments, docs, UI labels, plugin configs, and generated captions must be in English (captions strictly <= 70 plain ASCII chars, no emojis).
+2. **Sprite Slicing Skill:** Whenever processing raw character sprite sheets, follow `.agent/skills/slice-character-sprites/SKILL.md` using `scripts/slice_sprites.py`, visually inspect `_preview_grid.png`, and update `## Learned Edge Cases & Deviations` if any flags or algorithms need adjustment.
+3. **Plugin Creation Skill:** Whenever creating or modifying ByteSloth plugins in `./plugins/` or `./hub_registry/`, follow `.agent/skills/create-bytesloth-plugin/SKILL.md` and update `## Learned Edge Cases & Deviations` when discovering new patterns or integration quirks.
+4. **Pi Zero 2 W Efficiency:** Keep runtime dependencies slim (`<150 MB` RAM), never use deprecated `RPi.GPIO` (use `gpiozero` + `lgpio` + `spidev`), and keep `./plugins/`, `./data/`, and `./hub_registry/` hot-reloadable via Docker volumes.

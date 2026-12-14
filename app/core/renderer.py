@@ -1,0 +1,240 @@
+"""1-bit (250x122) e-ink frame renderer: 100x102 close-up portrait (left) + 142x102 caption (right)."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+from app.core.plugin_manager import PluginManager, ResolvedContext
+from app.models import ActiveFrameState, sanitize_caption
+
+logger = logging.getLogger(__name__)
+
+CANVAS_WIDTH = 250
+CANVAS_HEIGHT = 122
+HEADER_HEIGHT = 18
+PORTRAIT_WIDTH = 100
+PORTRAIT_HEIGHT = 102
+
+DEFAULT_FONT_CANDIDATES: list[str] = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/System/Library/Fonts/Supplemental/Verdana.ttf",
+    "/System/Library/Fonts/Supplemental/Arial.ttf",
+    "/System/Library/Fonts/Menlo.ttc",
+]
+
+BOLD_FONT_CANDIDATES: list[str] = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+    "/System/Library/Fonts/Supplemental/Verdana Bold.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+    "/System/Library/Fonts/Menlo.ttc",
+]
+
+
+def _load_font(
+    size: int, bold: bool = False, custom_path: str = ""
+) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    candidates: list[str] = []
+    if custom_path:
+        candidates.append(custom_path)
+    candidates.extend(BOLD_FONT_CANDIDATES if bold else DEFAULT_FONT_CANDIDATES)
+    for path_str in candidates:
+        p = Path(path_str)
+        if p.exists():
+            try:
+                return ImageFont.truetype(str(p), size=size)
+            except Exception:
+                continue
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _wrap_text(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    max_width: int,
+) -> list[str]:
+    words = text.split()
+    if not words:
+        return [""]
+
+    lines: list[str] = []
+    current = ""
+    for word in words:
+        candidate = f"{current} {word}".strip() if current else word
+        if draw.textlength(candidate, font=font) <= max_width:
+            current = candidate
+            continue
+        if current:
+            lines.append(current)
+            current = ""
+        if draw.textlength(word, font=font) <= max_width:
+            current = word
+        else:
+            chunk = ""
+            for ch in word:
+                if draw.textlength(chunk + ch, font=font) <= max_width:
+                    chunk += ch
+                else:
+                    if chunk:
+                        lines.append(chunk)
+                    chunk = ch
+            current = chunk
+
+    if current:
+        lines.append(current)
+    return lines
+
+
+class FrameRenderer:
+    """Renders crisp 250x122 1-bit monochrome frames with multi-frame 88x96 sprites."""
+
+    def __init__(self, plugin_manager: PluginManager, custom_font_path: str = "") -> None:
+        self.plugin_manager = plugin_manager
+        self._frames_cache: dict[tuple[str, str, tuple[float, ...]], list[Image.Image]] = {}
+        self._status_font = _load_font(11, bold=True, custom_path=custom_font_path)
+        self._badge_font = _load_font(10, bold=True, custom_path=custom_font_path)
+        self._caption_fonts = [
+            _load_font(sz, bold=False, custom_path=custom_font_path) for sz in (13, 12, 11, 10)
+        ]
+
+    def clear_cache(self) -> None:
+        self._frames_cache.clear()
+
+    def get_frame_count(self, plugin_id: str, emotion: str) -> int:
+        return max(1, len(self.plugin_manager.sprite_frames(plugin_id, emotion)))
+
+    def _get_sprite_frames(self, plugin_id: str, emotion: str) -> list[Image.Image]:
+        pid, em = self.plugin_manager.coerce_sprite(plugin_id, emotion)
+        paths = self.plugin_manager.sprite_frames(pid, em)
+        mtimes = tuple(p.stat().st_mtime if p.exists() else 0.0 for p in paths)
+        cache_key = (pid, em, mtimes)
+
+        if cache_key not in self._frames_cache:
+            loaded: list[Image.Image] = []
+            for p in paths:
+                if p.exists():
+                    with Image.open(p) as img:
+                        loaded.append(img.convert("1").copy())
+            if not loaded:
+                loaded.append(Image.new("1", (PORTRAIT_WIDTH, PORTRAIT_HEIGHT), 1))
+            self._frames_cache[cache_key] = loaded
+        return self._frames_cache[cache_key]
+
+    def _draw_status_bar(
+        self, draw: ImageDraw.ImageDraw, ctx: ResolvedContext, badge_text: str, tick: int
+    ) -> None:
+        del badge_text  # Top-right plugin/badge pill removed for a cleaner e-ink status bar
+        draw.rectangle([0, 0, CANVAS_WIDTH - 1, HEADER_HEIGHT - 1], fill=0)
+
+        # Blinking live dot + blinking clock colon for subtle life in the top status bar
+        if tick % 2 == 0:
+            draw.rectangle([3, 7, 5, 9], fill=1)
+        time_display = ctx.local_time_str
+        if tick % 2 == 1 and ":" in time_display:
+            time_display = time_display.replace(":", " ", 1)
+
+        left_text = f"{time_display} {ctx.local_date_str}"
+        draw.text((8, 3), left_text, fill=1, font=self._status_font)
+
+        temp_c = ctx.ambient_data.get("temperature_c")
+        temp_part = f"{round(float(temp_c))}C" if temp_c is not None else "--C"
+        temp_w = int(draw.textlength(temp_part, font=self._status_font))
+        temp_x = CANVAS_WIDTH - temp_w - 5
+        if temp_x > int(draw.textlength(left_text, font=self._status_font)) + 12:
+            draw.text((temp_x, 3), temp_part, fill=1, font=self._status_font)
+
+    def _draw_speech_bubble(
+        self, draw: ImageDraw.ImageDraw, caption: str, tick: int, is_sleep: bool
+    ) -> None:
+        # Allocate 142x102 panel on the right (x=106..247, y=20..120) beside the 100x102 portrait
+        bx0, by0, bx1, by1 = 107, 21, 246, 118
+        draw.rounded_rectangle([bx0 + 1, by0 + 1, bx1 + 1, by1 + 1], radius=7, outline=0, width=1)
+        draw.rounded_rectangle([bx0, by0, bx1, by1], radius=7, fill=1, outline=0, width=1)
+
+        # Gentle synchronized tail pulse pointing left toward the portrait
+        tail_y = 66 + (-1 if tick % 4 in (1, 2) else 0)
+        draw.polygon([(bx0, tail_y - 5), (bx0 - 6, tail_y), (bx0, tail_y + 5)], fill=1, outline=0)
+        draw.line([(bx0, tail_y - 4), (bx0, tail_y + 4)], fill=1, width=1)
+
+        text_pad_x = 7
+        text_pad_y = 6
+        max_w = (bx1 - bx0) - 2 * text_pad_x
+        max_h = (by1 - by0) - 2 * text_pad_y
+        clean_caption = sanitize_caption(caption)
+
+        chosen_font = self._caption_fonts[-1]
+        chosen_lines: list[str] = [clean_caption]
+        chosen_line_h = 12
+        chosen_top_offset = 0
+
+        for font in self._caption_fonts:
+            lines = _wrap_text(draw, clean_caption, font, max_w)
+            bbox = draw.textbbox((0, 0), "Ag", font=font)
+            glyph_h = max(9, bbox[3] - bbox[1])
+            line_h = glyph_h + 4
+            total_h = len(lines) * line_h - 4
+            if total_h <= max_h:
+                chosen_font = font
+                chosen_lines = lines
+                chosen_line_h = line_h
+                chosen_top_offset = bbox[1]
+                break
+            chosen_font = font
+            chosen_lines = lines
+            chosen_line_h = line_h
+            chosen_top_offset = bbox[1]
+
+        max_lines = max(1, (max_h + 4) // chosen_line_h)
+        if len(chosen_lines) > max_lines:
+            chosen_lines = chosen_lines[:max_lines]
+            chosen_lines[-1] = chosen_lines[-1][:-3].rstrip() + "..."
+
+        block_h = len(chosen_lines) * chosen_line_h - 4
+        start_y = by0 + text_pad_y + max(0, (max_h - block_h) // 2) - chosen_top_offset
+
+        for idx, line in enumerate(chosen_lines):
+            y = start_y + idx * chosen_line_h
+            draw.text((bx0 + text_pad_x, y), line, fill=0, font=chosen_font)
+
+        # Bottom-right animated UI indicator: floating mini-z in sleep mode, blinking terminal cursor when awake
+        if is_sleep:
+            zy = by1 - 10 - (tick % 3) * 2
+            zx = bx1 - 11 + (tick % 2)
+            draw.line([(zx, zy), (zx + 4, zy)], fill=0, width=1)
+            draw.line([(zx + 4, zy), (zx, zy + 4)], fill=0, width=1)
+            draw.line([(zx, zy + 4), (zx + 4, zy + 4)], fill=0, width=1)
+        elif tick % 2 == 0:
+            draw.rectangle([bx1 - 9, by1 - 8, bx1 - 5, by1 - 5], fill=0)
+
+    def render(
+        self, frame_state: ActiveFrameState, ctx: ResolvedContext, anim_frame: int = 0
+    ) -> Image.Image:
+        """Render a crisp 250x122 1-bit frame using multi-frame sprite[anim_frame % N]."""
+        canvas = Image.new("1", (CANVAS_WIDTH, CANVAS_HEIGHT), 1)
+        draw = ImageDraw.Draw(canvas)
+        draw.fontmode = "1"
+
+        is_sleep = bool(frame_state.is_sleep or ctx.is_sleep_time)
+        self._draw_status_bar(draw, ctx, frame_state.badge, anim_frame)
+
+        # Allocate 100x102 portrait viewport on the left (x=1..101, y=19..121)
+        frames = self._get_sprite_frames(frame_state.plugin_id, frame_state.emotion)
+        sprite = frames[anim_frame % len(frames)]
+        sprite_x = 1 + max(0, (PORTRAIT_WIDTH - sprite.width) // 2)
+        sprite_y = HEADER_HEIGHT + 1 + max(0, (PORTRAIT_HEIGHT - sprite.height))
+        canvas.paste(sprite, (sprite_x, sprite_y))
+
+        self._draw_speech_bubble(draw, frame_state.caption, anim_frame, is_sleep=is_sleep)
+
+        if is_sleep:
+            canvas = ImageOps.invert(canvas.convert("L")).convert("1")
+
+        return canvas

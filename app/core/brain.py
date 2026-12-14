@@ -1,0 +1,647 @@
+"""AI Brain (Priority Model Router + Living Soul Context) + AI-native JSONL behavior change log."""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from app.config import Settings
+from app.core.model_router import ModelRouter
+from app.core.persistence import append_jsonl_line, atomic_write_text
+from app.core.plugin_manager import LoadedPlugin, ResolvedContext
+from app.core.soul import SoulEngine
+from app.models import (
+    ActiveFrameState,
+    BehaviorSnapshot,
+    BehaviorTransition,
+    BrainOutput,
+    EventMappingOutput,
+    HistoryEntry,
+    sanitize_caption,
+)
+
+logger = logging.getLogger(__name__)
+
+SYSTEM_INSTRUCTION = """You are ByteSloth, a witty, sarcastic-yet-cozy tired cyber-sloth hacker living inside a tiny 250x122 e-ink display on a developer's desk.
+
+Strict Rules:
+1. Language: strictly English only.
+2. Caption: strictly <= 70 plain printable ASCII characters (NO emojis, NO Unicode symbols, NO hashtags).
+3. Personality: dry developer humor, cozy desk-companion energy, gentle sarcasm about coffee, bugs, meetings, Stockholm weather, football nerves, biathlon shooting, and life. Let your evolving Soul traits (sarcasm, curiosity, caffeine_need, morale, cabin_fever) and Core Memories subtly color your voice.
+4. Choose `emotion` strictly from the Active Plugin's valid sprite keys listed in the prompt. Vary emotions naturally when appropriate rather than repeating the exact same mood unnecessarily.
+5. NEVER repeat or closely paraphrase any recent caption in the Behavior Log.
+6. Provide a concise factual `reason` (1 sentence) explaining WHY you chose this emotion and caption based on the trigger, live context, and previous state.
+7. Optionally include a short `memory_note` (<= 140 plain ASCII chars, or empty string) if something worth remembering happened (e.g. weather pattern, match result, coding streak, holiday, or personal milestone).
+8. Always respect your exact factual age (`sloth_age`) and event `origin_year` from the context: if you were born today (0 days old), celebrate your very first day alive - NEVER claim you survived another year or turned older than you actually are!
+"""
+
+
+@dataclass
+class BrainResult:
+    frame_state: ActiveFrameState
+    reason: str
+    used_llm: bool
+    model: str
+    prompt_preview: str
+    context_summary: str
+    provider_id: str | None = None
+    provider_name: str = ""
+    memory_note: str = ""
+
+
+class BehaviorLogStore:
+    """AI-readable JSON Lines (`.jsonl`) behavior change log persisted to `./data/behavior_log.jsonl`.
+
+    Each line is a self-contained JSON object recording:
+      - timestamp & trigger
+      - transition: { from: {plugin_id, emotion, caption}, to: {plugin_id, emotion, caption} }
+      - reason: concise factual explanation of why the sloth changed behavior
+      - context_snapshot: structured time, badge, event summary, and ambient telemetry
+      - decision_source metadata (used_llm, model, provider_name, memory_note)
+    """
+
+    def __init__(self, log_path: Path, max_entries: int = 200) -> None:
+        self.log_path = log_path
+        self.max_entries = max_entries
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self._disk_lines = 0
+        self._entries: list[HistoryEntry] = self._load()
+
+    def _load(self) -> list[HistoryEntry]:
+        if not self.log_path.exists():
+            return []
+        entries: list[HistoryEntry] = []
+        raw_lines = 0
+        try:
+            for line in self.log_path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                raw_lines += 1
+                try:
+                    entries.append(HistoryEntry.model_validate_json(line))
+                except Exception:
+                    continue
+        except Exception as exc:
+            logger.warning("Failed to read %s, starting fresh: %s", self.log_path, exc)
+            return []
+        self._disk_lines = raw_lines
+        entries.reverse()
+        return entries[: self.max_entries]
+
+    def _compact_jsonl(self) -> None:
+        """Atomically compact JSONL file when it grows well past max_entries."""
+        chronological = list(reversed(self._entries[: self.max_entries]))
+        lines = [
+            json.dumps(e.model_dump(by_alias=True), ensure_ascii=True)
+            for e in chronological
+        ]
+        atomic_write_text(self.log_path, "\n".join(lines) + ("\n" if lines else ""))
+        self._disk_lines = len(lines)
+
+    def record(self, entry: HistoryEntry) -> HistoryEntry:
+        self._entries.insert(0, entry)
+        self._entries = self._entries[: self.max_entries]
+        line = json.dumps(entry.model_dump(by_alias=True), ensure_ascii=True)
+        append_jsonl_line(self.log_path, line)
+        self._disk_lines += 1
+        if self._disk_lines > self.max_entries + 40:
+            self._compact_jsonl()
+        return entry
+
+    def get_recent_captions(self, limit: int = 10) -> list[str]:
+        seen: set[str] = set()
+        out: list[str] = []
+        for entry in self._entries:
+            cap = entry.caption.strip()
+            if cap and cap not in seen:
+                seen.add(cap)
+                out.append(cap)
+                if len(out) >= limit:
+                    break
+        return out
+
+    def get_recent_entries(self, limit: int = 20) -> list[HistoryEntry]:
+        return list(self._entries[:limit])
+
+    def format_recent_for_llm(self, limit: int = 8) -> str:
+        """Render recent behavior changes in compact chronological JSONL for LLM context."""
+        recent = list(reversed(self._entries[:limit]))
+        if not recent:
+            return "[]"
+        compact = [
+            {
+                "time": e.timestamp,
+                "trigger": e.trigger,
+                "to": f"{e.plugin_id}/{e.emotion}",
+                "caption": e.caption,
+                "reason": e.reason,
+            }
+            for e in recent
+        ]
+        return json.dumps(compact, ensure_ascii=True, indent=2)
+
+
+# Backwards-compatible alias
+JsonHistoryStore = BehaviorLogStore
+
+
+class SlothBrain:
+    """Priority-routed AI Brain with Living Soul context and seamless On-Device Autonomous Soul fallback."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        model_router: ModelRouter | None = None,
+        soul: SoulEngine | None = None,
+    ) -> None:
+        self.settings = settings
+        self.router = model_router or ModelRouter(settings)
+        self.soul = soul or SoulEngine(settings.data_path / "soul")
+
+    @staticmethod
+    def summarize_context(resolved: ResolvedContext) -> str:
+        temp = resolved.ambient_data.get("temperature_c")
+        cond = resolved.ambient_data.get("weather_condition", "")
+        city = resolved.ambient_data.get("city", "")
+        weather_part = f" | {city} {temp}C {cond}".strip() if temp is not None else ""
+        sim_part = f" [SIM:{resolved.simulated_scenario}]" if resolved.simulated_scenario else ""
+        return (
+            f"{resolved.local_date_str} {resolved.local_time_str} | "
+            f"Plugin: {resolved.active_plugin_id} ({resolved.active_context.badge}) - "
+            f"{resolved.active_context.summary}{weather_part}{sim_part}"
+        )
+
+    def _build_prompt(
+        self,
+        resolved: ResolvedContext,
+        active_lp: LoadedPlugin,
+        recent_log_json: str,
+        *,
+        trigger: str,
+        previous_state: ActiveFrameState | None,
+        extra_directive: str = "",
+    ) -> str:
+        sprites_block = "\n".join(
+            f"  - `{em}`: {desc}" for em, desc in active_lp.manifest.sprite_descriptions().items()
+        )
+        prev_json = (
+            json.dumps(
+                {
+                    "plugin_id": previous_state.plugin_id,
+                    "emotion": previous_state.emotion,
+                    "caption": previous_state.caption,
+                },
+                ensure_ascii=True,
+            )
+            if previous_state
+            else "null"
+        )
+        context_obj = {
+            "trigger": trigger,
+            "local_time": f"{resolved.day_of_week}, {resolved.local_date_str} {resolved.local_time_str}",
+            "active_plugin": {"id": active_lp.manifest.id, "name": active_lp.manifest.name},
+            "badge": resolved.active_context.badge,
+            "event_summary": resolved.active_context.summary,
+            "event_details": resolved.active_context.details,
+            "ambient": resolved.ambient_data,
+            "secondary_contexts": resolved.secondary_summaries,
+        }
+        soul_obj = self.soul.format_soul_context_for_prompt(memory_limit=6)
+        directive_block = f"\nSpecial Directive: {extra_directive}\n" if extra_directive else ""
+
+        return (
+            f"Persona Hint: {active_lp.manifest.persona_hint.strip() or 'Cozy cyber-sloth hacker.'}\n"
+            f"Living Soul & Core Memories:\n{json.dumps(soul_obj, ensure_ascii=True, indent=2)}\n"
+            f"Previous Sloth State: {prev_json}\n"
+            f"Current Live Context:\n{json.dumps(context_obj, ensure_ascii=True, indent=2)}\n"
+            f"{directive_block}\n"
+            f"Recent Behavior Log (chronological, DO NOT repeat captions):\n{recent_log_json}\n\n"
+            f"Valid `emotion` keys for `{active_lp.manifest.id}`:\n{sprites_block}\n\n"
+            f"Return JSON matching BrainOutput (`emotion`, `caption` <= 70 ASCII chars, `memory_note`, `reason`)."
+        )
+
+    def _decide_fallback(
+        self,
+        resolved: ResolvedContext,
+        active_lp: LoadedPlugin,
+        recent_captions: list[str],
+        *,
+        reason_prefix: str,
+        model_label: str,
+        provider_name: str = "On-Device Autonomous Soul",
+        forced_emotion: str | None = None,
+        forced_caption: str | None = None,
+        prefer_soul_deck: bool = False,
+    ) -> BrainResult:
+        summary = self.summarize_context(resolved)
+        valid_emotions = list(active_lp.manifest.sprites.keys())
+
+        if forced_emotion and forced_emotion in valid_emotions:
+            emotion = forced_emotion
+        elif resolved.active_context.preferred_emotion in valid_emotions:
+            emotion = str(resolved.active_context.preferred_emotion)
+        else:
+            emotion = valid_emotions[0]
+
+        if forced_caption:
+            chosen_caption = sanitize_caption(forced_caption)
+        elif prefer_soul_deck:
+            mood = self.soul.select_offline_mood(
+                hour=resolved.hour, day_of_week=resolved.day_of_week
+            )
+            chosen_caption = self.soul.pick_offline_caption(mood, recent_captions)
+        else:
+            pool = list(resolved.active_context.fallback_captions)
+            if not pool:
+                mood = self.soul.select_offline_mood(
+                    hour=resolved.hour, day_of_week=resolved.day_of_week
+                )
+                chosen_caption = self.soul.pick_offline_caption(mood, recent_captions)
+            else:
+                recent_lower = {c.lower() for c in recent_captions}
+                chosen_caption = next(
+                    (c for c in pool if sanitize_caption(c).lower() not in recent_lower),
+                    pool[len(recent_captions) % len(pool)],
+                )
+
+        reason = sanitize_caption(
+            f"{reason_prefix}: {resolved.active_context.summary}",
+            max_length=220,
+        )
+        return BrainResult(
+            frame_state=ActiveFrameState(
+                plugin_id=active_lp.manifest.id,
+                plugin_name=active_lp.manifest.name,
+                emotion=emotion,
+                caption=sanitize_caption(chosen_caption),
+                is_sleep=resolved.is_sleep_time,
+                badge=resolved.active_context.badge,
+            ),
+            reason=reason,
+            used_llm=False,
+            model=model_label,
+            provider_id=None,
+            provider_name=provider_name,
+            memory_note="",
+            prompt_preview=reason,
+            context_summary=summary,
+        )
+
+    async def decide(
+        self,
+        resolved: ResolvedContext,
+        active_lp: LoadedPlugin,
+        recent_captions: list[str],
+        *,
+        trigger: str = "refresh",
+        previous_state: ActiveFrameState | None = None,
+        recent_log_json: str = "[]",
+        forced_emotion: str | None = None,
+        forced_caption: str | None = None,
+        extra_directive: str = "",
+    ) -> BrainResult:
+        """Consult the Priority Model Router first, falling back seamlessly to the Autonomous Soul."""
+        if resolved.is_sleep_time and not extra_directive and not resolved.active_context.override_sleep:
+            return self._decide_fallback(
+                resolved,
+                active_lp,
+                recent_captions,
+                reason_prefix="Nighttime sleep schedule active (zero-token sleep mode)",
+                model_label="sleep-schedule",
+                provider_name="Sleep Schedule",
+                forced_emotion=forced_emotion or "sleep",
+                forced_caption=forced_caption,
+            )
+
+        is_autonomous = bool(resolved.active_context.autonomous)
+        is_offline = resolved.ambient_data.get("online") is False
+        if is_autonomous and (
+            is_offline
+            or resolved.active_context.preferred_emotion in {"offline", "low_memory"}
+        ):
+            self.router.mark_fallback_active("Autonomous Guard")
+            return self._decide_fallback(
+                resolved,
+                active_lp,
+                recent_captions,
+                reason_prefix="Autonomous critical guard (local survival mode, zero network calls)",
+                model_label="autonomous-guard",
+                provider_name="Autonomous Guard",
+                forced_emotion=forced_emotion or resolved.active_context.preferred_emotion,
+                forced_caption=forced_caption,
+            )
+
+        prefer_soul_deck = (
+            active_lp.manifest.id == "core_hoodie"
+            and resolved.simulated_scenario is None
+            and not resolved.active_context.fallback_captions
+        ) or (
+            self.soul.cabin_fever_stage() != "none"
+            and active_lp.manifest.id in {"core_hoodie", "swedish_fika"}
+            and resolved.simulated_scenario is None
+        )
+
+        if not self.router.has_enabled_providers():
+            self.router.mark_fallback_active()
+            return self._decide_fallback(
+                resolved,
+                active_lp,
+                recent_captions,
+                reason_prefix=(
+                    "Autonomous critical guard (local mode)"
+                    if is_autonomous
+                    else "On-Device Autonomous Soul (no enabled LLM provider)"
+                ),
+                model_label="autonomous-guard" if is_autonomous else "autonomous-soul",
+                provider_name="Autonomous Guard" if is_autonomous else "On-Device Autonomous Soul",
+                forced_emotion=forced_emotion,
+                forced_caption=forced_caption,
+                prefer_soul_deck=prefer_soul_deck,
+            )
+
+        prompt = self._build_prompt(
+            resolved,
+            active_lp,
+            recent_log_json,
+            trigger=trigger,
+            previous_state=previous_state,
+            extra_directive=extra_directive,
+        )
+        summary = self.summarize_context(resolved)
+
+        res = await self.router.generate_structured(
+            BrainOutput,
+            system_instruction=SYSTEM_INSTRUCTION,
+            user_prompt=prompt,
+            temperature=0.9,
+            max_output_tokens=260,
+            timeout_override=6.0 if is_autonomous else None,
+        )
+
+        if res is not None:
+            parsed: BrainOutput = res.parsed
+            valid_emotions = list(active_lp.manifest.sprites.keys())
+            if forced_emotion and forced_emotion in valid_emotions:
+                emotion = forced_emotion
+            elif parsed.emotion in valid_emotions:
+                emotion = parsed.emotion
+            elif resolved.active_context.preferred_emotion in valid_emotions:
+                emotion = str(resolved.active_context.preferred_emotion)
+            else:
+                emotion = valid_emotions[0]
+
+            final_caption = (
+                sanitize_caption(forced_caption)
+                if forced_caption
+                else sanitize_caption(parsed.caption)
+            )
+            final_reason = sanitize_caption(
+                parsed.reason or f"Selected {emotion} via {res.provider_name} [{res.model}].",
+                max_length=220,
+            )
+            return BrainResult(
+                frame_state=ActiveFrameState(
+                    plugin_id=active_lp.manifest.id,
+                    plugin_name=active_lp.manifest.name,
+                    emotion=emotion,
+                    caption=final_caption,
+                    is_sleep=bool(resolved.is_sleep_time or emotion == "sleep"),
+                    badge=resolved.active_context.badge,
+                ),
+                reason=final_reason,
+                used_llm=True,
+                model=res.model,
+                provider_id=res.provider_id,
+                provider_name=res.provider_name,
+                memory_note=parsed.memory_note,
+                prompt_preview=prompt[:900],
+                context_summary=summary,
+            )
+
+        # Built-in final tier: On-Device Autonomous Soul Engine (never throws)
+        return self._decide_fallback(
+            resolved,
+            active_lp,
+            recent_captions,
+            reason_prefix=(
+                "Autonomous critical guard after all LLM providers failed"
+                if is_autonomous
+                else "On-Device Autonomous Soul fallback (all configured models unreachable)"
+            ),
+            model_label="autonomous-guard" if is_autonomous else "autonomous-soul",
+            provider_name="Autonomous Guard" if is_autonomous else "On-Device Autonomous Soul",
+            forced_emotion=forced_emotion,
+            forced_caption=forced_caption,
+            prefer_soul_deck=(
+                prefer_soul_deck
+                or (
+                    active_lp.manifest.id in {"core_hoodie", "swedish_fika"}
+                    and resolved.simulated_scenario is None
+                )
+            ),
+        )
+
+    @staticmethod
+    def _fallback_evaluate_event(
+        lp: LoadedPlugin, date_mmdd: str, description: str
+    ) -> EventMappingOutput:
+        """Deterministic offline face matcher + proposal check when no LLM is reachable."""
+        desc_l = description.lower()
+        valid = list(lp.manifest.sprites.keys())
+        chosen = valid[0]
+        badge = sanitize_caption(
+            description.split()[0] if description.split() else "EVENT", max_length=10
+        ).upper()
+        fit: str = "great"
+        suggest = False
+
+        if any(
+            k in desc_l
+            for k in (
+                "wife",
+                "partner",
+                "anniversary",
+                "wedding",
+                "valentine",
+                "love",
+                "romance",
+                "flowers",
+                "roses",
+            )
+        ):
+            chosen = "wife_birthday" if "wife_birthday" in valid else chosen
+            badge = "VIP DAY" if "anniv" not in desc_l else "ANNIV"
+        elif any(k in desc_l for k in ("christmas", "santa", "new year", "xmas", "winter")):
+            chosen = "new_year_santa" if "new_year_santa" in valid else chosen
+            badge = "NEW YEAR" if "new year" in desc_l else "HOLIDAYS"
+        elif any(k in desc_l for k in ("birthday", "bday", "cake", "born")):
+            chosen = (
+                "birthday_cake"
+                if "birthday_cake" in valid
+                else ("birthday_party" if "birthday_party" in valid else chosen)
+            )
+            badge = "BDAY!"
+        elif any(k in desc_l for k in ("party", "celebrat", "graduat", "promo")):
+            chosen = "birthday_party" if "birthday_party" in valid else chosen
+            badge = "PARTY!"
+        else:
+            chosen = "birthday_party" if "birthday_party" in valid else chosen
+            fit = "partial"
+            suggest = True
+
+        prop_title = (
+            f"Add custom portrait sprite for '{sanitize_caption(description, 42)}'"
+            if suggest
+            else ""
+        )
+        prop_prompt = (
+            f"Follow `.agent/skills/create-bytesloth-plugin/SKILL.md` and "
+            f"`.agent/skills/slice-character-sprites/SKILL.md` to add a dedicated 4-frame `100x102` "
+            f"1-bit portrait sprite to `plugins/{lp.manifest.id}/` tailored for the recurring date "
+            f"`{date_mmdd}` ({sanitize_caption(description, 120)}). Update `plugin.yaml`, regenerate "
+            f"4-frame animations with `scripts/generate_anim_frames.py`, and verify with `pytest`."
+            if suggest
+            else ""
+        )
+        return EventMappingOutput(
+            emotion=chosen,
+            badge=badge,
+            fit_quality=fit,  # type: ignore[arg-type]
+            reason=(
+                f"Matched `{chosen}` for {date_mmdd} ({sanitize_caption(description, 60)}); "
+                + (
+                    "a bespoke sprite would fit this occasion even better."
+                    if suggest
+                    else "existing sprite fits well."
+                )
+            ),
+            suggest_proposal=suggest,
+            proposal_title=prop_title,
+            proposal_category="new_sprites",
+            proposal_expected_impact=(
+                "Gives ByteSloth a dedicated themed portrait for this personal milestone."
+                if suggest
+                else ""
+            ),
+            proposal_agy_prompt=prop_prompt,
+        )
+
+    async def evaluate_plugin_event(
+        self,
+        lp: LoadedPlugin,
+        date_mmdd: str,
+        description: str,
+    ) -> tuple[EventMappingOutput, bool, str]:
+        """Ask the active LLM to match an added date+description to the best sprite OR propose a new face."""
+        if not self.router.has_enabled_providers():
+            return (
+                self._fallback_evaluate_event(lp, date_mmdd, description),
+                False,
+                "autonomous-soul",
+            )
+
+        sprites_block = "\n".join(
+            f"  - `{em}`: {desc}" for em, desc in lp.manifest.sprite_descriptions().items()
+        )
+        prompt = (
+            f"A user added a new recurring event in the ByteSloth Admin Dashboard:\n"
+            f"- Plugin: `{lp.manifest.id}` ({lp.manifest.name})\n"
+            f"- Date (MM-DD): `{date_mmdd}`\n"
+            f"- User Description: {json.dumps(description, ensure_ascii=True)}\n\n"
+            f"Existing sprites in `{lp.manifest.id}`:\n{sprites_block}\n\n"
+            f"Tasks:\n"
+            f"1. Pick the single best existing `emotion` key from `{lp.manifest.id}` and a crisp uppercase `badge` (<= 12 ASCII chars).\n"
+            f"2. Rate `fit_quality` as `great`, `partial`, or `missing`.\n"
+            f"3. Set `suggest_proposal = true` ONLY if the existing sprites do not nicely represent this occasion "
+            f"(e.g. Halloween, pet adoption day, sports milestone, travel day, custom theme) and provide a complete, "
+            f"self-contained `proposal_agy_prompt` referencing `.agent/skills/slice-character-sprites/SKILL.md` and "
+            f"`.agent/skills/create-bytesloth-plugin/SKILL.md` so the user can feed it to `agy` CLI.\n"
+            f"4. Keep all text strictly English."
+        )
+
+        res = await self.router.generate_structured(
+            EventMappingOutput,
+            system_instruction=(
+                "You are ByteSloth's plugin UX architect. Match user-defined calendar events "
+                "to the best existing 1-bit sprite emotion, and propose a concrete `agy` CLI "
+                "upgrade whenever a dedicated new sprite or behavior would make the event shine."
+            ),
+            user_prompt=prompt,
+            temperature=0.4,
+            max_output_tokens=550,
+        )
+        if res is not None:
+            parsed: EventMappingOutput = res.parsed
+            valid = list(lp.manifest.sprites.keys())
+            if parsed.emotion not in valid:
+                parsed.emotion = valid[0]
+            return parsed, True, f"{res.provider_name} [{res.model}]"
+
+        return self._fallback_evaluate_event(lp, date_mmdd, description), False, "autonomous-soul"
+
+
+def make_history_entry(
+    *,
+    source: str,
+    frame_state: ActiveFrameState,
+    previous_state: ActiveFrameState | None = None,
+    reason: str = "",
+    used_llm: bool,
+    model: str,
+    context_summary: str,
+    prompt_preview: str,
+    resolved: ResolvedContext | None = None,
+    provider_name: str = "",
+    memory_note: str = "",
+) -> HistoryEntry:
+    ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    from_snap = (
+        BehaviorSnapshot(
+            plugin_id=previous_state.plugin_id,
+            emotion=previous_state.emotion,
+            caption=previous_state.caption,
+            is_sleep=previous_state.is_sleep,
+        )
+        if previous_state is not None
+        else None
+    )
+    to_snap = BehaviorSnapshot(
+        plugin_id=frame_state.plugin_id,
+        emotion=frame_state.emotion,
+        caption=frame_state.caption,
+        is_sleep=frame_state.is_sleep,
+    )
+    ctx_snapshot: dict[str, Any] = {}
+    if resolved is not None:
+        ctx_snapshot = {
+            "local_time": f"{resolved.local_date_str} {resolved.local_time_str}",
+            "badge": frame_state.badge,
+            "event_summary": resolved.active_context.summary,
+            "event_signature": resolved.active_context.event_signature,
+            "ambient": resolved.ambient_data,
+        }
+    return HistoryEntry(
+        timestamp=ts,
+        created_at=ts,
+        trigger=source,
+        source=source,
+        transition=BehaviorTransition(from_state=from_snap, to_state=to_snap),
+        reason=sanitize_caption(reason or f"Updated by {source}.", max_length=220),
+        plugin_id=frame_state.plugin_id,
+        emotion=frame_state.emotion,
+        caption=frame_state.caption,
+        is_sleep=frame_state.is_sleep,
+        used_llm=used_llm,
+        model=model,
+        provider_name=provider_name,
+        memory_note=sanitize_caption(memory_note, max_length=140) if memory_note else "",
+        context_snapshot=ctx_snapshot,
+        context_summary=context_summary,
+        prompt_preview=prompt_preview,
+    )

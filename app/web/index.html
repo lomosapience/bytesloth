@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ByteSloth v2.0 — Autonomous Soul &amp; Model Failover Dashboard</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="container">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot" id="status-led" title="Backend connected"></span>
+        <div>
+          <h1>ByteSloth v2.0 Admin</h1>
+          <p class="subtitle">Waveshare 2.13&quot; V4 E-Ink Companion &middot; Autonomous Soul &amp; Priority Model Failover</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span class="pill" id="backend-pill">display: --</span>
+        <span class="pill" id="ai-pill">ai: --</span>
+        <button class="btn btn-primary" id="btn-refresh">Force AI Refresh</button>
+      </div>
+    </header>
+
+    <!-- Primary Tab Switcher -->
+    <nav class="tabs" role="tablist">
+      <button class="tab-btn active" data-tab="screen" role="tab" aria-selected="true">
+        Live Screen &amp; Simulator
+      </button>
+      <button class="tab-btn" data-tab="models" role="tab" aria-selected="false">
+        Models / Brain Chain <span class="tab-count" id="model-count-badge">0</span>
+      </button>
+      <button class="tab-btn" data-tab="soul" role="tab" aria-selected="false">
+        Soul &amp; Memory <span class="tab-count" id="memory-count-badge">0</span>
+      </button>
+      <button class="tab-btn" data-tab="hub" role="tab" aria-selected="false">
+        Plugin Hub <span class="tab-count" id="plugin-count-badge">0</span>
+      </button>
+      <button class="tab-btn" data-tab="evolution" role="tab" aria-selected="false">
+        Evolution <span class="tab-count" id="proposal-count-badge">0</span>
+      </button>
+    </nav>
+
+    <!-- TAB 1: Live Screen & Simulator -->
+    <section id="tab-screen" class="tab-panel active">
+      <!-- Live 3x Pixel-Accurate E-Ink Preview -->
+      <div class="card preview-card">
+        <div class="card-header">
+          <h2>Live E-Ink Display <span class="muted">(3&times; Live MJPEG Preview)</span></h2>
+          <div class="preview-meta">
+            <span class="tag tag-frame" id="frame-indicator">Frame 1/4</span>
+            <span class="sep">&middot;</span>
+            <span id="refresh-cycle-label">Cycle: --</span>
+            <span class="sep">&middot;</span>
+            <span id="last-updated-label">Updated: --</span>
+          </div>
+        </div>
+
+        <div class="bezel-wrap">
+          <div class="epaper-bezel">
+            <div class="epaper-screen">
+              <canvas
+                id="eink-preview"
+                width="250"
+                height="122"
+                aria-label="Live 250x122 1-bit ByteSloth e-ink screen"
+              ></canvas>
+            </div>
+            <div class="bezel-footer">
+              <span class="bezel-mark">BYTESLOTH v2.0 // 2.13&quot; V4</span>
+              <span class="bezel-badge" id="active-sprite-label">plugin: --</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Live Active Brain Banner -->
+        <div class="active-brain-banner fallback" id="active-brain-banner">
+          <div class="brain-banner-left">
+            <span class="brain-dot" id="active-brain-dot"></span>
+            <strong id="active-brain-text">Fallback: On-Device Autonomous Soul</strong>
+          </div>
+          <div class="brain-banner-right">
+            <span class="tag" id="banner-cabin-fever-tag">Cabin Fever: 0/100</span>
+            <button class="btn btn-ghost btn-sm" id="btn-goto-models">Manage Brain Chain</button>
+          </div>
+        </div>
+
+        <!-- Animation Controls Bar -->
+        <div class="anim-controls">
+          <button class="btn btn-motion active" id="btn-toggle-motion">Pause</button>
+
+          <div class="speed-control">
+            <label for="anim-speed-slider">Speed:</label>
+            <input
+              type="range"
+              id="anim-speed-slider"
+              min="0.2"
+              max="5.0"
+              step="0.05"
+              value="0.33"
+            />
+            <span class="speed-readout" id="anim-speed-readout">0.33s (3.0 FPS)</span>
+          </div>
+
+          <div class="cadence-group" role="group" aria-label="Cadence preset">
+            <button class="btn btn-cadence active" id="btn-cadence-web" data-cadence="web">
+              Smooth Web (0.33s)
+            </button>
+            <button class="btn btn-cadence" id="btn-cadence-eink" data-cadence="eink">
+              Hardware E-Ink (3.5s)
+            </button>
+          </div>
+        </div>
+
+        <div class="context-strip" id="context-strip">
+          Loading live context...
+        </div>
+      </div>
+
+      <!-- Controls Grid -->
+      <div class="controls-grid">
+        <!-- Manual Sprite Preview -->
+        <div class="card">
+          <div class="card-header">
+            <h2>Force-Preview Sprite</h2>
+          </div>
+          <div class="form-row">
+            <label for="plugin-select">Plugin</label>
+            <select id="plugin-select"></select>
+          </div>
+          <div class="form-row">
+            <label for="emotion-select">Emotion</label>
+            <select id="emotion-select"></select>
+          </div>
+          <p class="sprite-desc" id="sprite-description">Select a plugin and emotion to preview.</p>
+          <div class="btn-row">
+            <button class="btn btn-secondary" id="btn-preview-sprite">Preview Sprite</button>
+          </div>
+        </div>
+
+        <!-- Custom Message -->
+        <div class="card">
+          <div class="card-header">
+            <h2>Custom Caption</h2>
+            <span class="char-counter" id="char-counter">0 / 70</span>
+          </div>
+          <form id="custom-message-form">
+            <div class="form-row">
+              <label for="custom-caption">Make ByteSloth say (plain ASCII, max 70 chars)</label>
+              <input
+                type="text"
+                id="custom-caption"
+                maxlength="70"
+                placeholder="e.g. Deploy blocked until espresso arrives."
+                autocomplete="off"
+                required
+              />
+            </div>
+            <div class="btn-row">
+              <button type="submit" class="btn btn-primary" id="btn-send-message">Send to Screen</button>
+            </div>
+          </form>
+        </div>
+
+        <!-- Dynamic Plugin Scenario Simulator -->
+        <div class="card full-span">
+          <div class="card-header">
+            <h2>Quick Scenario Simulator</h2>
+            <span class="muted">Populated dynamically from all installed plugins</span>
+          </div>
+          <div class="scenario-grid" id="scenario-grid">
+            <p class="muted">Loading plugin scenarios...</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- AI-Native Behavior Change Log -->
+      <div class="card history-card">
+        <div class="card-header">
+          <h2>Behavior Change Log <span class="muted">(AI-readable JSONL &middot; <a href="/api/behavior-log" target="_blank" style="color:#79c0ff">/api/behavior-log</a>)</span></h2>
+          <button class="btn btn-ghost" id="btn-reload-history">Reload Log</button>
+        </div>
+        <div id="history-list" class="history-list">
+          <p class="muted">Loading behavior log...</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: Models / Brain Chain -->
+    <section id="tab-models" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Priority Model Chain <span class="muted">(persisted in ./data/models_chain.json &middot; 5-min circuit breaker)</span></h2>
+          </div>
+          <span class="tag tag-llm" id="models-active-pill">Active: --</span>
+        </div>
+        <div id="models-chain-list" class="plugin-cards">
+          <p class="muted">Loading model providers...</p>
+        </div>
+        <div class="fallback-tier-card">
+          <div class="plugin-title-row">
+            <span class="prio-badge prio-final">FINAL</span>
+            <h3>On-Device Autonomous Soul Engine</h3>
+            <span class="tag tag-active">ALWAYS ACTIVE</span>
+            <span class="tag">0 ms &middot; Local</span>
+          </div>
+          <p class="plugin-desc">
+            Built-in final failover tier. Uses local clock/holiday plugins, cached <code>offline_deck.json</code> captions,
+            and Cabin Fever survival logic whenever all configured network/cloud models are unreachable or disabled.
+          </p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 id="model-form-title">Add New Model Provider</h2>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-cancel-edit-model" style="display:none">Cancel Edit</button>
+        </div>
+        <form id="model-provider-form">
+          <input type="hidden" id="mp-id" value="" />
+          <div class="settings-grid">
+            <div class="form-row">
+              <label for="mp-name">Provider Name</label>
+              <input type="text" id="mp-name" placeholder="e.g. MacBook Pro Ollama or Gemini Cloud" required />
+            </div>
+            <div class="form-row">
+              <label for="mp-type">Provider Type</label>
+              <select id="mp-type">
+                <option value="openai_compat">OpenAI-Compatible (/v1 — Ollama, llama.cpp, OpenRouter)</option>
+                <option value="gemini_native">Google Gemini (Native google-genai)</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label for="mp-base-url">Base URL</label>
+              <input type="text" id="mp-base-url" placeholder="http://host.docker.internal:11434/v1" />
+              <span class="setting-help">Use <code>http://host.docker.internal:11434/v1</code> for host Ollama from Docker.</span>
+            </div>
+            <div class="form-row">
+              <label for="mp-api-key">API Key <span class="muted">(optional for local Ollama)</span></label>
+              <input type="password" id="mp-api-key" placeholder="Leave blank for local server or to keep existing key" autocomplete="off" />
+            </div>
+            <div class="form-row">
+              <label for="mp-model">Model Name</label>
+              <div class="model-fetch-row">
+                <input type="text" id="mp-model" placeholder="e.g. qwen2.5:7b or gemini-2.5-flash-lite" required />
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-fetch-models">Fetch Models</button>
+              </div>
+              <select id="mp-fetched-select" style="display:none; margin-top:6px;" aria-label="Fetched models dropdown"></select>
+            </div>
+            <div class="form-row">
+              <label for="mp-timeout">Timeout (seconds)</label>
+              <input type="number" id="mp-timeout" min="1" max="120" step="1" value="10" required />
+              <span class="setting-help">Fast <code>GET /models</code> probe fails sleeping hosts in 1.5s.</span>
+            </div>
+          </div>
+          <div class="btn-row">
+            <button type="submit" class="btn btn-primary" id="btn-save-model">Add Provider to Chain</button>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <!-- TAB 3: Soul & Memory Inspector -->
+    <section id="tab-soul" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Living Soul Identity <span class="muted">(persisted in ./data/soul/identity.json)</span></h2>
+          </div>
+          <div class="btn-row">
+            <button class="btn btn-secondary btn-sm" id="btn-sim-isolation">Simulate Isolation (Cabin Fever)</button>
+            <button class="btn btn-primary btn-sm" id="btn-sim-reconnection">Simulate Reconnection</button>
+            <button class="btn btn-secondary btn-sm" id="btn-run-reflection">Reflect Now</button>
+            <button class="btn btn-danger btn-sm" id="btn-reset-soul">Reset Soul (Newborn)</button>
+          </div>
+        </div>
+
+        <div class="context-strip" id="soul-stats-strip">Loading soul identity...</div>
+        <p class="soul-voice-summary" id="soul-voice-summary"></p>
+
+        <div class="trait-bars-grid" id="soul-trait-bars"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>Core Memories <span class="muted">(./data/soul/core_memories.json &middot; auto-distilled every 6 LLM cycles)</span></h2>
+        </div>
+        <form id="add-memory-form" class="memory-add-row">
+          <select id="memory-category" aria-label="Memory category">
+            <option value="custom">custom</option>
+            <option value="inside_joke">inside_joke</option>
+            <option value="routine">routine</option>
+            <option value="weather">weather</option>
+            <option value="sports">sports</option>
+            <option value="holiday">holiday</option>
+            <option value="milestone">milestone</option>
+          </select>
+          <input type="text" id="memory-text" maxlength="200" placeholder="Add a core memory or inside joke (plain ASCII English)..." required />
+          <button type="submit" class="btn btn-primary btn-sm">Add Memory</button>
+        </form>
+        <div id="soul-memories-list" class="plugin-cards" style="margin-top:12px;">
+          <p class="muted">No core memories recorded yet.</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>Episodic Thought Imprints &amp; Offline Deck <span class="muted">(<a href="/api/soul/episodic-log" target="_blank" style="color:#79c0ff">/api/soul/episodic-log</a>)</span></h2>
+          <span class="tag" id="offline-deck-tag">Offline Deck: --</span>
+        </div>
+        <div id="soul-episodic-list" class="history-list">
+          <p class="muted">No episodic entries yet.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: Plugin Hub -->
+    <section id="tab-hub" class="tab-panel">
+      <!-- Remote GitHub Plugin Registry -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>GitHub Plugin Registry <span class="muted">(live remote <code>registry.json</code> &middot; SHA-256 verified)</span></h2>
+          </div>
+          <div class="btn-row">
+            <span class="tag" id="registry-status-tag">Not checked yet</span>
+            <button class="btn btn-primary btn-sm" id="btn-check-registry">Check for Updates</button>
+          </div>
+        </div>
+        <div class="context-strip" id="registry-meta-strip">
+          Click &ldquo;Check for Updates&rdquo; to fetch live plugins from GitHub.
+        </div>
+        <div id="remote-registry-list" class="hub-grid" style="margin-top:12px;">
+          <p class="muted">Click &ldquo;Check for Updates&rdquo; to load remote GitHub plugins.</p>
+        </div>
+      </div>
+
+      <!-- Installed Plugins -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Installed Plugins <span class="muted">(volume-mounted from ./plugins/)</span></h2>
+          </div>
+          <button class="btn btn-secondary" id="btn-reload-plugins">Hot-Reload Plugins</button>
+        </div>
+        <div id="installed-plugins-list" class="plugin-cards">
+          <p class="muted">Loading installed plugins...</p>
+        </div>
+      </div>
+
+      <!-- Local Hub Registry & Zip Upload -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Local Plugin Hub <span class="muted">(./hub_registry/ &amp; .zip Upload)</span></h2>
+          </div>
+          <label class="btn btn-primary upload-label">
+            Upload Plugin .zip
+            <input type="file" id="hub-zip-upload" accept=".zip" hidden />
+          </label>
+        </div>
+        <div id="hub-registry-list" class="hub-grid">
+          <p class="muted">Loading hub packages...</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: Character Progression & Daily Evolution Proposals -->
+    <section id="tab-evolution" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Daily Evolution Telemetry <span class="muted">(1 multimodal AI review/day &middot; stitched 2&times;2 screenshot)</span></h2>
+          </div>
+          <button class="btn btn-primary" id="btn-generate-proposal">Generate Proposal Now</button>
+        </div>
+        <div id="evolution-metrics" class="context-strip">Loading daily metrics...</div>
+        <div class="snapshot-sheet-wrap">
+          <img
+            id="evolution-snapshot-sheet"
+            alt="Today's stitched 2x2 e-ink screen snapshots"
+            style="display:none"
+          />
+          <p class="muted" id="evolution-snapshot-empty">Snapshots accumulate automatically across today's distinct moods (up to 4/day).</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>AI Change Proposals <span class="muted">(ready to feed to <code>agy</code> CLI &middot; saved in ./data/proposals/)</span></h2>
+        </div>
+        <div id="proposals-list" class="plugin-cards">
+          <p class="muted">No proposals generated yet. Click "Generate Proposal Now" to analyze today's logs and screenshots.</p>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div id="toast" class="toast" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

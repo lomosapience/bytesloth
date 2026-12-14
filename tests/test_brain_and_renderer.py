@@ -1,0 +1,122 @@
+"""Tests for SlothBrain, JSON rolling history, 1-bit sprites (88x96), and FrameRenderer (250x122)."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+from PIL import Image, ImageStat
+
+from app.config import Settings
+from app.core.brain import JsonHistoryStore, SlothBrain, make_history_entry
+from app.core.plugin_manager import PluginManager
+from app.core.renderer import CANVAS_HEIGHT, CANVAS_WIDTH, FrameRenderer
+from app.models import sanitize_caption
+
+
+def test_all_builtin_plugin_sprites_are_1bit_100x102_4frame(tmp_path: Path) -> None:
+    settings = Settings(data_dir=str(tmp_path / "data"))
+    pm = PluginManager(settings)
+    total_emotions = 0
+    total_frames = 0
+    for lp in pm.list_plugins():
+        for emotion in lp.manifest.sprites:
+            frames = lp.plugin.sprite_frames(emotion)
+            assert len(frames) == 4, f"Expected 4 animation frames for {lp.manifest.id}/{emotion}"
+            for p in frames:
+                assert p.exists(), f"Missing sprite frame: {p}"
+                with Image.open(p) as img:
+                    assert img.mode == "1", f"Sprite {p} must be 1-bit"
+                    assert img.size == (100, 102), f"Sprite {p} must be 100x102, got {img.size}"
+                total_frames += 1
+            total_emotions += 1
+    assert total_emotions == 44
+    assert total_frames == 176
+
+
+def test_sanitize_caption_plain_ascii_limit() -> None:
+    raw = "Visca el Barça!! 🚀🔥 Let's ship clean code at 30°C—no emojis and strictly under seventy characters!"
+    cleaned = sanitize_caption(raw)
+    assert len(cleaned) <= 70
+    assert cleaned.isascii()
+    assert "Barca" in cleaned
+    assert "🚀" not in cleaned
+
+
+def test_brain_sleep_short_circuit_and_non_repeating_history(tmp_path: Path) -> None:
+    settings = Settings(gemini_api_key="fake-must-not-call", data_dir=str(tmp_path / "data"))
+    pm = PluginManager(settings)
+    brain = SlothBrain(settings)
+
+    sleep_sc = pm.find_scenario("sleep_mode")
+    assert sleep_sc is not None
+    sleep_ctx = asyncio.run(pm.build_scenario_context(sleep_sc))
+    res = asyncio.run(brain.decide(sleep_ctx, pm.get_plugin(sleep_ctx.active_plugin_id), []))
+    assert res.used_llm is False
+    assert res.frame_state.is_sleep is True
+    assert res.frame_state.emotion == "sleep"
+
+    # Offline fallback non-repetition & JSONL behavior log verification
+    offline_brain = SlothBrain(Settings(gemini_api_key="", data_dir=str(tmp_path / "data")))
+    store = JsonHistoryStore(tmp_path / "data" / "behavior_log.jsonl")
+    fika_sc = pm.find_scenario("swedish_fika_break")
+    assert fika_sc is not None
+    fika_ctx = asyncio.run(pm.build_scenario_context(fika_sc))
+    fika_lp = pm.get_plugin("swedish_fika")
+
+    r1 = asyncio.run(offline_brain.decide(fika_ctx, fika_lp, store.get_recent_captions(10)))
+    store.record(
+        make_history_entry(
+            source="scenario:swedish_fika_break",
+            frame_state=r1.frame_state,
+            reason=r1.reason,
+            used_llm=False,
+            model="offline",
+            context_summary=r1.context_summary,
+            prompt_preview=r1.prompt_preview,
+            resolved=fika_ctx,
+        )
+    )
+    r2 = asyncio.run(
+        offline_brain.decide(
+            fika_ctx,
+            fika_lp,
+            store.get_recent_captions(10),
+            previous_state=r1.frame_state,
+            recent_log_json=store.format_recent_for_llm(),
+        )
+    )
+    assert r1.frame_state.caption != r2.frame_state.caption
+    assert r1.reason
+    log_file = tmp_path / "data" / "behavior_log.jsonl"
+    assert log_file.exists()
+    lines = [l for l in log_file.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert len(lines) == 1
+    assert '"reason"' in lines[0] and '"transition"' in lines[0]
+
+
+def test_renderer_dark_mode_and_idle_animation(tmp_path: Path) -> None:
+    settings = Settings(gemini_api_key="", data_dir=str(tmp_path / "data"))
+    pm = PluginManager(settings)
+    brain = SlothBrain(settings)
+    renderer = FrameRenderer(pm)
+
+    barca_sc = pm.find_scenario("barca_goal")
+    sleep_sc = pm.find_scenario("sleep_mode")
+    assert barca_sc and sleep_sc
+
+    day_ctx = asyncio.run(pm.build_scenario_context(barca_sc))
+    day_res = asyncio.run(brain.decide(day_ctx, pm.get_plugin("fc_barcelona"), []))
+    day_frames = [renderer.render(day_res.frame_state, day_ctx, anim_frame=i) for i in range(4)]
+
+    for f in day_frames:
+        assert f.size == (CANVAS_WIDTH, CANVAS_HEIGHT)
+        assert f.mode == "1"
+    assert len({f.tobytes() for f in day_frames}) == 4  # Motion actually animates pixels
+
+    sleep_ctx = asyncio.run(pm.build_scenario_context(sleep_sc))
+    sleep_res = asyncio.run(brain.decide(sleep_ctx, pm.get_plugin("core_hoodie"), []))
+    sleep_img = renderer.render(sleep_res.frame_state, sleep_ctx, anim_frame=0)
+
+    assert ImageStat.Stat(day_frames[0].convert("L")).mean[0] > 150
+    assert ImageStat.Stat(sleep_img.convert("L")).mean[0] < 100

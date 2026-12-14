@@ -1,0 +1,126 @@
+"""Tests for ByteSloth remote GitHub Plugin Registry client (`app/core/registry.py`) and API."""
+
+from __future__ import annotations
+
+import hashlib
+import shutil
+from pathlib import Path
+
+import httpx
+from fastapi.testclient import TestClient
+
+from app.config import Settings
+from app.core.plugin_manager import PluginManager
+from app.core.registry import PluginRegistryClient, parse_semver
+from app.core.service import ByteSlothService
+from app.main import create_app
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+def test_parse_semver_ordering() -> None:
+    assert parse_semver("1.0.0") < parse_semver("1.0.1")
+    assert parse_semver("1.9.0") < parse_semver("2.0.0")
+    assert parse_semver("v2.0.0") == (2, 0, 0)
+
+
+def test_registry_seeding_auth_header_sha256_and_install(tmp_path: Path) -> None:
+    plugins_dir = tmp_path / "plugins"
+    shutil.copytree(PROJECT_ROOT / "plugins", plugins_dir)
+    data_dir = tmp_path / "data"
+
+    zip_bytes = (PROJECT_ROOT / "hub_registry" / "docker_health_monitor.zip").read_bytes()
+    valid_sha = hashlib.sha256(zip_bytes).hexdigest()
+
+    seen_auth_headers: list[str] = []
+    registry_url = "https://raw.githubusercontent.com/lomosapience/bytesloth-plugins/main/registry.json"
+    zip_url = "https://raw.githubusercontent.com/lomosapience/bytesloth-plugins/main/dist/docker_health_monitor-1.2.0.zip"
+    bad_zip_url = "https://raw.githubusercontent.com/lomosapience/bytesloth-plugins/main/dist/tampered-1.0.0.zip"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_auth_headers.append(request.headers.get("authorization", ""))
+        if str(request.url) == registry_url:
+            return httpx.Response(
+                200,
+                json={
+                    "schema_version": 1,
+                    "repository": "lomosapience/bytesloth-plugins",
+                    "plugins": [
+                        {
+                            "id": "docker_health_monitor",
+                            "name": "Docker Health Monitor",
+                            "version": "1.2.0",
+                            "min_core_version": "2.0.0",
+                            "description": "Monitors local Docker endpoints.",
+                            "priority": 75,
+                            "changelog": "Added container health checks.",
+                            "download_url": zip_url,
+                            "sha256": valid_sha,
+                            "size_bytes": len(zip_bytes),
+                            "preview_sprite_url": "https://raw.githubusercontent.com/lomosapience/bytesloth-plugins/main/plugins/docker_health_monitor/sprites/healthy/frame_0.png",
+                            "sprites": ["healthy", "alert_down"],
+                        },
+                        {
+                            "id": "tampered_pkg",
+                            "name": "Tampered Package",
+                            "version": "1.0.0",
+                            "min_core_version": "2.0.0",
+                            "description": "Should fail SHA-256 verification.",
+                            "priority": 50,
+                            "download_url": bad_zip_url,
+                            "sha256": "0" * 64,
+                        },
+                    ],
+                },
+            )
+        if str(request.url) == zip_url:
+            return httpx.Response(200, content=zip_bytes)
+        if str(request.url) == bad_zip_url:
+            return httpx.Response(200, content=b"not-matching-bytes")
+        return httpx.Response(404)
+
+    settings = Settings(
+        display_backend="mock",
+        gemini_api_key="",
+        plugins_dir=str(plugins_dir),
+        data_dir=str(data_dir),
+        hub_registry_dir=str(PROJECT_ROOT / "hub_registry"),
+        plugin_registry_url=registry_url,
+        github_registry_token="dummy-private-token-for-test",
+    )
+    pm = PluginManager(settings)
+    pm.update_plugin("weather_outfits", enabled=False)
+    pm.update_plugin("system_vitals", new_settings={"check_connectivity": False})
+    pm.update_plugin("swedish_fika", new_settings={"enable_winter_blues": False})
+    pm.update_plugin("jewish_holidays", new_settings={"use_live_hebcal": False})
+    pm.update_plugin("biathlon", new_settings={"use_live_ical": False})
+
+    reg_client = PluginRegistryClient(
+        settings, pm, http_transport=httpx.MockTransport(handler)
+    )
+    service = ByteSlothService(settings, plugin_manager=pm, registry=reg_client)
+    app = create_app(settings, service=service, run_scheduler=False)
+
+    # Default registry_sources.json auto-seeded inside <data_dir>/config/
+    assert (data_dir / "config" / "registry_sources.json").exists()
+
+    with TestClient(app) as client:
+        # 1. Check for Updates fetches remote registry.json with Bearer token header
+        r_check = client.post("/api/registry/check")
+        assert r_check.status_code == 200
+        payload = r_check.json()
+        assert payload["repository"] == "lomosapience/bytesloth-plugins"
+        assert payload["token_configured"] is True
+        assert len(payload["plugins"]) == 2
+        assert seen_auth_headers[0] == "Bearer dummy-private-token-for-test"
+
+        # 2. Tampered archive fails SHA-256 verification with 400
+        r_bad = client.post("/api/registry/install/tampered_pkg")
+        assert r_bad.status_code == 400
+        assert "SHA-256 mismatch" in r_bad.json()["detail"]
+
+        # 3. Valid archive installs cleanly and hot-reloads
+        r_ok = client.post("/api/registry/install/docker_health_monitor")
+        assert r_ok.status_code == 200
+        assert r_ok.json()["installed"] == "docker_health_monitor"
+        assert (plugins_dir / "docker_health_monitor" / "plugin.yaml").exists()

@@ -1,0 +1,58 @@
+id: system_vitals
+name: System Vitals & Autonomous Guard
+version: "1.0.0"
+description: Monitors CPU temperature, memory usage, CPU load, disk space, Pi under-voltage, and internet connectivity. Operates autonomously offline during critical alerts.
+enabled: true
+priority: 100
+ttl_seconds: 30
+persona_hint: >
+  Self-aware cyber-sloth monitoring its own Raspberry Pi hardware vitals (CPU temperature,
+  RAM, CPU load, SD disk space, power stability, and Wi-Fi connectivity). Stays calm when
+  healthy and delivers clear, punchy diagnostic warnings when overheating, low on memory,
+  pegged on CPU, or offline.
+sprites:
+  overheat: "Close-up cyber-sloth with thermometer in mouth, rising heat steam, sweat drops, and flame icon on visor."
+  low_memory: "Close-up dizzy cyber-sloth clutching forehead with floating microchip glitch pixels and empty RAM bar on visor."
+  cpu_overload: "Close-up stressed cyber-sloth with raised cyber-paws, sparks and gears popping, and warning triangle on visor."
+  offline: "Close-up puzzled cyber-sloth holding an unplugged cord with crossed-out Wi-Fi icon floating nearby and on visor."
+settings:
+  - key: temp_crit_c
+    label: Critical CPU Temperature (C)
+    type: number
+    default: 78
+    description: Triggers autonomous overheat alert when CPU thermal sensor reaches or exceeds this temperature.
+  - key: mem_crit_pct
+    label: Critical Memory Usage (%)
+    type: number
+    default: 88
+    description: Triggers autonomous low-memory alert when RAM usage reaches or exceeds this percentage.
+  - key: cpu_crit_pct
+    label: Critical CPU Utilization (%)
+    type: number
+    default: 92
+    description: Triggers CPU overload alert when CPU utilization reaches or exceeds this percentage.
+  - key: disk_crit_pct
+    label: Critical Disk Usage (%)
+    type: number
+    default: 92
+    description: Triggers critical storage warning when disk usage reaches or exceeds this percentage.
+  - key: check_connectivity
+    label: Monitor Internet Connectivity
+    type: boolean
+    default: true
+    description: Performs a lightweight TCP reachability probe; switches to autonomous offline mode if disconnected.
+  - key: connectivity_host
+    label: Connectivity Probe Host
+    type: string
+    default: "1.1.1.1"
+    description: Lightweight TCP host checked to verify network connectivity.
+  - key: connectivity_port
+    label: Connectivity Probe Port
+    type: number
+    default: 53
+    description: TCP port for connectivity probe (53 for DNS over TCP).
+  - key: connectivity_timeout_sec
+    label: Connectivity Timeout (seconds)
+    type: number
+    default: 2.0
+    description: Maximum wait time for the connectivity probe before declaring offline mode.
