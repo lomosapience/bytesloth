@@ -74,6 +74,11 @@ Lock down the Raspberry Pi host, container boundary, and Admin Dashboard using d
   3. Syncs updated `./plugins/` to the Pi via `rsync` and calls `POST http://<pi-vpn-ip>:8080/api/plugins/reload` for zero-downtime hot-reload (or triggers SSH image rebuild if core `app/` changed).
   4. Marks the proposal `applied` on the Pi.
 
-### Iteration D — Git Repository & Optional Container Registry
-- Initialize Git repo (`git init` + `.gitignore` excluding `.env`, `.venv/`, `data/snapshots/`, `data/behavior_log.jsonl`) so evolution changes can be versioned and rolled back cleanly.
-- Optionally log in to **GitHub Container Registry (`ghcr.io`)** or **Docker Hub** if moving beyond direct SSH image pushes.
+### Iteration D — Decoupled Core Updates & Generic Plugin Platform *(Planned)*
+Keep ByteSloth core minimal and decoupled from individual plugins so core releases are rare, clean, and independent of plugin churn:
+- **Generic Declarative Plugin UI Bridge *(Completed in v2.0)*:** Any plugin can declare `ui_panel` (`two_column_tracker`) and `setup_guide` in `plugin.yaml` and implement `get_ui_state()` + `handle_action()` in `provider.py`, served via `GET /api/plugins/{id}/view` and `POST /api/plugins/{id}/action/{action}` with zero plugin-specific routes or frontend code in core.
+- **Core Version & Update Checker *(Future Core Feature)*:**
+  - Track `CORE_VERSION` in `app/config.py` / `app/main.py` and check `lomosapience/bytesloth` GitHub Releases / tags from the Admin Dashboard (similar to the Plugin Hub update checker).
+  - Show a clean `"Core Update Available"` banner with release changelog and copyable Pi update commands (or optional webhook/watchtower container image pull if publishing to GHCR).
+  - Enforce `min_core_version` compatibility hints in the Plugin Hub whenever a new registry plugin requires a newer ByteSloth core release.
+- **Optional Container Registry (`ghcr.io`):** Optionally build & publish `linux/arm64` images via GitHub Actions so Raspberry Pi upgrades become a single `docker compose pull && docker compose up -d` instead of building on-device.

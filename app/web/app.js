@@ -69,21 +69,9 @@
   const registryStatusTag = document.getElementById("registry-status-tag");
   const btnCheckRegistry = document.getElementById("btn-check-registry");
 
-  // Home LAN Radar DOM
-  const tabBtnRadar = document.getElementById("tab-btn-radar");
-  const radarCountBadge = document.getElementById("radar-count-badge");
-  const radarStatusTag = document.getElementById("radar-status-tag");
-  const radarMetaStrip = document.getElementById("radar-meta-strip");
-  const radarActiveEventBanner = document.getElementById("radar-active-event-banner");
-  const radarSetupDetails = document.getElementById("radar-setup-details");
-  const radarSetupSummary = document.getElementById("radar-setup-summary");
-  const radarInstallCmd = document.getElementById("radar-install-cmd");
-  const btnCopyRadarCmd = document.getElementById("btn-copy-radar-cmd");
-  const radarDevicesCount = document.getElementById("radar-devices-count");
-  const radarFriendsCount = document.getElementById("radar-friends-count");
-  const radarDevicesList = document.getElementById("radar-devices-list");
-  const radarFriendsList = document.getElementById("radar-friends-list");
-  const btnRefreshRadar = document.getElementById("btn-refresh-radar");
+  // Generic Dynamic Plugin Panels DOM
+  const dynamicPluginTabs = document.getElementById("dynamic-plugin-tabs");
+  const dynamicPluginPanels = document.getElementById("dynamic-plugin-panels");
 
   const btnPreview = document.getElementById("btn-preview-sprite");
   const btnRefresh = document.getElementById("btn-refresh");
@@ -106,15 +94,16 @@
   let modelsCache = [];
   let lastPluginsSignature = "";
   let lastModelsSignature = "";
-  let lastRadarSignature = "";
-  let radarSetupToggledByUser = false;
+  let activeTabName = "screen";
+  const lastDynamicViewSignatures = {};
+  const panelGuideToggledByUser = {};
   let toastTimer = null;
   let motionEnabled = true;
   let motionIntervalSec = 0.5;
   let cadenceMode = "web";
   let animPollTimer = null;
   const openSettingsPlugins = new Set();
-  const openGuidePlugins = new Set(["lan_radar"]);
+  const openGuidePlugins = new Set();
   const lastEventAiResult = {};
 
   function showToast(message) {
@@ -138,8 +127,8 @@
     ) {
       return true;
     }
-    // Preserve half-filled Special Date / Calendar Event / Radar inputs even if focus briefly leaves the field
-    const draftInputs = container.querySelectorAll(".de-date-input, .de-time-input, .de-desc-input, .radar-name-input[data-dirty='1']");
+    // Preserve half-filled Special Date / Calendar Event / Plugin Panel inputs even if focus briefly leaves the field
+    const draftInputs = container.querySelectorAll(".de-date-input, .de-time-input, .de-desc-input, .tracker-inline-input[data-dirty='1']");
     for (const el of draftInputs) {
       if ((el.value || "").trim() !== "") return true;
     }
@@ -262,6 +251,7 @@
   }
 
   function switchTab(tabName) {
+    activeTabName = tabName;
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       const active = btn.dataset.tab === tabName;
       btn.classList.toggle("active", active);
@@ -772,10 +762,9 @@
           `
           : "";
 
-        const openRadarBtn =
-          p.id === "lan_radar"
-            ? `<button type="button" class="btn btn-primary btn-sm btn-open-radar-tab">Open Home Radar &rarr;</button>`
-            : "";
+        const openPanelBtn = p.ui_panel
+          ? `<button type="button" class="btn btn-primary btn-sm btn-open-plugin-panel" data-plugin-id="${escapeHtml(p.id)}">Open ${escapeHtml(p.ui_panel.tab_label || p.name)} &rarr;</button>`
+          : "";
 
         return `
           <article class="${cardClasses}">
@@ -792,7 +781,7 @@
                 <p class="plugin-desc">${escapeHtml(p.description)}</p>
               </div>
               <div class="plugin-actions">
-                ${openRadarBtn}
+                ${openPanelBtn}
                 <label class="toggle-label">
                   <input type="checkbox" class="plugin-enable-toggle" data-plugin-id="${escapeHtml(p.id)}" ${p.enabled ? "checked" : ""} />
                   <span>${p.enabled ? "Enabled" : "Disabled"}</span>
@@ -853,22 +842,14 @@
       });
     });
 
-    installedPluginsList.querySelectorAll(".btn-open-radar-tab").forEach((btn) => {
-      btn.addEventListener("click", () => switchTab("radar"));
-    });
-
-    installedPluginsList.querySelectorAll(".btn-copy-md-code").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const codeEl = btn.closest(".md-code-wrap")?.querySelector("code");
-        if (!codeEl) return;
-        try {
-          await navigator.clipboard.writeText((codeEl.textContent || "").trim());
-          showToast("Copied command to clipboard!");
-        } catch (_) {
-          showToast("Select & copy the code block");
-        }
+    installedPluginsList.querySelectorAll(".btn-open-plugin-panel").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const pid = btn.dataset.pluginId;
+        if (pid) switchTab(`plugin-${pid}`);
       });
     });
+
+    bindCopyCodeButtons(installedPluginsList);
 
     // Pressing Enter inside Special Date / Calendar inputs submits "Add & Ask AI" instead of outer form
     installedPluginsList
@@ -1674,352 +1655,393 @@
     });
   }
 
-  // ---- Home LAN Radar Two-Panel Renderer ----
+  // ---- Generic Declarative Plugin Panel Renderer (`ui_panel`) ----
 
-  function formatAgo(seconds) {
-    if (seconds === null || seconds === undefined) return "never";
-    if (seconds < 60) return `${seconds}s ago`;
-    const mins = Math.floor(seconds / 60);
-    if (mins < 60) return `${mins}m ago`;
-    const hrs = Math.floor(mins / 60);
-    return `${hrs}h ${mins % 60}m ago`;
+  function bindCopyCodeButtons(rootEl) {
+    if (!rootEl) return;
+    rootEl.querySelectorAll(".btn-copy-md-code").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const codeEl = btn.closest(".md-code-wrap")?.querySelector("code");
+        if (!codeEl) return;
+        try {
+          await navigator.clipboard.writeText((codeEl.textContent || "").trim());
+          showToast("Copied command to clipboard!");
+        } catch (_) {
+          showToast("Select & copy the code block");
+        }
+      });
+    });
   }
 
-  function suggestFriendName(dev) {
-    const raw = String(dev.hostname || "").trim();
-    if (!raw) return "";
-    // e.g. "Sergeis-iPhone" -> "Sergei", "Anna-Phone" -> "Anna"
-    const cleaned = raw
-      .replace(/[-_ ]?(iphone|ipad|android|phone|pixel|galaxy|macbook|laptop|watch|air).*$/i, "")
-      .replace(/['’]s$/i, "")
-      .replace(/s$/i, (m, offset, str) => (raw.toLowerCase().includes("iphone") && str.length > 4 ? "" : m))
-      .replace(/[-_]+/g, " ")
-      .trim();
-    return (cleaned || raw).slice(0, 32);
+  function toneTagClass(tone) {
+    if (tone === "ok") return "tag tag-active";
+    if (tone === "warn") return "tag tag-warn";
+    return "tag";
   }
 
-  function renderRadar(radar, { forceDomRefresh = false } = {}) {
-    if (!tabBtnRadar) return;
-    if (!radar || !radar.installed) {
-      tabBtnRadar.style.display = "none";
-      return;
+  function btnStyleClass(style) {
+    if (style === "primary") return "btn btn-primary btn-sm";
+    if (style === "secondary") return "btn btn-secondary btn-sm";
+    return "btn btn-ghost btn-sm";
+  }
+
+  function renderTrackerCardItem(item) {
+    const cls = [
+      "tracker-item",
+      item.highlight === "warn" ? "is-warn" : "",
+      item.highlight === "muted" || item.online === false ? "is-offline" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+
+    const tagsHtml = (item.tags || [])
+      .map((t) => `<span class="${toneTagClass(t.tone)}">${escapeHtml(t.text)}</span>`)
+      .join("");
+
+    const dotHtml =
+      item.online !== undefined && item.online !== null
+        ? `<span class="tracker-dot ${item.online ? "online" : ""}"></span>`
+        : "";
+
+    let actionsHtml = "";
+    if (item.input || (item.actions && item.actions.length)) {
+      const inpHtml = item.input
+        ? `<input
+            type="text"
+            class="tracker-inline-input"
+            data-key="${escapeHtml(item.input.key || "value")}"
+            maxlength="${escapeHtml(item.input.max_length || 60)}"
+            value="${escapeHtml(item.input.value || "")}"
+            placeholder="${escapeHtml(item.input.placeholder || "")}"
+          />`
+        : "";
+      const btnsHtml = (item.actions || [])
+        .map(
+          (act) => `
+            <button
+              type="button"
+              class="${btnStyleClass(act.style)} btn-plugin-action"
+              data-action="${escapeHtml(act.name)}"
+              data-include-input="${act.include_input ? "1" : ""}"
+              data-payload="${escapeHtml(JSON.stringify(act.payload || {}))}"
+              data-prompt="${escapeHtml(act.prompt ? JSON.stringify(act.prompt) : "")}"
+            >${escapeHtml(act.label)}</button>
+          `
+        )
+        .join("");
+      actionsHtml = `<div class="tracker-action-row">${inpHtml}${btnsHtml}</div>`;
     }
 
-    tabBtnRadar.style.display = "";
-    const counts = radar.counts || {};
-    const badgeVal = counts.newcomers > 0 ? `!${counts.newcomers}` : String(counts.friends_home ?? 0);
-    if (radarCountBadge) radarCountBadge.textContent = badgeVal;
-
-    const status = radar.scanner_status || "not_configured";
-    if (radarStatusTag) {
-      if (!radar.enabled) {
-        radarStatusTag.className = "tag";
-        radarStatusTag.textContent = "Plugin Disabled";
-      } else if (status === "active") {
-        radarStatusTag.className = "tag tag-active";
-        radarStatusTag.textContent = `Active (${formatAgo(radar.snapshot_age_seconds)})`;
-      } else if (status === "stale") {
-        radarStatusTag.className = "tag tag-warn";
-        radarStatusTag.textContent = `Stale (${formatAgo(radar.snapshot_age_seconds)}) — Dormant`;
-      } else if (status === "invalid") {
-        radarStatusTag.className = "tag tag-warn";
-        radarStatusTag.textContent = "Invalid Snapshot — Dormant";
-      } else {
-        radarStatusTag.className = "tag";
-        radarStatusTag.textContent = "Host Probe Not Set Up — Dormant";
-      }
-    }
-
-    if (radarSetupDetails && !radarSetupToggledByUser) {
-      radarSetupDetails.open = status !== "active";
-    }
-
-    if (radarMetaStrip) {
-      radarMetaStrip.innerHTML = `
-        <span><strong>Snapshot:</strong> <code>${escapeHtml(radar.snapshot_path || "/app/radar/snapshot.json")}</code></span>
-        <span><strong>Subnet:</strong> ${escapeHtml(radar.subnet || "--")}</span>
-        <span><strong>Online:</strong> ${escapeHtml(counts.online ?? 0)} / ${escapeHtml(counts.total ?? 0)}</span>
-        <span><strong>Newcomers:</strong> ${escapeHtml(counts.newcomers ?? 0)}</span>
-        <span><strong>Friends Home:</strong> ${escapeHtml(counts.friends_home ?? 0)} / ${escapeHtml(counts.friends_total ?? 0)}</span>
+    let subItemsHtml = "";
+    if (item.sub_items && item.sub_items.length) {
+      subItemsHtml = `
+        <div class="tracker-sub-items">
+          ${item.sub_items
+            .map((sub) => {
+              const subDot =
+                sub.online !== undefined && sub.online !== null
+                  ? `<span class="tracker-dot ${sub.online ? "online" : ""}"></span>`
+                  : "";
+              const subBtns = (sub.actions || [])
+                .map(
+                  (act) => `
+                    <button
+                      type="button"
+                      class="${btnStyleClass(act.style)} btn-plugin-action"
+                      data-action="${escapeHtml(act.name)}"
+                      data-payload="${escapeHtml(JSON.stringify(act.payload || {}))}"
+                      data-prompt="${escapeHtml(act.prompt ? JSON.stringify(act.prompt) : "")}"
+                    >${escapeHtml(act.label)}</button>
+                  `
+                )
+                .join("");
+              return `
+                <div class="tracker-sub-row">
+                  <div>
+                    ${subDot}
+                    <strong>${escapeHtml(sub.title)}</strong>
+                    ${sub.meta ? `<span class="tracker-item-meta">${escapeHtml(sub.meta)}</span>` : ""}
+                  </div>
+                  <div class="btn-row">${subBtns}</div>
+                </div>
+              `;
+            })
+            .join("")}
+        </div>
       `;
     }
 
-    if (radarActiveEventBanner) {
-      const ev = radar.active_event;
-      if (ev) {
-        const isNew = ev.type === "newcomer";
-        radarActiveEventBanner.style.display = "flex";
-        radarActiveEventBanner.className = `radar-event-banner ${isNew ? "newcomer" : ""}`;
-        const label =
-          ev.type === "friend_arrived"
-            ? `Active E-Ink Banner: Welcome Home, ${ev.label}!`
-            : ev.type === "friend_left"
-            ? `Active E-Ink Banner: See You Later, ${ev.label}`
-            : `Active E-Ink Alert: Newcomer detected (${ev.label}${ev.ip ? " / " + ev.ip : ""})`;
-        radarActiveEventBanner.innerHTML = `
-          <span><strong>${escapeHtml(label)}</strong></span>
-          <button type="button" class="btn btn-ghost btn-sm" id="btn-radar-dismiss">Dismiss Banner</button>
-        `;
-        document.getElementById("btn-radar-dismiss")?.addEventListener("click", () => {
-          runAction(
-            () => apiJson("/api/radar/dismiss", { method: "POST" }),
-            "Radar banner dismissed"
-          );
-        });
-      } else {
-        radarActiveEventBanner.style.display = "none";
-      }
+    return `
+      <article class="${cls}">
+        <div class="tracker-item-head">
+          <div class="tracker-item-title">
+            ${dotHtml}
+            <strong>${escapeHtml(item.title)}</strong>
+            ${tagsHtml}
+          </div>
+          ${item.time_label ? `<span class="history-time">${escapeHtml(item.time_label)}</span>` : ""}
+        </div>
+        ${item.meta ? `<div class="tracker-item-meta">${escapeHtml(item.meta)}</div>` : ""}
+        ${actionsHtml}
+        ${subItemsHtml}
+      </article>
+    `;
+  }
+
+  function renderDynamicPluginPanel(pluginId, data, { forceDomRefresh = false } = {}) {
+    const panelEl = document.getElementById(`tab-plugin-${pluginId}`);
+    const badgeEl = document.getElementById(`tab-badge-plugin-${pluginId}`);
+    if (!panelEl || !data) return;
+
+    const spec = data.ui_panel || {};
+    const view = data.view || {};
+    if (badgeEl && view.badge !== undefined && view.badge !== null) {
+      badgeEl.textContent = String(view.badge);
     }
 
     const sig = JSON.stringify({
-      status,
-      devices: radar.devices || [],
-      friends: radar.friends || [],
+      enabled: data.enabled,
+      setup_guide: data.setup_guide,
+      view,
     });
-    if (
-      !forceDomRefresh &&
-      (sig === lastRadarSignature ||
-        isEditingInside(radarDevicesList) ||
-        isEditingInside(radarFriendsList))
-    ) {
+    if (!forceDomRefresh && (sig === lastDynamicViewSignatures[pluginId] || isEditingInside(panelEl))) {
       return;
     }
-    lastRadarSignature = sig;
+    lastDynamicViewSignatures[pluginId] = sig;
 
-    const devices = radar.devices || [];
-    const friends = radar.friends || [];
-    if (radarDevicesCount) {
-      radarDevicesCount.textContent = `${counts.online ?? 0} online / ${devices.length} seen`;
-    }
-    if (radarFriendsCount) {
-      radarFriendsCount.textContent = `${counts.friends_home ?? 0} / ${friends.length} home`;
-    }
+    const metaHtml = (view.meta || [])
+      .map((m) => {
+        const valHtml = m.code ? `<code>${escapeHtml(m.value)}</code>` : escapeHtml(m.value);
+        return `<span><strong>${escapeHtml(m.label)}:</strong> ${valHtml}</span>`;
+      })
+      .join("");
 
-    if (radarDevicesList) {
-      if (!devices.length) {
-        radarDevicesList.innerHTML =
-          status === "active"
-            ? '<p class="muted">No LAN devices reported in the latest snapshot yet.</p>'
-            : '<p class="muted">Host LAN probe is not configured yet. Follow the Host Probe Setup Guide above to enable live device discovery.</p>';
-      } else {
-        radarDevicesList.innerHTML = devices
-          .map((d) => {
-            const cls = [
-              "radar-item",
-              d.is_newcomer ? "is-newcomer" : "",
-              !d.online ? "is-offline" : "",
-            ]
-              .filter(Boolean)
-              .join(" ");
-            const tags = [];
-            if (d.is_newcomer) tags.push('<span class="tag tag-warn">NEWCOMER</span>');
-            if (d.is_self) tags.push('<span class="tag">THIS PI</span>');
-            if (d.is_friend) tags.push(`<span class="tag tag-active">FRIEND: ${escapeHtml(d.friend_name)}</span>`);
-            else if (d.is_known && !d.is_self) tags.push('<span class="tag">KNOWN</span>');
+    const bannerHtml = view.banner
+      ? `
+        <div class="tracker-banner ${view.banner.tone === "warn" ? "warn" : ""}">
+          <span><strong>${escapeHtml(view.banner.text)}</strong></span>
+          ${
+            view.banner.action
+              ? `<button type="button" class="btn btn-ghost btn-sm btn-plugin-action"
+                  data-action="${escapeHtml(view.banner.action.name)}"
+                  data-payload="${escapeHtml(JSON.stringify(view.banner.action.payload || {}))}"
+                >${escapeHtml(view.banner.action.label)}</button>`
+              : ""
+          }
+        </div>
+      `
+      : "";
 
-            const suggested = suggestFriendName(d);
-            let actionsHtml = "";
-            if (!d.is_self && !d.is_friend) {
-              actionsHtml = `
-                <div class="radar-follow-row">
-                  <input
-                    type="text"
-                    class="radar-name-input"
-                    maxlength="40"
-                    value="${escapeHtml(suggested)}"
-                    placeholder="Friend name (e.g. Sergei)"
-                    data-mac="${escapeHtml(d.mac)}"
-                    aria-label="Friend name"
-                  />
-                  <button
-                    type="button"
-                    class="btn btn-primary btn-sm btn-radar-follow"
-                    data-mac="${escapeHtml(d.mac)}"
-                    data-label="${escapeHtml(d.display_label || "")}"
-                  >Follow as Friend &rarr;</button>
-                  ${
-                    d.is_newcomer
-                      ? `<button type="button" class="btn btn-secondary btn-sm btn-radar-known" data-mac="${escapeHtml(d.mac)}">Mark Known</button>`
-                      : ""
-                  }
-                </div>
-              `;
+    const guideOpen = panelGuideToggledByUser[pluginId] !== undefined
+      ? panelGuideToggledByUser[pluginId]
+      : Boolean(view.show_setup_guide);
+    const guideHtml = data.setup_guide
+      ? `
+        <details class="plugin-settings-box dynamic-panel-guide" data-plugin-id="${escapeHtml(pluginId)}" ${guideOpen ? "open" : ""}>
+          <summary>Quick Setup Guide</summary>
+          <div class="plugin-guide-md">${renderMarkdownSafe(data.setup_guide)}</div>
+        </details>
+      `
+      : "";
+
+    const leftItems = view.left_items || [];
+    const rightItems = view.right_items || [];
+
+    panelEl.innerHTML = `
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>${escapeHtml(spec.tab_label || data.name)} ${spec.subtitle ? `<span class="muted">(${escapeHtml(spec.subtitle)})</span>` : ""}</h2>
+          </div>
+          <div class="btn-row">
+            <span class="${toneTagClass(view.status_tone)}">${escapeHtml(view.status_text || (data.enabled ? "Active" : "Disabled"))}</span>
+            <button type="button" class="btn btn-secondary btn-sm btn-refresh-plugin-panel">Refresh</button>
+          </div>
+        </div>
+        ${metaHtml ? `<div class="context-strip">${metaHtml}</div>` : ""}
+        ${bannerHtml}
+        ${guideHtml}
+      </div>
+
+      <div class="tracker-split-grid">
+        <div class="card">
+          <div class="card-header">
+            <h2>${escapeHtml(spec.left_title || "Discovered")}</h2>
+            ${view.left_count ? `<span class="tag">${escapeHtml(view.left_count)}</span>` : ""}
+          </div>
+          ${spec.left_description ? `<p class="plugin-desc">${escapeHtml(spec.left_description)}</p>` : ""}
+          <div class="tracker-list">
+            ${
+              leftItems.length
+                ? leftItems.map(renderTrackerCardItem).join("")
+                : `<p class="muted">${escapeHtml(view.left_empty || "No items discovered yet.")}</p>`
             }
+          </div>
+        </div>
 
-            return `
-              <article class="${cls}">
-                <div class="radar-item-head">
-                  <div class="radar-item-title">
-                    <span class="radar-dot ${d.online ? "online" : ""}" title="${d.online ? "Online" : "Offline"}"></span>
-                    <strong>${escapeHtml(d.display_label || d.ip || d.mac)}</strong>
-                    ${tags.join("")}
-                  </div>
-                  <span class="history-time">${escapeHtml(formatAgo(d.seconds_ago))}</span>
-                </div>
-                <div class="radar-item-meta">
-                  ${escapeHtml(d.ip || "--")} &middot; ${escapeHtml(d.mac)} &middot; ${escapeHtml(d.vendor || "Unknown")}
-                </div>
-                ${actionsHtml}
-              </article>
-            `;
-          })
-          .join("");
-
-        radarDevicesList.querySelectorAll(".radar-name-input").forEach((inp) => {
-          inp.addEventListener("input", () => {
-            inp.dataset.dirty = "1";
-          });
-          inp.addEventListener("keydown", (e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              inp.closest(".radar-follow-row")?.querySelector(".btn-radar-follow")?.click();
+        <div class="card">
+          <div class="card-header">
+            <h2>${escapeHtml(spec.right_title || "Tracked")}</h2>
+            ${view.right_count ? `<span class="tag tag-active">${escapeHtml(view.right_count)}</span>` : ""}
+          </div>
+          ${spec.right_description ? `<p class="plugin-desc">${escapeHtml(spec.right_description)}</p>` : ""}
+          <div class="tracker-list">
+            ${
+              rightItems.length
+                ? rightItems.map(renderTrackerCardItem).join("")
+                : `<p class="muted">${escapeHtml(view.right_empty || "No tracked items yet.")}</p>`
             }
-          });
-        });
+          </div>
+        </div>
+      </div>
+    `;
 
-        radarDevicesList.querySelectorAll(".btn-radar-follow").forEach((btn) => {
-          btn.addEventListener("click", () => {
-            const mac = btn.dataset.mac;
-            const label = btn.dataset.label || "";
-            const row = btn.closest(".radar-follow-row");
-            const inp = row?.querySelector(".radar-name-input");
-            const friendName = (inp?.value || "").trim();
-            if (!friendName) {
-              showToast("Please enter a friend name first (e.g. Sergei).");
-              inp?.focus();
-              return;
+    bindCopyCodeButtons(panelEl);
+
+    panelEl.querySelector(".dynamic-panel-guide summary")?.addEventListener("click", () => {
+      const det = panelEl.querySelector(".dynamic-panel-guide");
+      if (det) panelGuideToggledByUser[pluginId] = !det.open;
+    });
+
+    panelEl.querySelector(".btn-refresh-plugin-panel")?.addEventListener("click", () => {
+      runAction(async () => {
+        const fresh = await apiJson(`/api/plugins/${encodeURIComponent(pluginId)}/view`);
+        renderDynamicPluginPanel(pluginId, fresh, { forceDomRefresh: true });
+      }, `${spec.tab_label || data.name} refreshed`);
+    });
+
+    panelEl.querySelectorAll(".tracker-inline-input").forEach((inp) => {
+      inp.addEventListener("input", () => {
+        inp.dataset.dirty = "1";
+      });
+      inp.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          inp.closest(".tracker-action-row")?.querySelector(".btn-plugin-action")?.click();
+        }
+      });
+    });
+
+    panelEl.querySelectorAll(".btn-plugin-action").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const actionName = btn.dataset.action;
+        if (!actionName) return;
+        let payload = {};
+        try {
+          payload = JSON.parse(btn.dataset.payload || "{}");
+        } catch (_) {
+          payload = {};
+        }
+
+        if (btn.dataset.includeInput === "1") {
+          const inp = btn.closest(".tracker-action-row")?.querySelector(".tracker-inline-input");
+          const val = (inp?.value || "").trim();
+          if (!val) {
+            showToast(inp?.placeholder || "Please enter a value first.");
+            inp?.focus();
+            return;
+          }
+          payload[inp.dataset.key || "value"] = val;
+          inp.dataset.dirty = "";
+        }
+
+        if (btn.dataset.prompt) {
+          try {
+            const pSpec = JSON.parse(btn.dataset.prompt);
+            const entered = window.prompt(pSpec.message || "Enter value:", pSpec.default || "");
+            if (!entered || !entered.trim()) return;
+            payload[pSpec.key || "value"] = entered.trim();
+          } catch (_) {
+            return;
+          }
+        }
+
+        runAction(async () => {
+          const res = await apiJson(
+            `/api/plugins/${encodeURIComponent(pluginId)}/action/${encodeURIComponent(actionName)}`,
+            {
+              method: "POST",
+              body: JSON.stringify({ payload }),
             }
-            if (inp) inp.dataset.dirty = "";
-            runAction(
-              () =>
-                apiJson("/api/radar/friend", {
-                  method: "POST",
-                  body: JSON.stringify({ mac, friend_name: friendName, device_label: label }),
-                }),
-              `Now following ${friendName}!`
-            );
-          });
-        });
+          );
+          renderDynamicPluginPanel(pluginId, res, { forceDomRefresh: true });
+          if (res.message) showToast(res.message);
+        }, null);
+      });
+    });
+  }
 
-        radarDevicesList.querySelectorAll(".btn-radar-known").forEach((btn) => {
-          btn.addEventListener("click", () => {
-            const mac = btn.dataset.mac;
-            runAction(
-              () =>
-                apiJson("/api/radar/known", {
-                  method: "POST",
-                  body: JSON.stringify({ mac }),
-                }),
-              "Device marked as known"
-            );
-          });
-        });
+  async function syncDynamicPluginPanels(plugins, { forceDomRefresh = false } = {}) {
+    if (!dynamicPluginTabs || !dynamicPluginPanels) return;
+    const panelPlugins = (plugins || []).filter((p) => p.ui_panel);
+    const activeIds = new Set(panelPlugins.map((p) => p.id));
+
+    // Remove tabs/panels for plugins that were uninstalled or no longer declare ui_panel
+    dynamicPluginTabs.querySelectorAll(".tab-btn").forEach((btn) => {
+      const pid = btn.dataset.pluginId;
+      if (pid && !activeIds.has(pid)) {
+        btn.remove();
+        document.getElementById(`tab-plugin-${pid}`)?.remove();
+        delete lastDynamicViewSignatures[pid];
+        if (activeTabName === `plugin-${pid}`) switchTab("screen");
       }
-    }
+    });
 
-    if (radarFriendsList) {
-      if (!friends.length) {
-        radarFriendsList.innerHTML =
-          '<p class="muted">No friends followed yet. Pick a device from "Currently on Network" on the left and click Follow as Friend &rarr;.</p>';
-      } else {
-        radarFriendsList.innerHTML = friends
-          .map((f) => {
-            const isHome = f.status === "home";
-            const statusTag = isHome
-              ? '<span class="tag tag-active">HOME</span>'
-              : '<span class="tag">AWAY</span>';
-            const devRows = (f.devices || [])
-              .map(
-                (dev) => `
-                  <div class="radar-friend-dev-row">
-                    <div>
-                      <span class="radar-dot ${dev.online ? "online" : ""}"></span>
-                      <strong>${escapeHtml(dev.device_label || dev.hostname || dev.ip || dev.mac)}</strong>
-                      <span class="radar-item-meta">(${escapeHtml(dev.mac)}${dev.ip ? " &middot; " + escapeHtml(dev.ip) : ""})</span>
-                    </div>
-                    <div class="btn-row">
-                      <button
-                        type="button"
-                        class="btn btn-ghost btn-sm btn-radar-rename"
-                        data-mac="${escapeHtml(dev.mac)}"
-                        data-name="${escapeHtml(f.name)}"
-                        data-label="${escapeHtml(dev.device_label || "")}"
-                      >Rename</button>
-                      <button
-                        type="button"
-                        class="btn btn-ghost btn-sm btn-radar-unfollow"
-                        data-mac="${escapeHtml(dev.mac)}"
-                        data-name="${escapeHtml(f.name)}"
-                      >&larr; Unfollow</button>
-                    </div>
-                  </div>
-                `
-              )
-              .join("");
-            return `
-              <article class="radar-item ${isHome ? "" : "is-offline"}">
-                <div class="radar-item-head">
-                  <div class="radar-item-title">
-                    <span class="radar-dot ${isHome ? "online" : ""}"></span>
-                    <strong>${escapeHtml(f.name)}</strong>
-                    ${statusTag}
-                  </div>
-                  <span class="history-time">${(f.devices || []).length} device(s)</span>
-                </div>
-                <div class="radar-friend-devices">${devRows}</div>
-              </article>
-            `;
-          })
-          .join("");
-
-        radarFriendsList.querySelectorAll(".btn-radar-unfollow").forEach((btn) => {
-          btn.addEventListener("click", () => {
-            const mac = btn.dataset.mac;
-            const name = btn.dataset.name;
-            runAction(
-              () => apiJson(`/api/radar/friend/${encodeURIComponent(mac)}`, { method: "DELETE" }),
-              `Unfollowed ${name} (moved back to Known)`
-            );
-          });
-        });
-
-        radarFriendsList.querySelectorAll(".btn-radar-rename").forEach((btn) => {
-          btn.addEventListener("click", () => {
-            const mac = btn.dataset.mac;
-            const current = btn.dataset.name || "";
-            const label = btn.dataset.label || "";
-            const nextName = window.prompt("New friend name (use the same name on multiple devices to group them):", current);
-            if (!nextName || !nextName.trim()) return;
-            runAction(
-              () =>
-                apiJson("/api/radar/friend", {
-                  method: "POST",
-                  body: JSON.stringify({ mac, friend_name: nextName.trim(), device_label: label }),
-                }),
-              `Renamed friend to ${nextName.trim()}`
-            );
-          });
-        });
+    // Ensure a tab button and section container exist for each ui_panel plugin
+    panelPlugins.forEach((p) => {
+      const tabKey = `plugin-${p.id}`;
+      let btn = dynamicPluginTabs.querySelector(`.tab-btn[data-plugin-id="${p.id}"]`);
+      if (!btn) {
+        btn = document.createElement("button");
+        btn.className = "tab-btn";
+        btn.dataset.tab = tabKey;
+        btn.dataset.pluginId = p.id;
+        btn.setAttribute("role", "tab");
+        btn.setAttribute("aria-selected", activeTabName === tabKey ? "true" : "false");
+        btn.innerHTML = `${escapeHtml(p.ui_panel.tab_label || p.name)} <span class="tab-count" id="tab-badge-plugin-${escapeHtml(p.id)}">0</span>`;
+        btn.addEventListener("click", () => switchTab(tabKey));
+        dynamicPluginTabs.appendChild(btn);
       }
-    }
+      btn.classList.toggle("active", activeTabName === tabKey);
+
+      let sec = document.getElementById(`tab-${tabKey}`);
+      if (!sec) {
+        sec = document.createElement("section");
+        sec.id = `tab-${tabKey}`;
+        sec.className = "tab-panel";
+        dynamicPluginPanels.appendChild(sec);
+      }
+      sec.classList.toggle("active", activeTabName === tabKey);
+    });
+
+    if (!panelPlugins.length) return;
+    const views = await Promise.all(
+      panelPlugins.map((p) =>
+        apiJson(`/api/plugins/${encodeURIComponent(p.id)}/view`).catch(() => null)
+      )
+    );
+    panelPlugins.forEach((p, idx) => {
+      if (views[idx]) {
+        renderDynamicPluginPanel(p.id, views[idx], { forceDomRefresh });
+      }
+    });
   }
 
   async function syncAll({ forceDomRefresh = false } = {}) {
     try {
-      const [state, hist, hub, evo, reg, radar] = await Promise.all([
+      const [state, hist, hub, evo, reg] = await Promise.all([
         apiJson("/api/state"),
         apiJson("/api/history?limit=20"),
         apiJson("/api/hub"),
         apiJson("/api/evolution"),
         apiJson("/api/registry"),
-        apiJson("/api/radar/state").catch(() => ({ installed: false })),
       ]);
       renderState(state, { forceDomRefresh });
       renderHistory(hist.items || []);
       renderHubCatalog(hub.packages || []);
       renderEvolution(evo);
       renderRemoteRegistry(reg);
-      renderRadar(radar, { forceDomRefresh });
+      await syncDynamicPluginPanels(state.plugins || [], { forceDomRefresh });
     } catch (err) {
       showToast(`Sync failed: ${err.message}`);
     }
@@ -2345,32 +2367,6 @@
           showToast(res.reason || "Reflection skipped");
         }
       }, null);
-    });
-  }
-
-  if (radarSetupSummary) {
-    radarSetupSummary.addEventListener("click", () => {
-      radarSetupToggledByUser = true;
-    });
-  }
-
-  if (btnCopyRadarCmd && radarInstallCmd) {
-    btnCopyRadarCmd.addEventListener("click", async () => {
-      try {
-        await navigator.clipboard.writeText((radarInstallCmd.textContent || "").trim());
-        showToast("Copied host installer command to clipboard!");
-      } catch (_) {
-        showToast("Select & copy the command shown above");
-      }
-    });
-  }
-
-  if (btnRefreshRadar) {
-    btnRefreshRadar.addEventListener("click", () => {
-      runAction(async () => {
-        const radar = await apiJson("/api/radar/state");
-        renderRadar(radar, { forceDomRefresh: true });
-      }, "Radar refreshed from host snapshot");
     });
   }
 

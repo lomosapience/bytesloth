@@ -162,6 +162,14 @@ Whenever creating, testing, or installing a ByteSloth plugin reveals a new data-
 - **Root Cause:** Local-only zip catalogs lack SemVer update checks, SHA-256 verification, and zero-server remote distribution.
 - **Updated Standard Rule:** Publish optional/community plugins to `lomosapience/bytesloth-plugins` under `plugins/<plugin_id>/` with SemVer `version`, `min_core_version: "2.0.0"`, and `changelog`. Pushing to `main` triggers `.github/workflows/build-registry.yml` (`scripts/build_registry.py`), which packages deterministic `dist/<plugin_id>-<version>.zip` archives and updates root `registry.json`. ByteSloth Core (`app/core/registry.py`) reads `./data/config/registry_sources.json` (seeded from `PLUGIN_REGISTRY_URL`), supports optional `GITHUB_REGISTRY_TOKEN` Bearer auth for private repos, verifies SHA-256 checksums, and hot-reloads installed updates live.
 
+### 7. Zero-Core-Change Interactive Plugin Panels (`ui_panel` + `setup_guide` + Action Bridge)
+- **Symptom:** Wiring plugin-specific FastAPI routes (e.g. `/api/radar/*`) and dedicated HTML/JS tabs inside core `app/` couples core releases to individual plugins and forces a container rebuild whenever a plugin adds UI features.
+- **Root Cause:** Standard `settings:` fields cover forms, but interactive two-column lists (discovered vs. tracked items) and custom button actions had no generic contract.
+- **Updated Standard Rule:** Never add plugin-specific routes or tabs to core `app/`. Instead:
+  1. Put a concise 3–5 line Markdown `setup_guide:` in `plugin.yaml` (rendered safely with copyable code blocks in the Admin UI; reserve long architecture docs for `README.md`).
+  2. For interactive dashboards, declare `ui_panel:` (`type: two_column_tracker`, `tab_label`, `left_title`, `right_title`, etc.) in `plugin.yaml` and implement `get_ui_state(now, settings)` + `handle_action(action, payload, now, settings)` on `BasePlugin`.
+  3. Core automatically creates a dynamic tab and dispatches `GET /api/plugins/{id}/view` and `POST /api/plugins/{id}/action/{action}` using pure XSS-safe JSON — zero core edits and zero untrusted plugin JavaScript.
+
 
 
 

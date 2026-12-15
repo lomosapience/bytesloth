@@ -582,6 +582,7 @@ class PluginManager:
             "version": lp.manifest.version,
             "description": lp.manifest.description,
             "setup_guide": lp.manifest.setup_guide.strip(),
+            "ui_panel": lp.manifest.ui_panel.model_dump() if lp.manifest.ui_panel else None,
             "enabled": lp.enabled,
             "priority": lp.manifest.priority,
             "ttl_seconds": lp.manifest.ttl_seconds,

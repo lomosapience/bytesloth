@@ -22,12 +22,11 @@ from app.models import (
     ModelProviderCreateRequest,
     ModelProviderUpdateRequest,
     ModelReorderRequest,
+    PluginActionRequest,
     PluginDateEventRequest,
     PluginUpdateRequest,
     PreviewRequest,
     ProposalStatusRequest,
-    RadarFriendRequest,
-    RadarMacRequest,
     SimulateIsolationRequest,
     SimulateReconnectionRequest,
 )
@@ -495,49 +494,32 @@ def create_app(
             offline_minutes=body.offline_minutes,
         )
 
-    # ---- Home LAN Radar (`lan_radar` two-panel friends manager) ----
+    # ---- Generic Plugin Declarative UI & Action Bridge ----
 
-    @app.get("/api/radar/state")
-    async def get_radar_state() -> dict[str, Any]:
-        return app.state.service.get_radar_state()
-
-    @app.post("/api/radar/friend")
-    async def radar_follow_friend(req: RadarFriendRequest) -> dict[str, Any]:
+    @app.get("/api/plugins/{plugin_id}/view")
+    async def get_plugin_ui_view(plugin_id: str) -> dict[str, Any]:
         try:
-            return await app.state.service.radar_follow_friend(
-                mac=req.mac,
-                friend_name=req.friend_name,
-                device_label=req.device_label,
+            return app.state.service.get_plugin_ui_view(plugin_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/plugins/{plugin_id}/action/{action}")
+    async def run_plugin_action(
+        plugin_id: str,
+        action: str,
+        req: PluginActionRequest | None = None,
+    ) -> dict[str, Any]:
+        body = req or PluginActionRequest()
+        try:
+            return await app.state.service.run_plugin_action(
+                plugin_id=plugin_id,
+                action=action,
+                payload=body.payload,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ValueError as exc:
+        except (ValueError, NotImplementedError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    @app.delete("/api/radar/friend/{mac}")
-    async def radar_unfollow_friend(mac: str) -> dict[str, Any]:
-        try:
-            return await app.state.service.radar_unfollow_friend(mac=mac)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    @app.post("/api/radar/known")
-    async def radar_mark_known(req: RadarMacRequest) -> dict[str, Any]:
-        try:
-            return await app.state.service.radar_mark_known(mac=req.mac)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    @app.post("/api/radar/dismiss")
-    async def radar_dismiss_event() -> dict[str, Any]:
-        try:
-            return await app.state.service.radar_dismiss_event()
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     return app
 

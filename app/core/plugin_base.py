@@ -32,6 +32,18 @@ class SettingField(BaseModel):
     description: str = ""
 
 
+class PluginUIPanel(BaseModel):
+    """Optional declarative Admin Dashboard panel auto-rendered by ByteSloth core."""
+
+    type: Literal["two_column_tracker"] = "two_column_tracker"
+    tab_label: str = ""
+    subtitle: str = ""
+    left_title: str = "Discovered"
+    left_description: str = ""
+    right_title: str = "Tracked"
+    right_description: str = ""
+
+
 class PluginManifest(BaseModel):
     """Parsed metadata from `./plugins/<plugin_id>/plugin.yaml`.
 
@@ -50,6 +62,7 @@ class PluginManifest(BaseModel):
     priority: int = Field(default=50, ge=1, le=100)
     ttl_seconds: int = Field(default=900, ge=0)
     persona_hint: str = ""
+    ui_panel: PluginUIPanel | None = None
     sprites: dict[str, str | dict[str, Any]] = Field(default_factory=dict)
     settings: list[SettingField] = Field(default_factory=list)
 
@@ -139,6 +152,22 @@ class BasePlugin(ABC):
     def get_preview_scenarios(self) -> list[Scenario]:
         """Return simulation scenarios shown as quick buttons in the Web Dashboard."""
         return []
+
+    def get_ui_state(self, now: datetime, settings: dict[str, Any]) -> dict[str, Any] | None:
+        """Optional declarative JSON state for plugins that declare `ui_panel` in `plugin.yaml`."""
+        return None
+
+    def handle_action(
+        self,
+        action: str,
+        payload: dict[str, Any],
+        now: datetime,
+        settings: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Optional handler for `POST /api/plugins/{plugin_id}/action/{action}`."""
+        raise NotImplementedError(
+            f"Plugin '{self.manifest.id}' does not implement action '{action}'."
+        )
 
     def sprite_frames(self, emotion: str) -> list[Path]:
         """Resolve ordered animation frame paths for ``emotion``.
