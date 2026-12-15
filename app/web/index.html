@@ -37,6 +37,9 @@
       <button class="tab-btn" data-tab="hub" role="tab" aria-selected="false">
         Plugin Hub <span class="tab-count" id="plugin-count-badge">0</span>
       </button>
+      <button class="tab-btn" id="tab-btn-radar" data-tab="radar" role="tab" aria-selected="false" style="display:none">
+        Home Radar <span class="tab-count" id="radar-count-badge">0</span>
+      </button>
       <button class="tab-btn" data-tab="evolution" role="tab" aria-selected="false">
         Evolution <span class="tab-count" id="proposal-count-badge">0</span>
       </button>
@@ -362,6 +365,75 @@
         </div>
         <div id="hub-registry-list" class="hub-grid">
           <p class="muted">Loading hub packages...</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: Home LAN Radar (auto-shown when lan_radar plugin is installed) -->
+    <section id="tab-radar" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Home LAN Radar <span class="muted">(read-only host snapshot &middot; zero container capabilities)</span></h2>
+          </div>
+          <div class="btn-row">
+            <span class="tag" id="radar-status-tag">Checking...</span>
+            <button class="btn btn-secondary btn-sm" id="btn-refresh-radar">Refresh Radar</button>
+          </div>
+        </div>
+
+        <div class="context-strip" id="radar-meta-strip">
+          Loading LAN presence status...
+        </div>
+
+        <div id="radar-active-event-banner" class="radar-event-banner" style="display:none"></div>
+
+        <details id="radar-setup-details" class="plugin-settings-box">
+          <summary>Host Probe Setup Guide (Optional &mdash; Least-Privilege Zero-Capability Systemd Timer)</summary>
+          <div class="radar-setup-body">
+            <p class="plugin-desc">
+              For strict container isolation, ByteSloth stays in Docker bridge mode with <strong>zero extra capabilities</strong>
+              and reads a single read-only file (<code>/app/radar/snapshot.json</code>). If you do not install the host probe below,
+              <code>lan_radar</code> stays completely dormant with zero errors.
+            </p>
+            <ol class="radar-setup-steps">
+              <li>Ensure <code>docker-compose.pi.yml</code> mounts <code>/var/lib/bytesloth-radar:/app/radar:ro</code> (included in core).</li>
+              <li>On your Raspberry Pi host, run the unprivileged installer (creates static user <code>sloth-radar</code> with empty capabilities, write access only to <code>/var/lib/bytesloth-radar</code>):</li>
+            </ol>
+            <pre class="proposal-prompt">sudo bash plugins/lan_radar/scripts/install_host_probe.sh</pre>
+            <p class="setting-help">
+              Tip: On iPhones (iOS 18+), keep home Wi-Fi Private Wi-Fi Address set to <strong>Fixed</strong> (default) so the MAC address stays stable.
+              To uninstall later: <code>sudo bash plugins/lan_radar/scripts/uninstall_host_probe.sh</code>.
+            </p>
+          </div>
+        </details>
+      </div>
+
+      <div class="radar-split-grid">
+        <div class="card">
+          <div class="card-header">
+            <h2>Currently on Network</h2>
+            <span class="tag" id="radar-devices-count">0 devices</span>
+          </div>
+          <p class="plugin-desc">
+            Move chosen devices (e.g. Sergei&apos;s iPhone) to the Friends panel on the right to greet them when they arrive and say see you later when they leave.
+          </p>
+          <div id="radar-devices-list" class="radar-list">
+            <p class="muted">Waiting for host LAN snapshot...</p>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Tracked Friends</h2>
+            <span class="tag tag-active" id="radar-friends-count">0 home</span>
+          </div>
+          <p class="plugin-desc">
+            Assign the same friend name to multiple devices (phone + laptop) to group them as one person.
+          </p>
+          <div id="radar-friends-list" class="radar-list">
+            <p class="muted">No friends followed yet.</p>
+          </div>
         </div>
       </div>
     </section>

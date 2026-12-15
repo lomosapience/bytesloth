@@ -285,3 +285,17 @@ class SimulateIsolationRequest(BaseModel):
 
 class SimulateReconnectionRequest(BaseModel):
     offline_minutes: int | None = Field(default=None, ge=30, le=10080)
+
+
+class RadarFriendRequest(BaseModel):
+    """Add or rename a tracked friend device in Home LAN Radar (`lan_radar`)."""
+
+    mac: str = Field(min_length=11, max_length=24)
+    friend_name: str = Field(min_length=1, max_length=40)
+    device_label: str = Field(default="", max_length=40)
+
+
+class RadarMacRequest(BaseModel):
+    """Identify a discovered LAN device by MAC address."""
+
+    mac: str = Field(min_length=11, max_length=24)

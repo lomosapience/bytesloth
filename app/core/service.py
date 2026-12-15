@@ -1375,6 +1375,98 @@ class ByteSlothService:
             "plugin": self.plugin_manager.serialize_plugin(updated_lp, active_plugin_id=active_pid),
         }
 
+    # ---- Home LAN Radar (`lan_radar`) Helpers ----
+
+    def _get_radar_plugin(self):
+        try:
+            lp = self.plugin_manager.get_plugin("lan_radar")
+        except KeyError:
+            return None
+        if not hasattr(lp.plugin, "get_dashboard_state"):
+            return None
+        return lp
+
+    def get_radar_state(self) -> dict[str, Any]:
+        lp = self._get_radar_plugin()
+        if lp is None:
+            return {"installed": False, "enabled": False}
+        now_local = datetime.now(self.plugin_manager._tz)
+        payload = lp.plugin.get_dashboard_state(now_local, dict(lp.settings))
+        payload["enabled"] = bool(lp.enabled)
+        payload["version"] = lp.manifest.version
+        return payload
+
+    async def radar_follow_friend(
+        self, *, mac: str, friend_name: str, device_label: str = ""
+    ) -> dict[str, Any]:
+        lp = self._get_radar_plugin()
+        if lp is None:
+            raise KeyError("Plugin 'lan_radar' is not installed.")
+        async with self._lock:
+            now_local = datetime.now(self.plugin_manager._tz)
+            payload = lp.plugin.follow_as_friend(
+                mac=mac,
+                friend_name=friend_name,
+                device_label=device_label,
+                now=now_local,
+                settings=dict(lp.settings),
+            )
+            lp.cached_at = None
+            lp.cached_context = None
+            payload["enabled"] = bool(lp.enabled)
+            payload["version"] = lp.manifest.version
+            return payload
+
+    async def radar_unfollow_friend(self, *, mac: str) -> dict[str, Any]:
+        lp = self._get_radar_plugin()
+        if lp is None:
+            raise KeyError("Plugin 'lan_radar' is not installed.")
+        async with self._lock:
+            now_local = datetime.now(self.plugin_manager._tz)
+            payload = lp.plugin.unfollow_friend(
+                mac=mac,
+                now=now_local,
+                settings=dict(lp.settings),
+            )
+            lp.cached_at = None
+            lp.cached_context = None
+            payload["enabled"] = bool(lp.enabled)
+            payload["version"] = lp.manifest.version
+            return payload
+
+    async def radar_mark_known(self, *, mac: str) -> dict[str, Any]:
+        lp = self._get_radar_plugin()
+        if lp is None:
+            raise KeyError("Plugin 'lan_radar' is not installed.")
+        async with self._lock:
+            now_local = datetime.now(self.plugin_manager._tz)
+            payload = lp.plugin.mark_known(
+                mac=mac,
+                now=now_local,
+                settings=dict(lp.settings),
+            )
+            lp.cached_at = None
+            lp.cached_context = None
+            payload["enabled"] = bool(lp.enabled)
+            payload["version"] = lp.manifest.version
+            return payload
+
+    async def radar_dismiss_event(self) -> dict[str, Any]:
+        lp = self._get_radar_plugin()
+        if lp is None:
+            raise KeyError("Plugin 'lan_radar' is not installed.")
+        async with self._lock:
+            now_local = datetime.now(self.plugin_manager._tz)
+            payload = lp.plugin.dismiss_active_event(
+                now=now_local,
+                settings=dict(lp.settings),
+            )
+            lp.cached_at = None
+            lp.cached_context = None
+            payload["enabled"] = bool(lp.enabled)
+            payload["version"] = lp.manifest.version
+            return payload
+
     def get_latest_png(self) -> bytes | None:
         return self.display.get_latest_png()
 

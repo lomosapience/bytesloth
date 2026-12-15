@@ -69,6 +69,19 @@
   const registryStatusTag = document.getElementById("registry-status-tag");
   const btnCheckRegistry = document.getElementById("btn-check-registry");
 
+  // Home LAN Radar DOM
+  const tabBtnRadar = document.getElementById("tab-btn-radar");
+  const radarCountBadge = document.getElementById("radar-count-badge");
+  const radarStatusTag = document.getElementById("radar-status-tag");
+  const radarMetaStrip = document.getElementById("radar-meta-strip");
+  const radarActiveEventBanner = document.getElementById("radar-active-event-banner");
+  const radarSetupDetails = document.getElementById("radar-setup-details");
+  const radarDevicesCount = document.getElementById("radar-devices-count");
+  const radarFriendsCount = document.getElementById("radar-friends-count");
+  const radarDevicesList = document.getElementById("radar-devices-list");
+  const radarFriendsList = document.getElementById("radar-friends-list");
+  const btnRefreshRadar = document.getElementById("btn-refresh-radar");
+
   const btnPreview = document.getElementById("btn-preview-sprite");
   const btnRefresh = document.getElementById("btn-refresh");
   const btnReloadHistory = document.getElementById("btn-reload-history");
@@ -90,6 +103,8 @@
   let modelsCache = [];
   let lastPluginsSignature = "";
   let lastModelsSignature = "";
+  let lastRadarSignature = "";
+  let radarSetupToggledByUser = false;
   let toastTimer = null;
   let motionEnabled = true;
   let motionIntervalSec = 0.5;
@@ -119,8 +134,8 @@
     ) {
       return true;
     }
-    // Preserve half-filled Special Date / Calendar Event inputs even if focus briefly leaves the field (e.g. Safari date picker)
-    const draftInputs = container.querySelectorAll(".de-date-input, .de-time-input, .de-desc-input");
+    // Preserve half-filled Special Date / Calendar Event / Radar inputs even if focus briefly leaves the field
+    const draftInputs = container.querySelectorAll(".de-date-input, .de-time-input, .de-desc-input, .radar-name-input[data-dirty='1']");
     for (const el of draftInputs) {
       if ((el.value || "").trim() !== "") return true;
     }
@@ -1506,20 +1521,352 @@
     });
   }
 
+  // ---- Home LAN Radar Two-Panel Renderer ----
+
+  function formatAgo(seconds) {
+    if (seconds === null || seconds === undefined) return "never";
+    if (seconds < 60) return `${seconds}s ago`;
+    const mins = Math.floor(seconds / 60);
+    if (mins < 60) return `${mins}m ago`;
+    const hrs = Math.floor(mins / 60);
+    return `${hrs}h ${mins % 60}m ago`;
+  }
+
+  function suggestFriendName(dev) {
+    const raw = String(dev.hostname || "").trim();
+    if (!raw) return "";
+    // e.g. "Sergeis-iPhone" -> "Sergei", "Anna-Phone" -> "Anna"
+    const cleaned = raw
+      .replace(/[-_ ]?(iphone|ipad|android|phone|pixel|galaxy|macbook|laptop|watch|air).*$/i, "")
+      .replace(/['’]s$/i, "")
+      .replace(/s$/i, (m, offset, str) => (raw.toLowerCase().includes("iphone") && str.length > 4 ? "" : m))
+      .replace(/[-_]+/g, " ")
+      .trim();
+    return (cleaned || raw).slice(0, 32);
+  }
+
+  function renderRadar(radar, { forceDomRefresh = false } = {}) {
+    if (!tabBtnRadar) return;
+    if (!radar || !radar.installed) {
+      tabBtnRadar.style.display = "none";
+      return;
+    }
+
+    tabBtnRadar.style.display = "";
+    const counts = radar.counts || {};
+    const badgeVal = counts.newcomers > 0 ? `!${counts.newcomers}` : String(counts.friends_home ?? 0);
+    if (radarCountBadge) radarCountBadge.textContent = badgeVal;
+
+    const status = radar.scanner_status || "not_configured";
+    if (radarStatusTag) {
+      if (!radar.enabled) {
+        radarStatusTag.className = "tag";
+        radarStatusTag.textContent = "Plugin Disabled";
+      } else if (status === "active") {
+        radarStatusTag.className = "tag tag-active";
+        radarStatusTag.textContent = `Active (${formatAgo(radar.snapshot_age_seconds)})`;
+      } else if (status === "stale") {
+        radarStatusTag.className = "tag tag-warn";
+        radarStatusTag.textContent = `Stale (${formatAgo(radar.snapshot_age_seconds)}) — Dormant`;
+      } else if (status === "invalid") {
+        radarStatusTag.className = "tag tag-warn";
+        radarStatusTag.textContent = "Invalid Snapshot — Dormant";
+      } else {
+        radarStatusTag.className = "tag";
+        radarStatusTag.textContent = "Host Probe Not Set Up — Dormant";
+      }
+    }
+
+    if (radarSetupDetails && !radarSetupToggledByUser) {
+      radarSetupDetails.open = status !== "active";
+    }
+
+    if (radarMetaStrip) {
+      radarMetaStrip.innerHTML = `
+        <span><strong>Snapshot:</strong> <code>${escapeHtml(radar.snapshot_path || "/app/radar/snapshot.json")}</code></span>
+        <span><strong>Subnet:</strong> ${escapeHtml(radar.subnet || "--")}</span>
+        <span><strong>Online:</strong> ${escapeHtml(counts.online ?? 0)} / ${escapeHtml(counts.total ?? 0)}</span>
+        <span><strong>Newcomers:</strong> ${escapeHtml(counts.newcomers ?? 0)}</span>
+        <span><strong>Friends Home:</strong> ${escapeHtml(counts.friends_home ?? 0)} / ${escapeHtml(counts.friends_total ?? 0)}</span>
+      `;
+    }
+
+    if (radarActiveEventBanner) {
+      const ev = radar.active_event;
+      if (ev) {
+        const isNew = ev.type === "newcomer";
+        radarActiveEventBanner.style.display = "flex";
+        radarActiveEventBanner.className = `radar-event-banner ${isNew ? "newcomer" : ""}`;
+        const label =
+          ev.type === "friend_arrived"
+            ? `Active E-Ink Banner: Welcome Home, ${ev.label}!`
+            : ev.type === "friend_left"
+            ? `Active E-Ink Banner: See You Later, ${ev.label}`
+            : `Active E-Ink Alert: Newcomer detected (${ev.label}${ev.ip ? " / " + ev.ip : ""})`;
+        radarActiveEventBanner.innerHTML = `
+          <span><strong>${escapeHtml(label)}</strong></span>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-radar-dismiss">Dismiss Banner</button>
+        `;
+        document.getElementById("btn-radar-dismiss")?.addEventListener("click", () => {
+          runAction(
+            () => apiJson("/api/radar/dismiss", { method: "POST" }),
+            "Radar banner dismissed"
+          );
+        });
+      } else {
+        radarActiveEventBanner.style.display = "none";
+      }
+    }
+
+    const sig = JSON.stringify({
+      status,
+      devices: radar.devices || [],
+      friends: radar.friends || [],
+    });
+    if (
+      !forceDomRefresh &&
+      (sig === lastRadarSignature ||
+        isEditingInside(radarDevicesList) ||
+        isEditingInside(radarFriendsList))
+    ) {
+      return;
+    }
+    lastRadarSignature = sig;
+
+    const devices = radar.devices || [];
+    const friends = radar.friends || [];
+    if (radarDevicesCount) {
+      radarDevicesCount.textContent = `${counts.online ?? 0} online / ${devices.length} seen`;
+    }
+    if (radarFriendsCount) {
+      radarFriendsCount.textContent = `${counts.friends_home ?? 0} / ${friends.length} home`;
+    }
+
+    if (radarDevicesList) {
+      if (!devices.length) {
+        radarDevicesList.innerHTML =
+          status === "active"
+            ? '<p class="muted">No LAN devices reported in the latest snapshot yet.</p>'
+            : '<p class="muted">Host LAN probe is not configured yet. Follow the Host Probe Setup Guide above to enable live device discovery.</p>';
+      } else {
+        radarDevicesList.innerHTML = devices
+          .map((d) => {
+            const cls = [
+              "radar-item",
+              d.is_newcomer ? "is-newcomer" : "",
+              !d.online ? "is-offline" : "",
+            ]
+              .filter(Boolean)
+              .join(" ");
+            const tags = [];
+            if (d.is_newcomer) tags.push('<span class="tag tag-warn">NEWCOMER</span>');
+            if (d.is_self) tags.push('<span class="tag">THIS PI</span>');
+            if (d.is_friend) tags.push(`<span class="tag tag-active">FRIEND: ${escapeHtml(d.friend_name)}</span>`);
+            else if (d.is_known && !d.is_self) tags.push('<span class="tag">KNOWN</span>');
+
+            const suggested = suggestFriendName(d);
+            let actionsHtml = "";
+            if (!d.is_self && !d.is_friend) {
+              actionsHtml = `
+                <div class="radar-follow-row">
+                  <input
+                    type="text"
+                    class="radar-name-input"
+                    maxlength="40"
+                    value="${escapeHtml(suggested)}"
+                    placeholder="Friend name (e.g. Sergei)"
+                    data-mac="${escapeHtml(d.mac)}"
+                    aria-label="Friend name"
+                  />
+                  <button
+                    type="button"
+                    class="btn btn-primary btn-sm btn-radar-follow"
+                    data-mac="${escapeHtml(d.mac)}"
+                    data-label="${escapeHtml(d.display_label || "")}"
+                  >Follow as Friend &rarr;</button>
+                  ${
+                    d.is_newcomer
+                      ? `<button type="button" class="btn btn-secondary btn-sm btn-radar-known" data-mac="${escapeHtml(d.mac)}">Mark Known</button>`
+                      : ""
+                  }
+                </div>
+              `;
+            }
+
+            return `
+              <article class="${cls}">
+                <div class="radar-item-head">
+                  <div class="radar-item-title">
+                    <span class="radar-dot ${d.online ? "online" : ""}" title="${d.online ? "Online" : "Offline"}"></span>
+                    <strong>${escapeHtml(d.display_label || d.ip || d.mac)}</strong>
+                    ${tags.join("")}
+                  </div>
+                  <span class="history-time">${escapeHtml(formatAgo(d.seconds_ago))}</span>
+                </div>
+                <div class="radar-item-meta">
+                  ${escapeHtml(d.ip || "--")} &middot; ${escapeHtml(d.mac)} &middot; ${escapeHtml(d.vendor || "Unknown")}
+                </div>
+                ${actionsHtml}
+              </article>
+            `;
+          })
+          .join("");
+
+        radarDevicesList.querySelectorAll(".radar-name-input").forEach((inp) => {
+          inp.addEventListener("input", () => {
+            inp.dataset.dirty = "1";
+          });
+          inp.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              inp.closest(".radar-follow-row")?.querySelector(".btn-radar-follow")?.click();
+            }
+          });
+        });
+
+        radarDevicesList.querySelectorAll(".btn-radar-follow").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const mac = btn.dataset.mac;
+            const label = btn.dataset.label || "";
+            const row = btn.closest(".radar-follow-row");
+            const inp = row?.querySelector(".radar-name-input");
+            const friendName = (inp?.value || "").trim();
+            if (!friendName) {
+              showToast("Please enter a friend name first (e.g. Sergei).");
+              inp?.focus();
+              return;
+            }
+            if (inp) inp.dataset.dirty = "";
+            runAction(
+              () =>
+                apiJson("/api/radar/friend", {
+                  method: "POST",
+                  body: JSON.stringify({ mac, friend_name: friendName, device_label: label }),
+                }),
+              `Now following ${friendName}!`
+            );
+          });
+        });
+
+        radarDevicesList.querySelectorAll(".btn-radar-known").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const mac = btn.dataset.mac;
+            runAction(
+              () =>
+                apiJson("/api/radar/known", {
+                  method: "POST",
+                  body: JSON.stringify({ mac }),
+                }),
+              "Device marked as known"
+            );
+          });
+        });
+      }
+    }
+
+    if (radarFriendsList) {
+      if (!friends.length) {
+        radarFriendsList.innerHTML =
+          '<p class="muted">No friends followed yet. Pick a device from "Currently on Network" on the left and click Follow as Friend &rarr;.</p>';
+      } else {
+        radarFriendsList.innerHTML = friends
+          .map((f) => {
+            const isHome = f.status === "home";
+            const statusTag = isHome
+              ? '<span class="tag tag-active">HOME</span>'
+              : '<span class="tag">AWAY</span>';
+            const devRows = (f.devices || [])
+              .map(
+                (dev) => `
+                  <div class="radar-friend-dev-row">
+                    <div>
+                      <span class="radar-dot ${dev.online ? "online" : ""}"></span>
+                      <strong>${escapeHtml(dev.device_label || dev.hostname || dev.ip || dev.mac)}</strong>
+                      <span class="radar-item-meta">(${escapeHtml(dev.mac)}${dev.ip ? " &middot; " + escapeHtml(dev.ip) : ""})</span>
+                    </div>
+                    <div class="btn-row">
+                      <button
+                        type="button"
+                        class="btn btn-ghost btn-sm btn-radar-rename"
+                        data-mac="${escapeHtml(dev.mac)}"
+                        data-name="${escapeHtml(f.name)}"
+                        data-label="${escapeHtml(dev.device_label || "")}"
+                      >Rename</button>
+                      <button
+                        type="button"
+                        class="btn btn-ghost btn-sm btn-radar-unfollow"
+                        data-mac="${escapeHtml(dev.mac)}"
+                        data-name="${escapeHtml(f.name)}"
+                      >&larr; Unfollow</button>
+                    </div>
+                  </div>
+                `
+              )
+              .join("");
+            return `
+              <article class="radar-item ${isHome ? "" : "is-offline"}">
+                <div class="radar-item-head">
+                  <div class="radar-item-title">
+                    <span class="radar-dot ${isHome ? "online" : ""}"></span>
+                    <strong>${escapeHtml(f.name)}</strong>
+                    ${statusTag}
+                  </div>
+                  <span class="history-time">${(f.devices || []).length} device(s)</span>
+                </div>
+                <div class="radar-friend-devices">${devRows}</div>
+              </article>
+            `;
+          })
+          .join("");
+
+        radarFriendsList.querySelectorAll(".btn-radar-unfollow").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const mac = btn.dataset.mac;
+            const name = btn.dataset.name;
+            runAction(
+              () => apiJson(`/api/radar/friend/${encodeURIComponent(mac)}`, { method: "DELETE" }),
+              `Unfollowed ${name} (moved back to Known)`
+            );
+          });
+        });
+
+        radarFriendsList.querySelectorAll(".btn-radar-rename").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const mac = btn.dataset.mac;
+            const current = btn.dataset.name || "";
+            const label = btn.dataset.label || "";
+            const nextName = window.prompt("New friend name (use the same name on multiple devices to group them):", current);
+            if (!nextName || !nextName.trim()) return;
+            runAction(
+              () =>
+                apiJson("/api/radar/friend", {
+                  method: "POST",
+                  body: JSON.stringify({ mac, friend_name: nextName.trim(), device_label: label }),
+                }),
+              `Renamed friend to ${nextName.trim()}`
+            );
+          });
+        });
+      }
+    }
+  }
+
   async function syncAll({ forceDomRefresh = false } = {}) {
     try {
-      const [state, hist, hub, evo, reg] = await Promise.all([
+      const [state, hist, hub, evo, reg, radar] = await Promise.all([
         apiJson("/api/state"),
         apiJson("/api/history?limit=20"),
         apiJson("/api/hub"),
         apiJson("/api/evolution"),
         apiJson("/api/registry"),
+        apiJson("/api/radar/state").catch(() => ({ installed: false })),
       ]);
       renderState(state, { forceDomRefresh });
       renderHistory(hist.items || []);
       renderHubCatalog(hub.packages || []);
       renderEvolution(evo);
       renderRemoteRegistry(reg);
+      renderRadar(radar, { forceDomRefresh });
     } catch (err) {
       showToast(`Sync failed: ${err.message}`);
     }
@@ -1845,6 +2192,21 @@
           showToast(res.reason || "Reflection skipped");
         }
       }, null);
+    });
+  }
+
+  if (radarSetupDetails) {
+    radarSetupDetails.addEventListener("toggle", () => {
+      radarSetupToggledByUser = true;
+    });
+  }
+
+  if (btnRefreshRadar) {
+    btnRefreshRadar.addEventListener("click", () => {
+      runAction(async () => {
+        const radar = await apiJson("/api/radar/state");
+        renderRadar(radar, { forceDomRefresh: true });
+      }, "Radar refreshed from host snapshot");
     });
   }
 

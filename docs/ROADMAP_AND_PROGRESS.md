@@ -47,16 +47,19 @@
 
 ## 2. Next Iterations Roadmap
 
-### Iteration A — Admin Dashboard Security Hardening *(Planned)*
-Lock down the Web Admin Dashboard before permanent Pi deployment using defense-in-depth:
-1. **Network / Zero-Trust VPN Layer (Primary):**
-   - Install **Tailscale** (or WireGuard) on the Raspberry Pi Zero 2 W.
-   - Bind the Admin Dashboard port (`8080`) exclusively to the VPN interface (`<tailscale-ip>:8080:8080` or `127.0.0.1` + Tailscale Serve HTTPS) so the dashboard is unreachable from public Wi-Fi or untrusted LAN devices.
-2. **Application Authentication Layer:**
-   - Add optional `ADMIN_TOKEN` / `ADMIN_PASSWORD_HASH` middleware protecting all mutating `/api/*` endpoints (`PATCH /api/plugins/*`, `POST /api/plugins/*/events`, `POST /api/hub/*`, `POST /api/plugins/reload`, `POST /api/evolution/*`) via signed HTTP-only session cookie + CSRF check.
-   - Keep `GET /health` minimal and optionally support a read-only screen preview mode.
-3. **Plugin `.zip` Upload Hardening:**
-   - Gate `/api/hub/upload` behind admin auth + optional SHA-256 manifest verification / feature toggle (`ALLOW_ZIP_UPLOAD=false` in hardened production mode).
+### Iteration A — Full Device & Container Security Hardening *(Planned — After Core Capabilities Verified)*
+Lock down the Raspberry Pi host, container boundary, and Admin Dashboard using defense-in-depth (preventing container escape and unauthorized LAN/remote access):
+1. **Host OS & SSH Hardening:**
+   - Disable password SSH logins completely (`PasswordAuthentication no`, SSH key-only access) + host firewall (`ufw` default deny incoming).
+   - Keep any optional host probes (such as `lan_radar`'s `sloth-lan-probe.timer`) running under dedicated unprivileged system users (`sloth-radar`, `/usr/sbin/nologin`) with empty `CapabilityBoundingSet=`, `ProtectSystem=strict`, `ProtectHome=yes`, and one-way `:ro` bind mounts into Docker.
+2. **Peer-to-Peer / Mutual-TLS Admin Access (Primary):**
+   - Restrict Admin Dashboard (`8080`) access exclusively to authorized devices via **mutual TLS (mTLS) client certificates** (reverse proxy such as Caddy/Nginx requiring a client cert installed on your phone/laptop), **Bluetooth PAN tethering** (peer-to-peer local link), or **WireGuard / Tailscale** (`127.0.0.1:8080` behind encrypted tunnel) so untrusted LAN devices cannot reach the Admin UI at all.
+3. **Container Anti-Escape Hardening:**
+   - Keep strict Docker bridge networking (never `network_mode: host`, never `--privileged`, never `NET_ADMIN`/`NET_RAW`).
+   - Apply `cap_drop: [ALL]`, `security_opt: ["no-new-privileges:true"]`, dedicated non-root container UID mapped only to `spi`/`gpio` groups, and read-only root filesystem where possible.
+4. **Application & Plugin Supply-Chain Hardening:**
+   - Add optional `ADMIN_TOKEN` / `ADMIN_PASSWORD_HASH` middleware protecting mutating `/api/*` endpoints via signed HTTP-only session cookie + CSRF check.
+   - Gate `/api/hub/upload` behind admin auth + SHA-256 verification / feature toggle (`ALLOW_ZIP_UPLOAD=false` in hardened production mode).
 
 ### Iteration B — Raspberry Pi Zero 2 W Hardware Bring-Up
 - Follow [`docs/PI_DEPLOYMENT_GUIDE.md`](PI_DEPLOYMENT_GUIDE.md):

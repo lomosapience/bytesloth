@@ -26,6 +26,8 @@ from app.models import (
     PluginUpdateRequest,
     PreviewRequest,
     ProposalStatusRequest,
+    RadarFriendRequest,
+    RadarMacRequest,
     SimulateIsolationRequest,
     SimulateReconnectionRequest,
 )
@@ -492,6 +494,50 @@ def create_app(
         return await app.state.service.simulate_reconnection(
             offline_minutes=body.offline_minutes,
         )
+
+    # ---- Home LAN Radar (`lan_radar` two-panel friends manager) ----
+
+    @app.get("/api/radar/state")
+    async def get_radar_state() -> dict[str, Any]:
+        return app.state.service.get_radar_state()
+
+    @app.post("/api/radar/friend")
+    async def radar_follow_friend(req: RadarFriendRequest) -> dict[str, Any]:
+        try:
+            return await app.state.service.radar_follow_friend(
+                mac=req.mac,
+                friend_name=req.friend_name,
+                device_label=req.device_label,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/radar/friend/{mac}")
+    async def radar_unfollow_friend(mac: str) -> dict[str, Any]:
+        try:
+            return await app.state.service.radar_unfollow_friend(mac=mac)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/radar/known")
+    async def radar_mark_known(req: RadarMacRequest) -> dict[str, Any]:
+        try:
+            return await app.state.service.radar_mark_known(mac=req.mac)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/radar/dismiss")
+    async def radar_dismiss_event() -> dict[str, Any]:
+        try:
+            return await app.state.service.radar_dismiss_event()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     return app
 

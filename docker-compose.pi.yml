@@ -26,5 +26,7 @@ services:
       - ./plugins:/app/plugins
       - ./data:/app/data
       - ./hub_registry:/app/hub_registry
+      # Optional read-only drop directory populated by unprivileged host systemd probe (lan_radar)
+      - /var/lib/bytesloth-radar:/app/radar:ro
     mem_limit: 200m
     restart: unless-stopped
