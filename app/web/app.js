@@ -50,7 +50,6 @@
   const btnSimIsolation = document.getElementById("btn-sim-isolation");
   const btnSimReconnection = document.getElementById("btn-sim-reconnection");
   const btnRunReflection = document.getElementById("btn-run-reflection");
-  const btnResetSoul = document.getElementById("btn-reset-soul");
 
   const evolutionMetrics = document.getElementById("evolution-metrics");
   const evolutionSheetImg = document.getElementById("evolution-snapshot-sheet");
@@ -1846,18 +1845,6 @@
           showToast(res.reason || "Reflection skipped");
         }
       }, null);
-    });
-  }
-
-  if (btnResetSoul) {
-    btnResetSoul.addEventListener("click", () => {
-      if (!window.confirm("Reset ByteSloth's soul, traits, and core memories back to newborn state?")) {
-        return;
-      }
-      runAction(
-        () => apiJson("/api/soul/reset", { method: "POST" }),
-        "ByteSloth soul reset to newborn state!"
-      );
     });
   }
 

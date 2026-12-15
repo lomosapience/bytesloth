@@ -379,7 +379,7 @@ def test_soul_reflection_offline_deck_cabin_fever_and_reconnection_api(tmp_path:
         assert ref_data["identity"]["sarcasm"] == sarcasm_before + 3
         assert any("Stockholm rain" in m["text"] for m in ref_data["soul"]["memories"])
 
-        # 6. Manual add & delete core memory + Soul Reset to newborn state
+        # 6. Manual add & delete core memory; soul reset endpoint must not exist
         r_mem = client.post(
             "/api/soul/memories",
             json={"category": "custom", "text": "Loves cardamom buns during Swedish fika."},
@@ -391,11 +391,7 @@ def test_soul_reflection_offline_deck_cabin_fever_and_reconnection_api(tmp_path:
         assert r_del_mem.status_code == 200
 
         r_reset = client.post("/api/soul/reset")
-        assert r_reset.status_code == 200
-        reset_soul = r_reset.json()["soul"]
-        assert reset_soul["identity"]["total_thoughts"] == 0
-        assert reset_soul["identity"]["cabin_fever"] == 0
-        assert reset_soul["memories"] == []
+        assert r_reset.status_code in (404, 405)
 
         # Delete providers cleanly
         assert client.delete(f"/api/models/{id1}").status_code == 200

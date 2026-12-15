@@ -457,20 +457,6 @@ class SoulEngine:
             raise KeyError(f"Unknown core memory: {memory_id!r}")
         self._save_memories()
 
-    def reset_to_newborn(self, today: date | None = None) -> SoulIdentity:
-        """Reset ByteSloth's soul to a clean newborn state."""
-        ref = today or date.today()
-        self.identity = SoulIdentity(birth_date=ref.isoformat(), days_alive=0)
-        self._save_identity()
-        self.memories = []
-        self._save_memories()
-        self._episodic = []
-        self._episodic_lines = 0
-        atomic_write_text(self.episodic_path, "")
-        self.deck = OfflineDeck()
-        self._save_deck()
-        return self.identity
-
     # ---- Isolation ("Cabin Fever") & Reconnection Dynamics ----
 
     def record_offline_cycle(

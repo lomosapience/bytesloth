@@ -24,7 +24,7 @@ An extensible, plugin-driven cyber-sloth desktop companion ("tamagotchi") design
 4. **Web Admin UI Upgrades (`http://localhost:8080`):**
    - **Live Active Brain Banner** directly beneath the 3x e-ink preview (`Active Brain: <Provider> [<Model>]` or `Fallback: On-Device Autonomous Soul`).
    - **Models / Brain Chain Tab:** Add/Edit/Delete providers, **Fetch Models** auto-discovery dropdown, Move Up (`▲`) / Move Down (`▼`) live priority reordering, Enable/Disable toggles, and **Ping / Test** latency + status badges.
-   - **Soul & Memory Tab:** Live trait bars, `Days Alive`, `core_memories.json` editor + reset to newborn, and one-click **"Simulate Isolation (Cabin Fever)"** / **"Simulate Reconnection"** buttons.
+   - **Soul & Memory Tab:** Live trait bars, `Days Alive`, `core_memories.json` editor, and one-click **"Simulate Isolation (Cabin Fever)"** / **"Simulate Reconnection"** buttons.
 
 ---
 
@@ -75,7 +75,6 @@ Open **[http://localhost:8080](http://localhost:8080)**.
   - `GET /api/soul/episodic-log` — raw `./data/soul/episodic_log.jsonl` stream
   - `POST /api/soul/memories` / `DELETE /api/soul/memories/{memory_id}` — manage core memories
   - `POST /api/soul/reflect` — trigger an autonomous reflection cycle immediately
-  - `POST /api/soul/reset` — reset soul to newborn state
   - `POST /api/soul/simulate-isolation` — simulate Cabin Fever escalation on the live screen
   - `POST /api/soul/simulate-reconnection` — simulate `RECONNECTED_AFTER_ISOLATION` euphoria & milestone logging
 

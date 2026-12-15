@@ -472,10 +472,6 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return {"deleted": memory_id, "soul": app.state.service.soul.get_soul_payload()}
 
-    @app.post("/api/soul/reset")
-    async def reset_soul() -> dict[str, Any]:
-        return await app.state.service.reset_soul()
-
     @app.post("/api/soul/reflect")
     async def trigger_soul_reflection() -> dict[str, Any]:
         return await app.state.service.trigger_soul_reflection()

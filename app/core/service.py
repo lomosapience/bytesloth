@@ -971,15 +971,6 @@ class ByteSlothService:
             res = await self.soul.run_reflection(self.model_router)
             return {**res, "soul": self.soul.get_soul_payload()}
 
-    async def reset_soul(self) -> dict[str, Any]:
-        """Reset ByteSloth's living soul back to a fresh newborn state."""
-        async with self._lock:
-            today = datetime.now(self.plugin_manager._tz).date()
-            self.soul.reset_to_newborn(today=today)
-            self.runtime_store.state.sloth_birth_date = today.isoformat()
-            self.runtime_store.save()
-            return {"soul": self.soul.get_soul_payload()}
-
     async def run_scenario(self, scenario_id: str) -> dict[str, Any]:
         scenario = self.plugin_manager.find_scenario(scenario_id)
         if scenario is None:
