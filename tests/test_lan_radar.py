@@ -37,6 +37,10 @@ def _make_settings(tmp_path: Path, *, with_radar_plugin: bool = False) -> Settin
             ),
             encoding="utf-8",
         )
+        (radar_dir / "README.md").write_text(
+            "# Home LAN Radar\n\nRun `sudo bash plugins/lan_radar/scripts/install_host_probe.sh` on your Pi.\n",
+            encoding="utf-8",
+        )
         (radar_dir / "provider.py").write_text(
             '''
 from __future__ import annotations
@@ -146,6 +150,10 @@ def test_radar_endpoints_follow_unfollow_known_and_dismiss(tmp_path: Path) -> No
         assert st["installed"] is True
         assert st["enabled"] is True
         assert st["counts"]["newcomers"] == 1
+
+        plugins_payload = client.get("/api/plugins").json()["plugins"]
+        radar_meta = next(p for p in plugins_payload if p["id"] == "lan_radar")
+        assert "install_host_probe.sh" in radar_meta["readme_md"]
 
         # Follow as Friend
         followed = client.post(

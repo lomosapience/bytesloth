@@ -76,6 +76,9 @@
   const radarMetaStrip = document.getElementById("radar-meta-strip");
   const radarActiveEventBanner = document.getElementById("radar-active-event-banner");
   const radarSetupDetails = document.getElementById("radar-setup-details");
+  const radarSetupSummary = document.getElementById("radar-setup-summary");
+  const radarInstallCmd = document.getElementById("radar-install-cmd");
+  const btnCopyRadarCmd = document.getElementById("btn-copy-radar-cmd");
   const radarDevicesCount = document.getElementById("radar-devices-count");
   const radarFriendsCount = document.getElementById("radar-friends-count");
   const radarDevicesList = document.getElementById("radar-devices-list");
@@ -111,6 +114,7 @@
   let cadenceMode = "web";
   let animPollTimer = null;
   const openSettingsPlugins = new Set();
+  const openGuidePlugins = new Set(["lan_radar"]);
   const lastEventAiResult = {};
 
   function showToast(message) {
@@ -652,6 +656,20 @@
           `
           : "";
 
+        const guideHtml = p.readme_md
+          ? `
+            <details class="plugin-settings-box plugin-guide-box" data-plugin-id="${escapeHtml(p.id)}" ${openGuidePlugins.has(p.id) ? "open" : ""}>
+              <summary>Setup Guide &amp; Instructions</summary>
+              <pre class="plugin-guide-pre">${escapeHtml(p.readme_md)}</pre>
+            </details>
+          `
+          : "";
+
+        const openRadarBtn =
+          p.id === "lan_radar"
+            ? `<button type="button" class="btn btn-primary btn-sm btn-open-radar-tab">Open Home Radar &rarr;</button>`
+            : "";
+
         return `
           <article class="${cardClasses}">
             <div class="plugin-card-top">
@@ -667,6 +685,7 @@
                 <p class="plugin-desc">${escapeHtml(p.description)}</p>
               </div>
               <div class="plugin-actions">
+                ${openRadarBtn}
                 <label class="toggle-label">
                   <input type="checkbox" class="plugin-enable-toggle" data-plugin-id="${escapeHtml(p.id)}" ${p.enabled ? "checked" : ""} />
                   <span>${p.enabled ? "Enabled" : "Disabled"}</span>
@@ -674,6 +693,7 @@
                 <button class="btn btn-secondary btn-sm btn-test-plugin" data-plugin-id="${escapeHtml(p.id)}">Test Now</button>
               </div>
             </div>
+            ${guideHtml}
             ${settingsHtml}
           </article>
         `;
@@ -708,13 +728,26 @@
     });
 
     // Track details open/close state across re-renders
-    installedPluginsList.querySelectorAll(".plugin-settings-box").forEach((det) => {
+    installedPluginsList.querySelectorAll(".plugin-settings-box:not(.plugin-guide-box)").forEach((det) => {
       det.addEventListener("toggle", () => {
         const pid = det.dataset.pluginId;
         if (!pid) return;
         if (det.open) openSettingsPlugins.add(pid);
         else openSettingsPlugins.delete(pid);
       });
+    });
+
+    installedPluginsList.querySelectorAll(".plugin-guide-box").forEach((det) => {
+      det.addEventListener("toggle", () => {
+        const pid = det.dataset.pluginId;
+        if (!pid) return;
+        if (det.open) openGuidePlugins.add(pid);
+        else openGuidePlugins.delete(pid);
+      });
+    });
+
+    installedPluginsList.querySelectorAll(".btn-open-radar-tab").forEach((btn) => {
+      btn.addEventListener("click", () => switchTab("radar"));
     });
 
     // Pressing Enter inside Special Date / Calendar inputs submits "Add & Ask AI" instead of outer form
@@ -2195,9 +2228,20 @@
     });
   }
 
-  if (radarSetupDetails) {
-    radarSetupDetails.addEventListener("toggle", () => {
+  if (radarSetupSummary) {
+    radarSetupSummary.addEventListener("click", () => {
       radarSetupToggledByUser = true;
+    });
+  }
+
+  if (btnCopyRadarCmd && radarInstallCmd) {
+    btnCopyRadarCmd.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText((radarInstallCmd.textContent || "").trim());
+        showToast("Copied host installer command to clipboard!");
+      } catch (_) {
+        showToast("Select & copy the command shown above");
+      }
     });
   }
 

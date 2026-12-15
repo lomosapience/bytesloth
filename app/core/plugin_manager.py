@@ -576,11 +576,19 @@ class PluginManager:
         return self.get_plugin(manifest.id)
 
     def serialize_plugin(self, lp: LoadedPlugin, active_plugin_id: str | None = None) -> dict[str, Any]:
+        readme_md = ""
+        readme_path = lp.plugin_dir / "README.md"
+        if readme_path.is_file():
+            try:
+                readme_md = readme_path.read_text(encoding="utf-8")[:16384].strip()
+            except Exception:
+                readme_md = ""
         return {
             "id": lp.manifest.id,
             "name": lp.manifest.name,
             "version": lp.manifest.version,
             "description": lp.manifest.description,
+            "readme_md": readme_md,
             "enabled": lp.enabled,
             "priority": lp.manifest.priority,
             "ttl_seconds": lp.manifest.ttl_seconds,

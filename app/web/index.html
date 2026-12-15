@@ -388,22 +388,31 @@
 
         <div id="radar-active-event-banner" class="radar-event-banner" style="display:none"></div>
 
-        <details id="radar-setup-details" class="plugin-settings-box">
-          <summary>Host Probe Setup Guide (Optional &mdash; Least-Privilege Zero-Capability Systemd Timer)</summary>
+        <details id="radar-setup-details" class="plugin-settings-box" open>
+          <summary id="radar-setup-summary">Host Probe Setup Guide (Required on Pi Host to Start Receiving LAN Data)</summary>
           <div class="radar-setup-body">
             <p class="plugin-desc">
               For strict container isolation, ByteSloth stays in Docker bridge mode with <strong>zero extra capabilities</strong>
-              and reads a single read-only file (<code>/app/radar/snapshot.json</code>). If you do not install the host probe below,
+              and reads a single read-only file (<code>/app/radar/snapshot.json</code>). Until the host probe is installed below,
               <code>lan_radar</code> stays completely dormant with zero errors.
             </p>
             <ol class="radar-setup-steps">
-              <li>Ensure <code>docker-compose.pi.yml</code> mounts <code>/var/lib/bytesloth-radar:/app/radar:ro</code> (included in core).</li>
-              <li>On your Raspberry Pi host, run the unprivileged installer (creates static user <code>sloth-radar</code> with empty capabilities, write access only to <code>/var/lib/bytesloth-radar</code>):</li>
+              <li>Make sure your Pi is running the latest <code>docker-compose.pi.yml</code> (which mounts <code>/var/lib/bytesloth-radar:/app/radar:ro</code>).</li>
+              <li>SSH into your Raspberry Pi and run the zero-capability host installer (creates unprivileged user <code>sloth-radar</code>, empty Linux capabilities, write access ONLY to <code>/var/lib/bytesloth-radar</code>):</li>
             </ol>
-            <pre class="proposal-prompt">sudo bash plugins/lan_radar/scripts/install_host_probe.sh</pre>
+            <div class="radar-cmd-row">
+              <pre class="proposal-prompt" id="radar-install-cmd">cd ~/bytesloth && sudo bash plugins/lan_radar/scripts/install_host_probe.sh</pre>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-copy-radar-cmd">Copy Command</button>
+            </div>
+            <ol class="radar-setup-steps" start="3">
+              <li>Verify the snapshot was created and the 60s timer is active:</li>
+            </ol>
+            <pre class="proposal-prompt">systemctl status sloth-lan-probe.timer
+cat /var/lib/bytesloth-radar/snapshot.json</pre>
             <p class="setting-help">
-              Tip: On iPhones (iOS 18+), keep home Wi-Fi Private Wi-Fi Address set to <strong>Fixed</strong> (default) so the MAC address stays stable.
-              To uninstall later: <code>sudo bash plugins/lan_radar/scripts/uninstall_host_probe.sh</code>.
+              Then click <strong>Refresh Radar</strong> above — your connected devices will appear on the left and you can move chosen devices to <strong>Tracked Friends</strong> on the right.<br />
+              Tip: On iPhones (iOS 18+), keep home Wi-Fi Private Wi-Fi Address set to <strong>Fixed</strong> (default) so MAC addresses stay stable.
+              To uninstall later: <code>sudo bash ~/bytesloth/plugins/lan_radar/scripts/uninstall_host_probe.sh</code>.
             </p>
           </div>
         </details>
