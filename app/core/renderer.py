@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -344,32 +345,57 @@ class FrameRenderer:
             return f"DAY {int(age['days_old'])} | ONLINE"
         return "BYTESLOTH v2.0"
 
+    @staticmethod
+    def _measure_with_deg(
+        draw: ImageDraw.ImageDraw,
+        text: str,
+        font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    ) -> float:
+        parts = text.split("\u00b0")
+        if len(parts) == 1:
+            return draw.textlength(text, font=font)
+        # Each degree symbol uses 1px left gap + 3px hollow ring + 1px right gap
+        return sum(draw.textlength(p, font=font) for p in parts) + (len(parts) - 1) * 5
+
     def _draw_info_block(self, draw: ImageDraw.ImageDraw, ctx: ResolvedContext) -> None:
         """Draw crisp borderless 140x20 bottom-right info line (x=107..246, y=100..119) under the speech bubble."""
         ix0, iy0, ix1, iy1 = 107, 100, 246, 119
 
-        text = self.resolve_info_line(ctx)
+        raw_text = self.resolve_info_line(ctx)
+        # Render any standalone `<temp>C` token (e.g. `49C`, `-3C`) with a crisp 3x3 pixel degree ring
+        text = re.sub(r"(?<!\w)(-?\d+)C\b", "\\1\u00b0C", raw_text)
         max_w = (ix1 - ix0) - 2  # Borderless strip gets almost full 138px width
 
         chosen_font = self._info_fonts[-1]
         for font in self._info_fonts:
-            if draw.textlength(text, font=font) <= max_w:
+            if self._measure_with_deg(draw, text, font) <= max_w:
                 chosen_font = font
                 break
 
         # Ellipsis-truncate cleanly if an extra-long plugin info_line still exceeds strip width
-        if draw.textlength(text, font=chosen_font) > max_w:
+        if self._measure_with_deg(draw, text, chosen_font) > max_w:
             trimmed = text
-            while len(trimmed) > 3 and draw.textlength(trimmed + "..", font=chosen_font) > max_w:
-                trimmed = trimmed[:-1].rstrip()
+            while len(trimmed) > 3 and self._measure_with_deg(draw, trimmed + "..", chosen_font) > max_w:
+                trimmed = trimmed[:-1].rstrip(" \u00b0")
             text = trimmed + ".."
 
-        text_w = draw.textlength(text, font=chosen_font)
-        bbox = draw.textbbox((0, 0), text, font=chosen_font)
+        text_w = self._measure_with_deg(draw, text, chosen_font)
+        bbox = draw.textbbox((0, 0), "CPU 49C", font=chosen_font)
         text_h = bbox[3] - bbox[1]
         tx = ix0 + max(1, int(((ix1 - ix0) - text_w) // 2))
         ty = iy0 + max(1, int(((iy1 - iy0) - text_h) // 2)) - bbox[1]
-        draw.text((tx, ty), text, fill=0, font=chosen_font)
+        deg_y = iy0 + max(1, int(((iy1 - iy0) - text_h) // 2))
+
+        parts = text.split("\u00b0")
+        cursor_x = tx
+        for idx, part in enumerate(parts):
+            if part:
+                draw.text((cursor_x, ty), part, fill=0, font=chosen_font)
+                cursor_x += int(round(draw.textlength(part, font=chosen_font)))
+            if idx < len(parts) - 1:
+                deg_x = cursor_x + 1
+                draw.rectangle([deg_x, deg_y, deg_x + 2, deg_y + 2], fill=1, outline=0)
+                cursor_x += 5
 
     def render(
         self, frame_state: ActiveFrameState, ctx: ResolvedContext, anim_frame: int = 0
