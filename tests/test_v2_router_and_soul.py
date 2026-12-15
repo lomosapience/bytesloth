@@ -12,7 +12,7 @@ import httpx
 from fastapi.testclient import TestClient
 
 from app.config import Settings
-from app.core.model_router import ModelRouter, extract_json_object
+from app.core.model_router import ModelRouter, extract_json_object, gemini_safe_json_schema
 from app.core.plugin_manager import PluginManager
 from app.core.service import ByteSlothService
 from app.core.soul import SoulEngine
@@ -508,4 +508,29 @@ def test_automatic_reconnection_euphoria_on_normal_refresh_after_30min_isolation
     assert service.soul.identity.cabin_fever == 0
     assert service.soul.identity.offline_minutes == 0
     assert len(service.soul.memories) >= 1
+
+
+def test_gemini_safe_json_schema_strips_defaults_recursively() -> None:
+    from app.core.evolution import EvolutionProposalOutput
+    from app.core.soul import OfflineDeckOutput, SoulReflectionOutput
+    from app.models import EventMappingOutput
+
+    def _has_forbidden_key(obj: Any) -> bool:
+        if isinstance(obj, dict):
+            if any(k in obj for k in ("default", "additionalProperties", "additional_properties")):
+                return True
+            return any(_has_forbidden_key(v) for v in obj.values())
+        if isinstance(obj, list):
+            return any(_has_forbidden_key(v) for v in obj)
+        return False
+
+    for cls in (
+        BrainOutput,
+        EventMappingOutput,
+        SoulReflectionOutput,
+        OfflineDeckOutput,
+        EvolutionProposalOutput,
+    ):
+        cleaned = gemini_safe_json_schema(cls)
+        assert not _has_forbidden_key(cleaned), f"{cls.__name__} still has forbidden schema keys"
 

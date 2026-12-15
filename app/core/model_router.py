@@ -131,6 +131,27 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
     raise ValueError(f"Malformed JSON object in response: {text[:120]!r}")
 
 
+def gemini_safe_json_schema(schema_cls: type[BaseModel]) -> dict[str, Any]:
+    """Build a JSON schema dict compatible with all google-genai versions (including 1.10.0).
+
+    Older google-genai SDKs reject `default` and `additionalProperties` inside `response_schema`.
+    """
+
+    def _clean(node: Any) -> Any:
+        if isinstance(node, dict):
+            cleaned: dict[str, Any] = {}
+            for k, v in node.items():
+                if k in {"default", "additionalProperties", "additional_properties"}:
+                    continue
+                cleaned[k] = _clean(v)
+            return cleaned
+        if isinstance(node, list):
+            return [_clean(item) for item in node]
+        return node
+
+    return _clean(schema_cls.model_json_schema())
+
+
 class ModelRouter:
     """Ordered priority failover router across OpenAI-compatible endpoints and native Google Gemini."""
 
@@ -721,6 +742,7 @@ class ModelRouter:
         if image_bytes is not None:
             contents = [user_prompt, types.Part.from_bytes(data=image_bytes, mime_type=image_mime)]
 
+        safe_schema = gemini_safe_json_schema(schema_cls)
         coro = asyncio.to_thread(
             client.models.generate_content,
             model=provider.model,
@@ -728,7 +750,7 @@ class ModelRouter:
             config=types.GenerateContentConfig(
                 system_instruction=system_instruction,
                 response_mime_type="application/json",
-                response_schema=schema_cls,
+                response_schema=safe_schema,
                 temperature=temperature,
                 max_output_tokens=max_output_tokens,
             ),
@@ -737,6 +759,8 @@ class ModelRouter:
         parsed = getattr(response, "parsed", None)
         if isinstance(parsed, schema_cls):
             return parsed
+        if isinstance(parsed, dict):
+            return schema_cls.model_validate(parsed)
         raw_text = (getattr(response, "text", None) or "").strip()
         data = extract_json_object(raw_text)
         return schema_cls.model_validate(data)
