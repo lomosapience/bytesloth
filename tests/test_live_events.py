@@ -324,4 +324,71 @@ def test_live_info_line_updates_without_llm_call(tmp_path: Path) -> None:
     assert svc._current_context.active_context.info_line == "LIVE FCB 1-0 43'"
 
 
+def test_live_event_watcher_yields_immediately_when_event_plugin_finishes(tmp_path: Path) -> None:
+    """When a live-event plugin (e.g. fc_barcelona FT) returns None, ByteSloth switches away immediately."""
+    from app.core.plugin_base import PluginContext
+    from app.core.service import ByteSlothService
+    from app.models import ActiveFrameState
+
+    settings = Settings(
+        gemini_api_key="",
+        display_backend="mock",
+        plugins_dir=str(Path(__file__).resolve().parent.parent / "plugins"),
+        data_dir=str(tmp_path / "data"),
+        hub_registry_dir=str(tmp_path / "hub"),
+        evolution_enabled=False,
+    )
+    svc = ByteSlothService(settings)
+    # Disable other external plugins so fallback deterministically lands on core_hoodie
+    for lp in svc.plugin_manager.list_plugins():
+        if lp.manifest.id not in {"core_hoodie", "fc_barcelona"}:
+            svc.plugin_manager.update_plugin(lp.manifest.id, enabled=False)
+
+    barca_lp = svc.plugin_manager.get_plugin("fc_barcelona")
+    t_ft = datetime(2026, 12, 15, 22, 55, tzinfo=TZ)
+    ft_ctx = PluginContext(
+        badge="FT 2-0 WIN",
+        summary="FULL TIME! FC Barcelona beat Girona 2-0!",
+        preferred_emotion="celebrating",
+        event_signature="barca:777:ft:2-0:win",
+        live_poll_seconds=30,
+        info_line="FT 2-0 vs Girona",
+    )
+    resolved_ft = asyncio.run(svc.plugin_manager.poll_and_resolve(now=t_ft, force=False))
+    resolved_ft = resolved_ft.model_copy(
+        update={
+            "active_plugin_id": "fc_barcelona",
+            "active_plugin_name": barca_lp.manifest.name,
+            "active_context": ft_ctx,
+        }
+    )
+    svc._current_context = resolved_ft
+    svc._current_frame = ActiveFrameState(
+        plugin_id="fc_barcelona",
+        plugin_name=barca_lp.manifest.name,
+        emotion="celebrating",
+        caption="Full time! Barca beat Girona 2-0!",
+        badge="FT 2-0 WIN",
+    )
+    svc._last_event_signature = "barca:777:ft:2-0:win"
+
+    # Now fc_barcelona yields (returns None) after 90s Full-Time window expires
+    async def _yield_none(now, settings):
+        return None
+
+    barca_lp.plugin.fetch_context = _yield_none  # type: ignore[method-assign]
+    barca_lp.cached_at = None
+    barca_lp.cached_context = None
+
+    transitioned = asyncio.run(svc.check_live_events(now=datetime(2026, 12, 15, 22, 57, tzinfo=TZ)))
+    assert transitioned is not None
+    assert transitioned["frame"]["plugin_id"] == "core_hoodie"
+    assert svc._last_event_signature == ""
+
+    # Subsequent watcher poll with no new live event does NOT re-trigger
+    again = asyncio.run(svc.check_live_events(now=datetime(2026, 12, 15, 22, 58, tzinfo=TZ)))
+    assert again is None
+
+
+
 

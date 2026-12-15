@@ -474,7 +474,15 @@ class ByteSlothService:
                 return None
 
             new_sig = resolved.active_context.event_signature.strip()
-            if not new_sig or new_sig == self._last_event_signature:
+            live_event_ended = bool(
+                not new_sig
+                and self._last_event_signature
+                and self._current_frame is not None
+                and self._current_context is not None
+                and not self._current_context.simulated_scenario
+                and resolved.active_plugin_id != self._current_frame.plugin_id
+            )
+            if not live_event_ended and (not new_sig or new_sig == self._last_event_signature):
                 # Even without a major event transition (zero LLM calls), immediately repaint
                 # if the active plugin refreshed its live info_line (e.g. live match minute 42' -> 43').
                 if (
@@ -756,12 +764,11 @@ class ByteSlothService:
 
         self._current_context = resolved
         self._current_frame = frame_state
-        if resolved.active_context.event_signature:
-            sig = resolved.active_context.event_signature.strip()
-            if sig != self._last_event_signature:
-                self._last_event_signature = sig
-                self.runtime_store.state.last_event_signature = sig
-                self.runtime_store.save()
+        sig = resolved.active_context.event_signature.strip()
+        if sig != self._last_event_signature:
+            self._last_event_signature = sig
+            self.runtime_store.state.last_event_signature = sig
+            self.runtime_store.save()
         self._last_model = model
         self._last_provider_name = provider_name or (
             "On-Device Autonomous Soul" if not used_llm else model
