@@ -44,6 +44,7 @@ class PluginManifest(BaseModel):
     version: str = "1.0.0"
     min_core_version: str = "1.0.0"
     description: str = ""
+    setup_guide: str = ""
     changelog: str = ""
     enabled: bool = True
     priority: int = Field(default=50, ge=1, le=100)

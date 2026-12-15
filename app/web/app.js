@@ -763,11 +763,11 @@
           `
           : "";
 
-        const guideHtml = p.readme_md
+        const guideHtml = p.setup_guide
           ? `
             <details class="plugin-settings-box plugin-guide-box" data-plugin-id="${escapeHtml(p.id)}" ${openGuidePlugins.has(p.id) ? "open" : ""}>
-              <summary>Setup Guide &amp; Instructions</summary>
-              <div class="plugin-guide-md">${renderMarkdownSafe(p.readme_md)}</div>
+              <summary>Quick Setup Guide</summary>
+              <div class="plugin-guide-md">${renderMarkdownSafe(p.setup_guide)}</div>
             </details>
           `
           : "";
