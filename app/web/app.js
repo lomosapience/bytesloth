@@ -89,6 +89,8 @@
 
   let pluginsCache = [];
   let modelsCache = [];
+  let lastPluginsSignature = "";
+  let lastModelsSignature = "";
   let toastTimer = null;
   let motionEnabled = true;
   let motionIntervalSec = 0.5;
@@ -106,6 +108,24 @@
 
   function setBusy(isBusy) {
     statusLed.classList.toggle("busy", isBusy);
+  }
+
+  function isEditingInside(container) {
+    if (!container) return false;
+    const active = document.activeElement;
+    if (
+      active &&
+      container.contains(active) &&
+      ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName)
+    ) {
+      return true;
+    }
+    // Preserve half-filled Special Date inputs even if focus briefly leaves the field (e.g. Safari date picker)
+    const draftInputs = container.querySelectorAll(".de-date-input, .de-desc-input");
+    for (const el of draftInputs) {
+      if ((el.value || "").trim() !== "") return true;
+    }
+    return false;
   }
 
   function escapeHtml(str) {
@@ -305,7 +325,7 @@
 
   // ---- Render Live State & Dynamic Scenarios ----
 
-  function renderState(state) {
+  function renderState(state, { forceDomRefresh = false } = {}) {
     const display = state.display || {};
     const frame = state.frame || {};
     const ctx = state.context || {};
@@ -342,7 +362,11 @@
     }
 
     if (state.models_chain) {
-      renderModelsChain(state.models_chain);
+      const modelsSig = JSON.stringify(state.models_chain);
+      if (forceDomRefresh || modelsSig !== lastModelsSignature) {
+        lastModelsSignature = modelsSig;
+        renderModelsChain(state.models_chain);
+      }
     }
     if (state.soul) {
       renderSoul(state.soul);
@@ -429,7 +453,14 @@
     pluginsCache = state.plugins || [];
     pluginCountBadge.textContent = String(pluginsCache.length);
     populatePluginDropdowns(pluginsCache);
-    renderInstalledPlugins(pluginsCache);
+    const pluginsSig = JSON.stringify(pluginsCache);
+    const shouldRenderPlugins =
+      forceDomRefresh ||
+      (!isEditingInside(installedPluginsList) && pluginsSig !== lastPluginsSignature);
+    if (shouldRenderPlugins) {
+      lastPluginsSignature = pluginsSig;
+      renderInstalledPlugins(pluginsCache);
+    }
   }
 
   // ---- Plugin Hub Rendering ----
@@ -647,6 +678,17 @@
         if (!pid) return;
         if (det.open) openSettingsPlugins.add(pid);
         else openSettingsPlugins.delete(pid);
+      });
+    });
+
+    // Pressing Enter inside Special Date inputs submits "Add & Ask AI" instead of outer form
+    installedPluginsList.querySelectorAll(".de-date-input, .de-desc-input").forEach((inp) => {
+      inp.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          const widget = inp.closest(".date-events-widget");
+          widget?.querySelector(".btn-add-date-event")?.click();
+        }
       });
     });
 
@@ -1350,7 +1392,7 @@
     });
   }
 
-  async function syncAll() {
+  async function syncAll({ forceDomRefresh = false } = {}) {
     try {
       const [state, hist, hub, evo, reg] = await Promise.all([
         apiJson("/api/state"),
@@ -1359,7 +1401,7 @@
         apiJson("/api/evolution"),
         apiJson("/api/registry"),
       ]);
-      renderState(state);
+      renderState(state, { forceDomRefresh });
       renderHistory(hist.items || []);
       renderHubCatalog(hub.packages || []);
       renderEvolution(evo);
@@ -1373,7 +1415,7 @@
     setBusy(true);
     try {
       await actionFn();
-      await syncAll();
+      await syncAll({ forceDomRefresh: true });
       if (successMsg) showToast(successMsg);
     } catch (err) {
       showToast(`Error: ${err.message}`);
@@ -1706,9 +1748,9 @@
 
   // Boot
   (async () => {
-    await Promise.all([syncAll(), fetchSingleFrame()]);
+    await Promise.all([syncAll({ forceDomRefresh: true }), fetchSingleFrame()]);
     startLiveStream();
     startFrameIndicatorPoll();
-    setInterval(syncAll, 15000);
+    setInterval(() => syncAll({ forceDomRefresh: false }), 15000);
   })();
 })();
