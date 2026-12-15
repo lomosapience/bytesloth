@@ -1,5 +1,10 @@
 services:
   bytesloth:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        INSTALL_PI_DEPS: "true"
     image: bytesloth:arm64
     container_name: bytesloth
     platform: linux/arm64
