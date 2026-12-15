@@ -269,3 +269,59 @@ def test_system_vitals_autonomous_critical_alerts_and_sleep_override(tmp_path: P
     assert resolved_3am.active_context.preferred_emotion == "overheat"
 
 
+def test_live_info_line_updates_without_llm_call(tmp_path: Path) -> None:
+    """Active plugin live info_line (e.g. match minute 42' -> 43') syncs cleanly with zero LLM calls."""
+    from app.core.plugin_base import PluginContext
+    from app.core.service import ByteSlothService
+    from app.models import ActiveFrameState
+
+    settings = Settings(
+        gemini_api_key="",
+        display_backend="mock",
+        plugins_dir=str(Path(__file__).resolve().parent.parent / "plugins"),
+        data_dir=str(tmp_path / "data"),
+        hub_registry_dir=str(tmp_path / "hub"),
+        evolution_enabled=False,
+    )
+    svc = ByteSlothService(settings)
+    barca_lp = svc.plugin_manager.get_plugin("fc_barcelona")
+
+    ctx_42 = PluginContext(
+        badge="LIVE 1-0",
+        summary="LIVE: FC Barcelona 1-0 Real Madrid.",
+        preferred_emotion="celebrating",
+        event_signature="barca:999:live:1-0",
+        live_poll_seconds=30,
+        info_line="LIVE FCB 1-0 42'",
+    )
+    ctx_43 = ctx_42.model_copy(update={"info_line": "LIVE FCB 1-0 43'"})
+
+    barca_lp.cached_context = ctx_42
+    t1 = datetime(2026, 12, 15, 21, 42, tzinfo=TZ)
+    resolved = asyncio.run(svc.plugin_manager.poll_and_resolve(now=t1, force=False))
+    resolved = resolved.model_copy(
+        update={
+            "active_plugin_id": "fc_barcelona",
+            "active_plugin_name": barca_lp.manifest.name,
+            "active_context": ctx_42,
+        }
+    )
+    svc._current_context = resolved
+    svc._current_frame = ActiveFrameState(
+        plugin_id="fc_barcelona",
+        plugin_name=barca_lp.manifest.name,
+        emotion="celebrating",
+        caption="Visca el Barca! Holding the lead.",
+        badge="LIVE 1-0",
+    )
+    svc._last_event_signature = "barca:999:live:1-0"
+
+    # Simulate next minute poll updating cached_context.info_line -> 43'
+    barca_lp.cached_context = ctx_43
+    changed = svc._sync_live_clock_and_vitals(now=datetime(2026, 12, 15, 21, 43, tzinfo=TZ))
+    assert changed is True
+    assert svc._current_context is not None
+    assert svc._current_context.active_context.info_line == "LIVE FCB 1-0 43'"
+
+
+

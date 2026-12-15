@@ -475,6 +475,29 @@ class ByteSlothService:
 
             new_sig = resolved.active_context.event_signature.strip()
             if not new_sig or new_sig == self._last_event_signature:
+                # Even without a major event transition (zero LLM calls), immediately repaint
+                # if the active plugin refreshed its live info_line (e.g. live match minute 42' -> 43').
+                if (
+                    self._current_context is not None
+                    and self._current_frame is not None
+                    and not self._current_context.simulated_scenario
+                    and resolved.active_plugin_id == self._current_context.active_plugin_id
+                    and resolved.active_context.info_line
+                    and resolved.active_context.info_line
+                    != self._current_context.active_context.info_line
+                ):
+                    updated_act = self._current_context.active_context.model_copy(
+                        update={"info_line": resolved.active_context.info_line}
+                    )
+                    self._current_context = self._current_context.model_copy(
+                        update={"active_context": updated_act}
+                    )
+                    self._sync_live_clock_and_vitals(now=now)
+                    img = self.renderer.render(
+                        self._current_frame, self._current_context, anim_frame=self._tick_counter
+                    )
+                    self.display.update(img, force_full=False, quiet=True)
+                    await self._notify_frame_updated()
                 return None
 
             logger.info(
@@ -556,6 +579,25 @@ class ByteSlothService:
         except KeyError:
             pass
 
+        # Also live-sync the active plugin's cached info_line (e.g. live match minute 42' -> 43')
+        # so the bottom Additional Info block stays fresh without extra LLM calls.
+        active_ctx = self._current_context.active_context
+        info_line_changed = False
+        try:
+            act_lp = self.plugin_manager.get_plugin(self._current_context.active_plugin_id)
+            if (
+                act_lp.enabled
+                and act_lp.cached_context is not None
+                and act_lp.cached_context.info_line
+                and act_lp.cached_context.info_line != active_ctx.info_line
+            ):
+                active_ctx = active_ctx.model_copy(
+                    update={"info_line": act_lp.cached_context.info_line}
+                )
+                info_line_changed = True
+        except KeyError:
+            pass
+
         self._current_context = self._current_context.model_copy(
             update={
                 "timestamp_iso": now_local.isoformat(timespec="seconds"),
@@ -564,9 +606,10 @@ class ByteSlothService:
                 "day_of_week": now_local.strftime("%A"),
                 "hour": now_local.hour,
                 "ambient_data": ambient,
+                "active_context": active_ctx,
             }
         )
-        return minute_changed
+        return minute_changed or info_line_changed
 
     async def refresh_clock_if_minute_changed(self, now: datetime | None = None) -> bool:
         """Redraw once on minute rollover even when sprite animation is paused."""
