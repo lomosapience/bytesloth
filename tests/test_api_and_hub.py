@@ -184,3 +184,38 @@ def test_api_dashboard_and_plugin_hub_install(tmp_path: Path) -> None:
         remaining_ids = [e["id"] for e in r_del.json()["plugin"]["settings"]["events"]]
         assert hal_data["event"]["id"] not in remaining_ids
         assert bday_data["event"]["id"] in remaining_ids
+
+
+def test_install_from_zip_invalidates_stale_plugin_cache(tmp_path: Path) -> None:
+    """Upgrading a plugin via zip must drop any cached context carried over from the prior version."""
+    import zipfile
+    from datetime import datetime, timezone
+
+    from app.core.plugin_base import PluginContext
+
+    plugins_dir = tmp_path / "plugins"
+    shutil.copytree(PROJECT_ROOT / "plugins" / "core_hoodie", plugins_dir / "core_hoodie")
+    settings = Settings(
+        display_backend="mock",
+        gemini_api_key="",
+        plugins_dir=str(plugins_dir),
+        data_dir=str(tmp_path / "data"),
+        hub_registry_dir=str(tmp_path / "hub"),
+    )
+    pm = PluginManager(settings)
+    lp_old = pm.get_plugin("core_hoodie")
+    lp_old.cached_context = PluginContext(badge="OLD", summary="Stale cached state")
+    lp_old.cached_at = datetime.now(timezone.utc)
+
+    # Re-package core_hoodie into a zip and reinstall it
+    buf = BytesIO()
+    src_dir = pm.plugins_dir / "core_hoodie"
+    with zipfile.ZipFile(buf, "w") as zf:
+        for f in src_dir.rglob("*"):
+            if f.is_file():
+                zf.write(f, f"core_hoodie/{f.relative_to(src_dir)}")
+
+    lp_new = pm.install_from_zip_bytes(buf.getvalue())
+    assert lp_new.cached_context is None
+    assert lp_new.cached_at is None
+

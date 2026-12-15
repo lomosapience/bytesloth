@@ -573,7 +573,11 @@ class PluginManager:
             ensure_plugin_sprites(target_dir, manifest)
 
         self.reload_plugins()
-        return self.get_plugin(manifest.id)
+        lp = self.get_plugin(manifest.id)
+        # Invalidate any cache carried over from the previous version so the upgrade takes effect immediately
+        lp.cached_context = None
+        lp.cached_at = None
+        return lp
 
     def serialize_plugin(self, lp: LoadedPlugin, active_plugin_id: str | None = None) -> dict[str, Any]:
         return {
