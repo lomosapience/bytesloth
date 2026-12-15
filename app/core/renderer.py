@@ -253,12 +253,11 @@ class FrameRenderer:
         return "BYTESLOTH v2.0"
 
     def _draw_info_block(self, draw: ImageDraw.ImageDraw, ctx: ResolvedContext) -> None:
-        """Draw crisp 140x22 bottom-right info strip (x=107..246, y=98..119) under the speech bubble."""
-        ix0, iy0, ix1, iy1 = 107, 98, 246, 119
-        draw.rounded_rectangle([ix0, iy0, ix1, iy1], radius=4, fill=1, outline=0, width=1)
+        """Draw crisp borderless 140x20 bottom-right info line (x=107..246, y=100..119) under the speech bubble."""
+        ix0, iy0, ix1, iy1 = 107, 100, 246, 119
 
         text = self.resolve_info_line(ctx)
-        max_w = (ix1 - ix0) - 8  # 4px horizontal padding on each side
+        max_w = (ix1 - ix0) - 2  # Borderless strip gets almost full 138px width
 
         chosen_font = self._info_fonts[-1]
         for font in self._info_fonts:
@@ -266,7 +265,7 @@ class FrameRenderer:
                 chosen_font = font
                 break
 
-        # Ellipsis-truncate cleanly if an extra-long plugin info_line still exceeds box width
+        # Ellipsis-truncate cleanly if an extra-long plugin info_line still exceeds strip width
         if draw.textlength(text, font=chosen_font) > max_w:
             trimmed = text
             while len(trimmed) > 3 and draw.textlength(trimmed + "..", font=chosen_font) > max_w:
@@ -276,8 +275,8 @@ class FrameRenderer:
         text_w = draw.textlength(text, font=chosen_font)
         bbox = draw.textbbox((0, 0), text, font=chosen_font)
         text_h = bbox[3] - bbox[1]
-        tx = ix0 + max(4, int(((ix1 - ix0) - text_w) // 2))
-        ty = iy0 + max(2, int(((iy1 - iy0) - text_h) // 2)) - bbox[1]
+        tx = ix0 + max(1, int(((ix1 - ix0) - text_w) // 2))
+        ty = iy0 + max(1, int(((iy1 - iy0) - text_h) // 2)) - bbox[1]
         draw.text((tx, ty), text, fill=0, font=chosen_font)
 
     def render(
