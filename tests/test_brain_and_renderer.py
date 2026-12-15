@@ -208,3 +208,43 @@ def test_step_animation_and_paused_clock_sync_live_time_without_llm(tmp_path: Pa
     assert asyncio.run(svc.refresh_clock_if_minute_changed(now=datetime(2026, 12, 15, 20, 42, 45, tzinfo=tz))) is False
     assert asyncio.run(svc.refresh_clock_if_minute_changed(now=datetime(2026, 12, 15, 20, 43, 1, tzinfo=tz))) is True
     assert svc._current_context.local_time_str == "20:43"
+
+
+def test_polished_14px_status_bar_icons_and_clearance(tmp_path: Path) -> None:
+    from app.core.renderer import HEADER_HEIGHT
+    from app.models import ActiveFrameState
+
+    assert HEADER_HEIGHT == 14
+
+    settings = Settings(gemini_api_key="", data_dir=str(tmp_path / "data"))
+    pm = PluginManager(settings)
+    renderer = FrameRenderer(pm)
+    sc = pm.find_scenario("barca_kickoff")
+    assert sc is not None
+    base_ctx = asyncio.run(pm.build_scenario_context(sc))
+
+    frame_state = ActiveFrameState(
+        plugin_id="core_hoodie",
+        plugin_name="Core Hoodie",
+        emotion="coding",
+        caption="Testing crisp 14px header with Wi-Fi and dynamic battery icons.",
+        badge="SLOTH",
+    )
+
+    def _header_crop(ambient: dict) -> bytes:
+        ctx = base_ctx.model_copy(update={"ambient_data": ambient})
+        img = renderer.render(frame_state, ctx, anim_frame=0)
+        # Verify row y=15 (gap between 14px header and speech bubble at y=17) is clean white across speech column
+        gap_pixels = [img.getpixel((x, 15)) for x in range(107, 247)]
+        assert all(px != 0 for px in gap_pixels), "Speech bubble overlapped header clearance row y=15"
+        return img.crop((0, 0, CANVAS_WIDTH, HEADER_HEIGHT)).tobytes()
+
+    h_usb_online = _header_crop({"temperature_c": 2.0, "online": True})
+    h_offline = _header_crop({"temperature_c": 2.0, "online": False})
+    h_bat_20 = _header_crop({"temperature_c": 2.0, "online": True, "battery_pct": 20})
+    h_bat_90 = _header_crop({"temperature_c": 2.0, "online": True, "battery_pct": 90})
+    h_undervolt = _header_crop({"temperature_c": 2.0, "online": True, "undervoltage": True})
+
+    # Every status icon state produces a distinct 1-bit header rendering
+    assert len({h_usb_online, h_offline, h_bat_20, h_bat_90, h_undervolt}) == 5
+

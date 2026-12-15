@@ -25,6 +25,7 @@ class VitalsSnapshot:
     online: bool = True
     undervoltage: bool = False
     thermal_throttled: bool = False
+    battery_pct: int | None = None
 
 
 def read_cpu_temp_c() -> float | None:
@@ -109,6 +110,29 @@ def read_pi_throttled_flags() -> tuple[bool, bool]:
     return False, False
 
 
+def read_battery_pct() -> int | None:
+    """Read hardware battery percentage (0-100) from Linux power_supply sysfs if a UPS/battery exists."""
+    ps_root = Path("/sys/class/power_supply")
+    try:
+        if not ps_root.is_dir():
+            return None
+        for child in sorted(ps_root.iterdir()):
+            type_file = child / "type"
+            cap_file = child / "capacity"
+            if not cap_file.is_file():
+                continue
+            if type_file.is_file():
+                ps_type = type_file.read_text(encoding="ascii", errors="ignore").strip().lower()
+                if ps_type != "battery":
+                    continue
+            raw = cap_file.read_text(encoding="ascii", errors="ignore").strip()
+            if raw.isdigit():
+                return max(0, min(100, int(raw)))
+    except Exception:
+        pass
+    return None
+
+
 async def check_tcp_connectivity(host: str, port: int, timeout: float = 2.0) -> bool:
     """Lightweight non-blocking TCP reachability probe (no subprocesses, minimal RAM)."""
     try:
@@ -142,6 +166,7 @@ def evaluate_vitals(snap: VitalsSnapshot, settings: dict[str, Any]) -> PluginCon
         "disk_pct": snap.disk_pct,
         "online": snap.online,
         "undervoltage": snap.undervoltage,
+        "battery_pct": snap.battery_pct,
     }
 
     issues: list[tuple[str, str, str, str, bool]] = []
@@ -295,6 +320,7 @@ class Plugin(BasePlugin):
         cpu_pct = self._read_cpu_pct()
         disk_pct, disk_free_mb = read_disk_stats()
         undervoltage, thermal_throttled = read_pi_throttled_flags()
+        battery_pct = read_battery_pct()
 
         online = True
         if settings.get("check_connectivity", True):
@@ -314,6 +340,7 @@ class Plugin(BasePlugin):
             online=online,
             undervoltage=undervoltage,
             thermal_throttled=thermal_throttled,
+            battery_pct=battery_pct,
         )
         return evaluate_vitals(snap, settings)
 

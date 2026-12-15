@@ -14,7 +14,7 @@ logger = logging.getLogger(__name__)
 
 CANVAS_WIDTH = 250
 CANVAS_HEIGHT = 122
-HEADER_HEIGHT = 18
+HEADER_HEIGHT = 14
 PORTRAIT_WIDTH = 100
 PORTRAIT_HEIGHT = 102
 
@@ -99,7 +99,7 @@ class FrameRenderer:
     def __init__(self, plugin_manager: PluginManager, custom_font_path: str = "") -> None:
         self.plugin_manager = plugin_manager
         self._frames_cache: dict[tuple[str, str, tuple[float, ...]], list[Image.Image]] = {}
-        self._status_font = _load_font(11, bold=True, custom_path=custom_font_path)
+        self._status_font = _load_font(10, bold=True, custom_path=custom_font_path)
         self._badge_font = _load_font(10, bold=True, custom_path=custom_font_path)
         self._info_fonts = [
             _load_font(sz, bold=True, custom_path=custom_font_path) for sz in (10, 9)
@@ -131,34 +131,119 @@ class FrameRenderer:
             self._frames_cache[cache_key] = loaded
         return self._frames_cache[cache_key]
 
+    @staticmethod
+    def _draw_wifi_icon(draw: ImageDraw.ImageDraw, x: int, y: int, *, online: bool) -> None:
+        """Draw a crisp 9x8 1-bit network glyph (white on black header bar)."""
+        if online:
+            # Outer Wi-Fi arc
+            draw.line([(x + 2, y), (x + 6, y)], fill=1, width=1)
+            draw.point([(x + 1, y + 1), (x + 7, y + 1)], fill=1)
+            draw.point([(x, y + 2), (x + 8, y + 2)], fill=1)
+            # Middle Wi-Fi arc
+            draw.line([(x + 3, y + 3), (x + 5, y + 3)], fill=1, width=1)
+            draw.point([(x + 2, y + 4), (x + 6, y + 4)], fill=1)
+            # Center signal dot
+            draw.rectangle([x + 4, y + 6, x + 4, y + 7], fill=1)
+        else:
+            # Crisp 7x7 disconnected X glyph
+            draw.line([(x + 1, y + 1), (x + 7, y + 7)], fill=1, width=1)
+            draw.line([(x + 7, y + 1), (x + 1, y + 7)], fill=1, width=1)
+
+    @staticmethod
+    def _draw_battery_icon(
+        draw: ImageDraw.ImageDraw,
+        x: int,
+        y: int,
+        *,
+        battery_pct: int | None,
+        undervoltage: bool,
+        tick: int,
+    ) -> None:
+        """Draw a crisp 15x8 1-bit battery/power glyph (white on black header bar)."""
+        # Outer battery body (13x8) + right terminal nub (2x4)
+        draw.rectangle([x, y, x + 12, y + 7], fill=0, outline=1)
+        draw.rectangle([x + 13, y + 2, x + 14, y + 5], fill=1)
+
+        if undervoltage:
+            # Flashing exclamation mark when Raspberry Pi reports undervoltage
+            if tick % 2 == 0:
+                draw.line([(x + 6, y + 2), (x + 6, y + 4)], fill=1, width=1)
+                draw.point([(x + 6, y + 6)], fill=1)
+            return
+
+        if battery_pct is not None:
+            pct = max(0, min(100, int(round(float(battery_pct)))))
+            fill_w = int(round((pct / 100.0) * 9))
+            if fill_w > 0:
+                draw.rectangle([x + 2, y + 2, x + 1 + fill_w, y + 5], fill=1)
+            return
+
+        # USB wall-powered (no hardware battery sensor): crisp charging bolt inside casing
+        bolt_pixels = [
+            (x + 7, y + 1),
+            (x + 6, y + 2),
+            (x + 5, y + 3),
+            (x + 6, y + 3),
+            (x + 7, y + 3),
+            (x + 6, y + 4),
+            (x + 5, y + 5),
+            (x + 4, y + 6),
+        ]
+        draw.point(bolt_pixels, fill=1)
+
     def _draw_status_bar(
         self, draw: ImageDraw.ImageDraw, ctx: ResolvedContext, badge_text: str, tick: int
     ) -> None:
         del badge_text  # Top-right plugin/badge pill removed for a cleaner e-ink status bar
         draw.rectangle([0, 0, CANVAS_WIDTH - 1, HEADER_HEIGHT - 1], fill=0)
 
-        # Blinking live dot + blinking clock colon for subtle life in the top status bar
+        # Blinking live pixel + compact HH:MM and short date on the left
         if tick % 2 == 0:
-            draw.rectangle([3, 7, 5, 9], fill=1)
+            draw.rectangle([3, 6, 4, 7], fill=1)
         time_display = ctx.local_time_str
         if tick % 2 == 1 and ":" in time_display:
             time_display = time_display.replace(":", " ", 1)
 
         left_text = f"{time_display} {ctx.local_date_str}"
-        draw.text((8, 3), left_text, fill=1, font=self._status_font)
+        bbox = draw.textbbox((0, 0), "23:45", font=self._status_font)
+        text_h = bbox[3] - bbox[1]
+        text_y = max(0, (HEADER_HEIGHT - text_h) // 2) - bbox[1]
+        draw.text((8, text_y), left_text, fill=1, font=self._status_font)
+        left_end_x = 8 + int(draw.textlength(left_text, font=self._status_font))
 
-        temp_c = ctx.ambient_data.get("temperature_c")
+        amb = ctx.ambient_data or {}
+        # Right cluster: [Temp] [WiFi 9x8] [Battery/Power 15x8]
+        bat_x = CANVAS_WIDTH - 18  # 232..246
+        wifi_x = bat_x - 13  # 219..227
+        icon_y = 3  # centered inside 14px bar (y=3..10)
+
+        self._draw_battery_icon(
+            draw,
+            bat_x,
+            icon_y,
+            battery_pct=amb.get("battery_pct"),
+            undervoltage=bool(amb.get("undervoltage", False)),
+            tick=tick,
+        )
+        self._draw_wifi_icon(
+            draw,
+            wifi_x,
+            icon_y,
+            online=(amb.get("online") is not False),
+        )
+
+        temp_c = amb.get("temperature_c")
         temp_part = f"{round(float(temp_c))}C" if temp_c is not None else "--C"
         temp_w = int(draw.textlength(temp_part, font=self._status_font))
-        temp_x = CANVAS_WIDTH - temp_w - 5
-        if temp_x > int(draw.textlength(left_text, font=self._status_font)) + 12:
-            draw.text((temp_x, 3), temp_part, fill=1, font=self._status_font)
+        temp_x = wifi_x - temp_w - 5
+        if temp_x > left_end_x + 6:
+            draw.text((temp_x, text_y), temp_part, fill=1, font=self._status_font)
 
     def _draw_speech_bubble(
         self, draw: ImageDraw.ImageDraw, caption: str, tick: int, is_sleep: bool
     ) -> None:
-        # Allocate 140x75 speech bubble on the upper-right (x=107..246, y=21..95) beside the 100x102 portrait
-        bx0, by0, bx1, by1 = 107, 21, 246, 95
+        # Allocate 140x79 speech bubble on upper-right (x=107..246, y=17..95) with 3px clearance below 14px bar
+        bx0, by0, bx1, by1 = 107, 17, 246, 95
         draw.rounded_rectangle([bx0 + 1, by0 + 1, bx1 + 1, by1 + 1], radius=7, outline=0, width=1)
         draw.rounded_rectangle([bx0, by0, bx1, by1], radius=7, fill=1, outline=0, width=1)
 
@@ -290,11 +375,11 @@ class FrameRenderer:
         is_sleep = bool(frame_state.is_sleep or ctx.is_sleep_time)
         self._draw_status_bar(draw, ctx, frame_state.badge, anim_frame)
 
-        # Allocate 100x102 portrait viewport on the left (x=1..101, y=19..121)
+        # Allocate 100x102 portrait viewport on the left (x=1..101, y=18..120, 4px clear below 14px bar)
         frames = self._get_sprite_frames(frame_state.plugin_id, frame_state.emotion)
         sprite = frames[anim_frame % len(frames)]
         sprite_x = 1 + max(0, (PORTRAIT_WIDTH - sprite.width) // 2)
-        sprite_y = HEADER_HEIGHT + 1 + max(0, (PORTRAIT_HEIGHT - sprite.height))
+        sprite_y = CANVAS_HEIGHT - 2 - sprite.height
         canvas.paste(sprite, (sprite_x, sprite_y))
 
         self._draw_speech_bubble(draw, frame_state.caption, anim_frame, is_sleep=is_sleep)
