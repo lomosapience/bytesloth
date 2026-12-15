@@ -449,7 +449,12 @@ class SlothBrain:
 
     @staticmethod
     def _fallback_evaluate_event(
-        lp: LoadedPlugin, date_mmdd: str, description: str
+        lp: LoadedPlugin,
+        date_str: str,
+        description: str,
+        *,
+        event_time: str | None = None,
+        is_calendar_event: bool = False,
     ) -> EventMappingOutput:
         """Deterministic offline face matcher + proposal check when no LLM is reachable."""
         desc_l = description.lower()
@@ -460,8 +465,33 @@ class SlothBrain:
         ).upper()
         fit: str = "great"
         suggest = False
+        when_label = f"{date_str} {event_time}".strip() if event_time else date_str
 
-        if any(
+        if is_calendar_event:
+            if any(k in desc_l for k in ("flight", "airport", "train", "trip", "vacation", "travel", "hotel")):
+                chosen = "travel" if "travel" in valid else chosen
+                badge = f"TRIP {event_time}" if event_time else "TRAVEL"
+            elif any(k in desc_l for k in ("meeting", "call", "interview", "review", "standup", "tax", "bank")):
+                chosen = "focus" if "focus" in valid else chosen
+                badge = f"MEET {event_time}" if event_time else "MEETING"
+            elif any(k in desc_l for k in ("urgent", "deadline", "pickup", "pick up", "drop off", "hurry")):
+                chosen = "hurry" if "hurry" in valid else chosen
+                badge = f"SOON {event_time}" if event_time else "SOON"
+            else:
+                chosen = "reminder" if "reminder" in valid else chosen
+                first_w = sanitize_caption(description.split()[0] if description.split() else "APPT", max_length=6).upper()
+                badge = f"{first_w} {event_time}" if event_time else first_w
+
+            # Propose bespoke themed sprites whenever a calendar appointment features a rich visual motif
+            custom_motifs = (
+                "vet", "dog", "puppy", "cat", "kitten", "pet", "dentist", "doctor", "clinic",
+                "haircut", "barber", "concert", "gym", "yoga", "workout", "mechanic", "car",
+                "dinner", "restaurant", "cinema", "movie", "wedding", "party", "birthday",
+            )
+            if any(m in desc_l for m in custom_motifs) or chosen == "reminder":
+                fit = "partial"
+                suggest = True
+        elif any(
             k in desc_l
             for k in (
                 "wife",
@@ -502,10 +532,12 @@ class SlothBrain:
         )
         prop_prompt = (
             f"Follow `.agent/skills/create-bytesloth-plugin/SKILL.md` and "
-            f"`.agent/skills/slice-character-sprites/SKILL.md` to add a dedicated 4-frame `100x102` "
-            f"1-bit portrait sprite to `plugins/{lp.manifest.id}/` tailored for the recurring date "
-            f"`{date_mmdd}` ({sanitize_caption(description, 120)}). Update `plugin.yaml`, regenerate "
-            f"4-frame animations with `scripts/generate_anim_frames.py`, and verify with `pytest`."
+            f"`.agent/skills/slice-character-sprites/SKILL.md` to design and add a dedicated 4-frame "
+            f"`100x102` 1-bit portrait sprite to `plugins/{lp.manifest.id}/` depicting the theme of "
+            f"`{when_label}` ({sanitize_caption(description, 120)}) — e.g. including relevant props "
+            f"or companions mentioned in the event. Update `plugin.yaml`, regenerate 4-frame animations "
+            f"with `scripts/generate_anim_frames.py`, bump SemVer in `lomosapience/bytesloth-plugins`, "
+            f"and verify with `pytest`."
             if suggest
             else ""
         )
@@ -514,9 +546,9 @@ class SlothBrain:
             badge=badge,
             fit_quality=fit,  # type: ignore[arg-type]
             reason=(
-                f"Matched `{chosen}` for {date_mmdd} ({sanitize_caption(description, 60)}); "
+                f"Matched `{chosen}` for {when_label} ({sanitize_caption(description, 60)}); "
                 + (
-                    "a bespoke sprite would fit this occasion even better."
+                    "a bespoke themed sprite would represent this event even better."
                     if suggest
                     else "existing sprite fits well."
                 )
@@ -525,7 +557,7 @@ class SlothBrain:
             proposal_title=prop_title,
             proposal_category="new_sprites",
             proposal_expected_impact=(
-                "Gives ByteSloth a dedicated themed portrait for this personal milestone."
+                "Gives ByteSloth a dedicated themed 1-bit portrait tailored to this event."
                 if suggest
                 else ""
             ),
@@ -537,11 +569,20 @@ class SlothBrain:
         lp: LoadedPlugin,
         date_mmdd: str,
         description: str,
+        *,
+        event_time: str | None = None,
+        is_calendar_event: bool = False,
     ) -> tuple[EventMappingOutput, bool, str]:
-        """Ask the active LLM to match an added date+description to the best sprite OR propose a new face."""
+        """Ask the active LLM to match an added event to the best sprite OR propose a bespoke new face."""
         if not self.router.has_enabled_providers():
             return (
-                self._fallback_evaluate_event(lp, date_mmdd, description),
+                self._fallback_evaluate_event(
+                    lp,
+                    date_mmdd,
+                    description,
+                    event_time=event_time,
+                    is_calendar_event=is_calendar_event,
+                ),
                 False,
                 "autonomous-soul",
             )
@@ -549,19 +590,33 @@ class SlothBrain:
         sprites_block = "\n".join(
             f"  - `{em}`: {desc}" for em, desc in lp.manifest.sprite_descriptions().items()
         )
+        kind_label = "scheduled calendar appointment" if is_calendar_event else "recurring special date"
+        time_line = f"- Local Time (HH:MM): `{event_time}`\n" if event_time else ""
+        proposal_guidance = (
+            "3. Set `suggest_proposal = true` whenever a dedicated custom 1-bit portrait sprite would make "
+            "this appointment noticeably more vivid or personal (for example: a vet appointment for a dog "
+            "-> propose a `vet_dog` sprite showing ByteSloth holding a cute dog at the vet; dentist -> tooth/"
+            "dentist sprite; flight -> airplane/ticket sprite; concert -> music stage; gym -> workout). "
+            "Provide a complete, self-contained `proposal_agy_prompt` referencing "
+            "`.agent/skills/slice-character-sprites/SKILL.md`, `.agent/skills/create-bytesloth-plugin/SKILL.md`, "
+            "and publishing the bumped version to `lomosapience/bytesloth-plugins`.\n"
+            if is_calendar_event
+            else "3. Set `suggest_proposal = true` ONLY if the existing sprites do not nicely represent this occasion "
+            "(e.g. Halloween, pet adoption day, sports milestone, travel day, custom theme) and provide a complete, "
+            "self-contained `proposal_agy_prompt` referencing `.agent/skills/slice-character-sprites/SKILL.md` and "
+            "`.agent/skills/create-bytesloth-plugin/SKILL.md` so the user can feed it to `agy` CLI.\n"
+        )
         prompt = (
-            f"A user added a new recurring event in the ByteSloth Admin Dashboard:\n"
+            f"A user added a new {kind_label} in the ByteSloth Admin Dashboard:\n"
             f"- Plugin: `{lp.manifest.id}` ({lp.manifest.name})\n"
-            f"- Date (MM-DD): `{date_mmdd}`\n"
+            f"- Date: `{date_mmdd}`\n"
+            f"{time_line}"
             f"- User Description: {json.dumps(description, ensure_ascii=True)}\n\n"
             f"Existing sprites in `{lp.manifest.id}`:\n{sprites_block}\n\n"
             f"Tasks:\n"
             f"1. Pick the single best existing `emotion` key from `{lp.manifest.id}` and a crisp uppercase `badge` (<= 12 ASCII chars).\n"
             f"2. Rate `fit_quality` as `great`, `partial`, or `missing`.\n"
-            f"3. Set `suggest_proposal = true` ONLY if the existing sprites do not nicely represent this occasion "
-            f"(e.g. Halloween, pet adoption day, sports milestone, travel day, custom theme) and provide a complete, "
-            f"self-contained `proposal_agy_prompt` referencing `.agent/skills/slice-character-sprites/SKILL.md` and "
-            f"`.agent/skills/create-bytesloth-plugin/SKILL.md` so the user can feed it to `agy` CLI.\n"
+            f"{proposal_guidance}"
             f"4. Keep all text strictly English."
         )
 
@@ -583,7 +638,17 @@ class SlothBrain:
                 parsed.emotion = valid[0]
             return parsed, True, f"{res.provider_name} [{res.model}]"
 
-        return self._fallback_evaluate_event(lp, date_mmdd, description), False, "autonomous-soul"
+        return (
+            self._fallback_evaluate_event(
+                lp,
+                date_mmdd,
+                description,
+                event_time=event_time,
+                is_calendar_event=is_calendar_event,
+            ),
+            False,
+            "autonomous-soul",
+        )
 
 
 def make_history_entry(

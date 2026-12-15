@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from app.config import Settings
 from app.core.plugin_manager import PluginManager
-from app.core.registry import PluginRegistryClient, parse_semver
+from app.core.registry import PluginRegistryClient, github_raw_to_contents_api, parse_semver
 from app.core.service import ByteSlothService
 from app.main import create_app
 
@@ -22,6 +22,15 @@ def test_parse_semver_ordering() -> None:
     assert parse_semver("1.0.0") < parse_semver("1.0.1")
     assert parse_semver("1.9.0") < parse_semver("2.0.0")
     assert parse_semver("v2.0.0") == (2, 0, 0)
+
+
+def test_github_raw_to_contents_api_conversion() -> None:
+    raw = "https://raw.githubusercontent.com/lomosapience/bytesloth-plugins/main/registry.json"
+    assert (
+        github_raw_to_contents_api(raw)
+        == "https://api.github.com/repos/lomosapience/bytesloth-plugins/contents/registry.json?ref=main"
+    )
+    assert github_raw_to_contents_api("https://example.com/registry.json") is None
 
 
 def test_registry_seeding_auth_header_sha256_and_install(tmp_path: Path) -> None:
@@ -124,3 +133,73 @@ def test_registry_seeding_auth_header_sha256_and_install(tmp_path: Path) -> None
         assert r_ok.status_code == 200
         assert r_ok.json()["installed"] == "docker_health_monitor"
         assert (plugins_dir / "docker_health_monitor" / "plugin.yaml").exists()
+
+
+def test_calendar_events_timed_appointment_and_sprite_proposal(tmp_path: Path) -> None:
+    plugins_dir = tmp_path / "plugins"
+    shutil.copytree(PROJECT_ROOT / "plugins", plugins_dir)
+    cal_dir = plugins_dir / "calendar_events"
+    cal_dir.mkdir()
+    (cal_dir / "plugin.yaml").write_text(
+        "id: calendar_events\n"
+        "name: Calendar & Appointments\n"
+        "version: '1.0.0'\n"
+        "priority: 95\n"
+        "sprites:\n"
+        "  reminder: Watch check\n"
+        "  hurry: Grab keys\n"
+        "  focus: Checklist\n"
+        "  travel: Ticket\n"
+        "settings:\n"
+        "  - key: events\n"
+        "    label: Scheduled Appointments\n"
+        "    type: calendar_events\n"
+        "    default: []\n",
+        encoding="utf-8",
+    )
+    (cal_dir / "provider.py").write_text(
+        "from app.core.plugin_base import BasePlugin\n"
+        "class Plugin(BasePlugin):\n"
+        "    async def fetch_context(self, now, settings):\n"
+        "        return None\n",
+        encoding="utf-8",
+    )
+
+    settings = Settings(
+        display_backend="mock",
+        gemini_api_key="",
+        plugins_dir=str(plugins_dir),
+        data_dir=str(tmp_path / "data"),
+        hub_registry_dir=str(PROJECT_ROOT / "hub_registry"),
+    )
+    pm = PluginManager(settings)
+    pm.update_plugin("weather_outfits", enabled=False)
+    pm.update_plugin("system_vitals", new_settings={"check_connectivity": False})
+    pm.update_plugin("swedish_fika", new_settings={"enable_winter_blues": False})
+    pm.update_plugin("jewish_holidays", new_settings={"use_live_hebcal": False})
+    pm.update_plugin("biathlon", new_settings={"use_live_ical": False})
+
+    app = create_app(settings, service=ByteSlothService(settings, plugin_manager=pm), run_scheduler=False)
+    with TestClient(app) as client:
+        r_add = client.post(
+            "/api/plugins/calendar_events/events",
+            json={
+                "date": "2027-01-17",
+                "time": "13:00",
+                "description": "Vet appointment for our dog",
+            },
+        )
+        assert r_add.status_code == 200
+        body = r_add.json()
+        assert body["event"]["date"] == "2027-01-17"
+        assert body["event"]["time"] == "13:00"
+        assert body["event"]["emotion"] == "reminder"
+        assert body["proposal"] is not None
+        assert body["event"]["proposal_id"] == body["proposal"]["id"]
+
+        # Rejects invalid time format cleanly
+        r_bad = client.post(
+            "/api/plugins/calendar_events/events",
+            json={"date": "2027-01-17", "time": "99:99", "description": "Bad time"},
+        )
+        assert r_bad.status_code == 400

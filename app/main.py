@@ -222,6 +222,7 @@ def create_app(
                 plugin_id=plugin_id,
                 setting_key=req.setting_key,
                 date_str=req.date,
+                time_str=req.time,
                 description=req.description,
             )
         except KeyError as exc:

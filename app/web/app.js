@@ -120,8 +120,8 @@
     ) {
       return true;
     }
-    // Preserve half-filled Special Date inputs even if focus briefly leaves the field (e.g. Safari date picker)
-    const draftInputs = container.querySelectorAll(".de-date-input, .de-desc-input");
+    // Preserve half-filled Special Date / Calendar Event inputs even if focus briefly leaves the field (e.g. Safari date picker)
+    const draftInputs = container.querySelectorAll(".de-date-input, .de-time-input, .de-desc-input");
     for (const el of draftInputs) {
       if ((el.value || "").trim() !== "") return true;
     }
@@ -466,8 +466,10 @@
   // ---- Plugin Hub Rendering ----
 
   function renderDateEventsWidget(pluginId, field, currentVal) {
+    const isCalendar = field.type === "calendar_events";
     const events = Array.isArray(currentVal) ? currentVal : [];
     const aiRes = lastEventAiResult[`${pluginId}:${field.key}`];
+    const nowIso = new Date().toISOString().slice(0, 16).replace("T", " ");
 
     const aiBannerHtml = aiRes
       ? `
@@ -481,7 +483,7 @@
           ${
             aiRes.proposal
               ? `<div class="ai-proposal-callout">
-                   <span><strong>Change Proposal Created:</strong> ${escapeHtml(aiRes.proposal.title)}</span>
+                   <span><strong>New Sprite Proposal Created:</strong> ${escapeHtml(aiRes.proposal.title)}</span>
                    <button type="button" class="btn btn-primary btn-sm btn-goto-evolution">View in Evolution Tab</button>
                  </div>`
               : ""
@@ -492,13 +494,18 @@
 
     const rowsHtml = events.length
       ? events
-          .map(
-            (ev) => `
-            <div class="date-event-item">
+          .map((ev) => {
+            const whenStr = isCalendar
+              ? `${ev.date || ""} ${ev.time || ""}`.trim()
+              : (ev.full_date || ev.date || "");
+            const isPast = isCalendar && whenStr && whenStr < nowIso;
+            return `
+            <div class="date-event-item ${isPast ? "past-event" : ""}">
               <div class="date-event-meta">
-                <span class="tag tag-frame">${escapeHtml(ev.full_date || ev.date)}</span>
+                <span class="tag tag-frame">${escapeHtml(whenStr)}</span>
                 <strong>${escapeHtml(ev.description)}</strong>
                 <span class="tag tag-active">face: ${escapeHtml(ev.emotion || "auto")}</span>
+                ${isPast ? '<span class="tag">PAST</span>' : ""}
                 ${ev.proposal_id ? `<span class="tag">proposal: ${escapeHtml(ev.proposal_id)}</span>` : ""}
               </div>
               ${ev.ai_reason ? `<div class="date-event-reason">${escapeHtml(ev.ai_reason)}</div>` : ""}
@@ -513,24 +520,37 @@
                   data-event-id="${escapeHtml(ev.id)}">Remove</button>
               </div>
             </div>
-          `
-          )
+          `;
+          })
           .join("")
-      : '<p class="muted">No dates added yet. Add a birthday or milestone below and AI will match a face or propose a new one.</p>';
+      : `<p class="muted">${
+          isCalendar
+            ? "No appointments scheduled yet. Add a date, time, and description below—AI picks a starter face and proposes bespoke sprites (e.g. a dog for a vet visit)."
+            : "No dates added yet. Add a birthday or milestone below (recurs every year) and AI will match a face or propose a new one."
+        }</p>`;
+
+    const timeInputHtml = isCalendar
+      ? `<input type="time" class="de-time-input" value="13:00" aria-label="Event time" />`
+      : "";
+    const placeholderText = isCalendar
+      ? "Description (e.g. Vet appointment for our dog)"
+      : "Description (e.g. My birthday or Mom's birthday)";
 
     return `
-      <div class="date-events-widget full-span" data-plugin-id="${escapeHtml(pluginId)}" data-setting-key="${escapeHtml(field.key)}">
+      <div class="date-events-widget full-span" data-plugin-id="${escapeHtml(pluginId)}" data-setting-key="${escapeHtml(field.key)}" data-widget-type="${escapeHtml(field.type)}">
         <div class="date-events-header">
           <label>${escapeHtml(field.label)}</label>
           <span class="setting-help">${escapeHtml(field.description)}</span>
         </div>
-        <div class="date-event-add-row">
+        <div class="date-event-add-row ${isCalendar ? "has-time" : ""}">
           <input type="date" class="de-date-input" aria-label="Event date" />
-          <input type="text" class="de-desc-input" maxlength="200" placeholder="Description (e.g. Mom's birthday - loves gardening & cake)" />
+          ${timeInputHtml}
+          <input type="text" class="de-desc-input" maxlength="200" placeholder="${escapeHtml(placeholderText)}" />
           <button type="button" class="btn btn-primary btn-sm btn-add-date-event"
             data-plugin-id="${escapeHtml(pluginId)}"
             data-setting-key="${escapeHtml(field.key)}">Add &amp; Ask AI</button>
         </div>
+        <div class="de-inline-msg" aria-live="polite"></div>
         ${aiBannerHtml}
         <div class="date-event-list">${rowsHtml}</div>
       </div>
@@ -538,7 +558,7 @@
   }
 
   function renderSettingInput(pluginId, field, currentVal) {
-    if (field.type === "date_events") {
+    if (field.type === "date_events" || field.type === "calendar_events") {
       return renderDateEventsWidget(pluginId, field, currentVal);
     }
     const inputId = `setting-${pluginId}-${field.key}`;
@@ -598,7 +618,9 @@
         const spriteCount = Object.keys(p.sprites || {}).length;
 
         const settingsSchema = p.settings_schema || [];
-        const hasDateEvents = settingsSchema.some((f) => f.type === "date_events");
+        const hasDateEvents = settingsSchema.some(
+          (f) => f.type === "date_events" || f.type === "calendar_events"
+        );
         const isOpen = openSettingsPlugins.has(p.id) || hasDateEvents;
         const settingsHtml = settingsSchema.length
           ? `
@@ -681,37 +703,110 @@
       });
     });
 
-    // Pressing Enter inside Special Date inputs submits "Add & Ask AI" instead of outer form
-    installedPluginsList.querySelectorAll(".de-date-input, .de-desc-input").forEach((inp) => {
-      inp.addEventListener("keydown", (e) => {
-        if (e.key === "Enter") {
-          e.preventDefault();
-          const widget = inp.closest(".date-events-widget");
-          widget?.querySelector(".btn-add-date-event")?.click();
-        }
+    // Pressing Enter inside Special Date / Calendar inputs submits "Add & Ask AI" instead of outer form
+    installedPluginsList
+      .querySelectorAll(".de-date-input, .de-time-input, .de-desc-input")
+      .forEach((inp) => {
+        inp.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            const widget = inp.closest(".date-events-widget");
+            widget?.querySelector(".btn-add-date-event")?.click();
+          }
+        });
       });
-    });
+
+    async function submitDateEventWidget(widget) {
+      if (!widget) return false;
+      const dateInput = widget.querySelector(".de-date-input");
+      const timeInput = widget.querySelector(".de-time-input");
+      const descInput = widget.querySelector(".de-desc-input");
+      const msgEl = widget.querySelector(".de-inline-msg");
+      const addBtn = widget.querySelector(".btn-add-date-event");
+
+      const dateVal = dateInput?.value?.trim() || "";
+      const timeVal = timeInput ? timeInput.value.trim() : null;
+      const descVal = descInput?.value?.trim() || "";
+      const pid = widget.dataset.pluginId;
+      const settingKey = widget.dataset.settingKey || "events";
+      const isCalendar = widget.dataset.widgetType === "calendar_events";
+
+      if (!dateVal) {
+        if (msgEl) {
+          msgEl.className = "de-inline-msg error";
+          msgEl.textContent = "Please select a full date (year, month, and day) first.";
+        }
+        dateInput?.focus();
+        showToast("Please pick a full date first.");
+        return false;
+      }
+      if (isCalendar && !timeVal) {
+        if (msgEl) {
+          msgEl.className = "de-inline-msg error";
+          msgEl.textContent = "Please choose an appointment time (HH:MM).";
+        }
+        timeInput?.focus();
+        showToast("Please choose an appointment time.");
+        return false;
+      }
+      if (!descVal) {
+        if (msgEl) {
+          msgEl.className = "de-inline-msg error";
+          msgEl.textContent = "Please enter a short description for this event.";
+        }
+        descInput?.focus();
+        showToast("Please enter an event description.");
+        return false;
+      }
+
+      if (msgEl) {
+        msgEl.className = "de-inline-msg";
+        msgEl.textContent = "Asking AI to match a sprite and check for new face proposals...";
+      }
+      if (addBtn) {
+        addBtn.disabled = true;
+        addBtn.textContent = "Adding...";
+      }
+      openSettingsPlugins.add(pid);
+      try {
+        const bodyObj = { setting_key: settingKey, date: dateVal, description: descVal };
+        if (timeVal) bodyObj.time = timeVal;
+        const res = await apiJson(`/api/plugins/${encodeURIComponent(pid)}/events`, {
+          method: "POST",
+          body: JSON.stringify(bodyObj),
+        });
+        lastEventAiResult[`${pid}:${settingKey}`] = res;
+        return true;
+      } catch (err) {
+        if (msgEl) {
+          msgEl.className = "de-inline-msg error";
+          msgEl.textContent = `Could not add event: ${err.message}`;
+        }
+        throw err;
+      } finally {
+        if (addBtn) {
+          addBtn.disabled = false;
+          addBtn.textContent = "Add & Ask AI";
+        }
+      }
+    }
 
     // Bind Date Events Add + Ask AI buttons
     installedPluginsList.querySelectorAll(".btn-add-date-event").forEach((btn) => {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", async () => {
         const widget = btn.closest(".date-events-widget");
-        const dateVal = widget?.querySelector(".de-date-input")?.value?.trim() || "";
-        const descVal = widget?.querySelector(".de-desc-input")?.value?.trim() || "";
-        const pid = btn.dataset.pluginId;
-        const settingKey = btn.dataset.settingKey || "events";
-        if (!dateVal || !descVal) {
-          showToast("Please pick a date and enter a description.");
-          return;
+        setBusy(true);
+        try {
+          const ok = await submitDateEventWidget(widget);
+          if (ok) {
+            await syncAll({ forceDomRefresh: true });
+            showToast("Added event & consulted AI!");
+          }
+        } catch (err) {
+          showToast(`Error: ${err.message}`);
+        } finally {
+          setBusy(false);
         }
-        openSettingsPlugins.add(pid);
-        runAction(async () => {
-          const res = await apiJson(`/api/plugins/${encodeURIComponent(pid)}/events`, {
-            method: "POST",
-            body: JSON.stringify({ setting_key: settingKey, date: dateVal, description: descVal }),
-          });
-          lastEventAiResult[`${pid}:${settingKey}`] = res;
-        }, "Added event & consulted AI!");
       });
     });
 
@@ -756,37 +851,57 @@
 
     // Bind inline settings forms
     installedPluginsList.querySelectorAll(".plugin-settings-form").forEach((form) => {
-      form.addEventListener("submit", (e) => {
-        e.preventDefault();
-        const pid = form.dataset.pluginId;
-        const payload = {};
-        form.querySelectorAll("[data-key]").forEach((el) => {
-          const key = el.dataset.key;
-          const type = el.dataset.type;
-          if (type === "date_events") {
-            return;
-          } else if (type === "boolean") {
-            payload[key] = el.checked;
-          } else if (type === "number") {
-            payload[key] = el.value === "" ? 0 : Number(el.value);
-          } else if (type === "list") {
-            payload[key] = el.value
-              .split(/\r?\n/)
-              .map((s) => s.trim())
-              .filter(Boolean);
-          } else {
-            payload[key] = el.value;
+        form.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const pid = form.dataset.pluginId;
+          const payload = {};
+          form.querySelectorAll("[data-key]").forEach((el) => {
+            const key = el.dataset.key;
+            const type = el.dataset.type;
+            if (type === "date_events" || type === "calendar_events") {
+              return;
+            } else if (type === "boolean") {
+              payload[key] = el.checked;
+            } else if (type === "number") {
+              payload[key] = el.value === "" ? 0 : Number(el.value);
+            } else if (type === "list") {
+              payload[key] = el.value
+                .split(/\r?\n/)
+                .map((s) => s.trim())
+                .filter(Boolean);
+            } else {
+              payload[key] = el.value;
+            }
+          });
+          const pendingWidgets = Array.from(form.querySelectorAll(".date-events-widget")).filter(
+            (w) => {
+              const d = w.querySelector(".de-date-input")?.value?.trim() || "";
+              const desc = w.querySelector(".de-desc-input")?.value?.trim() || "";
+              return Boolean(d || desc);
+            }
+          );
+          setBusy(true);
+          try {
+            for (const w of pendingWidgets) {
+              const ok = await submitDateEventWidget(w);
+              if (!ok) return;
+            }
+            if (Object.keys(payload).length > 0) {
+              await apiJson(`/api/plugins/${encodeURIComponent(pid)}`, {
+                method: "PATCH",
+                body: JSON.stringify({ settings: payload }),
+              });
+            }
+            await syncAll({ forceDomRefresh: true });
+            showToast(
+              pendingWidgets.length ? `Saved event & settings for ${pid}!` : `Saved settings for ${pid}`
+            );
+          } catch (err) {
+            showToast(`Error: ${err.message}`);
+          } finally {
+            setBusy(false);
           }
         });
-        runAction(
-          () =>
-            apiJson(`/api/plugins/${encodeURIComponent(pid)}`, {
-              method: "PATCH",
-              body: JSON.stringify({ settings: payload }),
-            }),
-          `Saved settings for ${pid}`
-        );
-      });
     });
   }
 

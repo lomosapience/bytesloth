@@ -271,7 +271,7 @@ class PluginManager:
                     ]
                 else:
                     out[k] = field_def.default
-            elif field_def.type == "date_events":
+            elif field_def.type in {"date_events", "calendar_events"}:
                 if isinstance(v, list):
                     cleaned_events: list[dict[str, Any]] = []
                     for item in v:

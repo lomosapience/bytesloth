@@ -316,6 +316,27 @@ class EvolutionEngine:
                 "priority": p["priority"],
                 "enabled": p["enabled"],
                 "emotions": list(p.get("sprites", {}).keys()),
+                **(
+                    {
+                        "scheduled_events": [
+                            {
+                                "date": ev.get("date"),
+                                "time": ev.get("time"),
+                                "description": ev.get("description"),
+                                "emotion": ev.get("emotion"),
+                                "fit_quality": ev.get("fit_quality"),
+                            }
+                            for ev in (p.get("settings") or {}).get("events", [])
+                            if isinstance(ev, dict)
+                        ][:10]
+                    }
+                    if any(
+                        f.get("type") in {"date_events", "calendar_events"}
+                        for f in (p.get("settings_schema") or [])
+                    )
+                    and (p.get("settings") or {}).get("events")
+                    else {}
+                ),
             }
             for p in installed_plugins
         ]

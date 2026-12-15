@@ -40,6 +40,19 @@ def parse_semver(version: str) -> tuple[int, int, int]:
     return (nums[0], nums[1], nums[2])
 
 
+def github_raw_to_contents_api(raw_url: str) -> str | None:
+    """Convert raw.githubusercontent.com/<owner>/<repo>/<branch>/<path> to zero-lag GitHub Contents API URL."""
+    parsed = urlparse((raw_url or "").strip())
+    if (parsed.hostname or "").lower() != "raw.githubusercontent.com":
+        return None
+    parts = [p for p in parsed.path.split("/") if p]
+    if len(parts) < 4:
+        return None
+    owner, repo, branch = parts[0], parts[1], parts[2]
+    rel_path = "/".join(parts[3:])
+    return f"https://api.github.com/repos/{owner}/{repo}/contents/{rel_path}?ref={branch}"
+
+
 class RegistrySource(BaseModel):
     """Single remote plugin registry source persisted in `./data/config/registry_sources.json`."""
 
@@ -173,8 +186,26 @@ class PluginRegistryClient:
         async with self._make_async_client(12.0) as client:
             for src in enabled_sources:
                 try:
-                    resp = await client.get(src.url, headers=self._build_auth_headers(src.url))
-                    resp.raise_for_status()
+                    resp: httpx.Response | None = None
+                    api_url = github_raw_to_contents_api(src.url)
+                    if api_url is not None:
+                        try:
+                            api_headers = {
+                                **self._build_auth_headers(api_url),
+                                "Accept": "application/vnd.github.raw+json",
+                            }
+                            api_resp = await client.get(api_url, headers=api_headers)
+                            if api_resp.status_code == 200:
+                                resp = api_resp
+                        except Exception as api_exc:
+                            logger.debug(
+                                "GitHub Contents API check fell back to raw URL (%s): %s",
+                                src.url,
+                                api_exc,
+                            )
+                    if resp is None:
+                        resp = await client.get(src.url, headers=self._build_auth_headers(src.url))
+                        resp.raise_for_status()
                     data = resp.json()
                     if isinstance(data, dict) and data.get("repository") and not repo_name:
                         repo_name = str(data["repository"])

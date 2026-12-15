@@ -175,10 +175,15 @@ class ProposalStatusRequest(BaseModel):
 
 
 class PluginDateEventRequest(BaseModel):
-    """Add a recurring date/description entry to any plugin with a `date_events` setting."""
+    """Add a recurring date (`date_events`) or scheduled date+time (`calendar_events`) entry."""
 
     setting_key: str = "events"
     date: str = Field(min_length=4, max_length=16, description="Date as MM-DD or YYYY-MM-DD.")
+    time: str | None = Field(
+        default=None,
+        max_length=8,
+        description="Optional local time as HH:MM (required for calendar_events).",
+    )
     description: str = Field(min_length=1, max_length=240)
 
 

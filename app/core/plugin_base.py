@@ -25,7 +25,9 @@ class SettingField(BaseModel):
 
     key: str
     label: str
-    type: Literal["string", "number", "boolean", "text", "list", "date_events"] = "string"
+    type: Literal[
+        "string", "number", "boolean", "text", "list", "date_events", "calendar_events"
+    ] = "string"
     default: Any = ""
     description: str = ""
 

@@ -379,6 +379,7 @@ input[type="text"],
 input[type="password"],
 input[type="number"],
 input[type="date"],
+input[type="time"],
 textarea {
   width: 100%;
   padding: 8px 10px;
@@ -799,8 +800,27 @@ textarea:focus {
   align-items: center;
 }
 
+.date-event-add-row.has-time {
+  grid-template-columns: 155px 110px 1fr auto;
+}
+
+.de-inline-msg {
+  font-size: 0.78rem;
+  color: #f2cc60;
+  min-height: 0;
+}
+
+.de-inline-msg.error {
+  color: #ff7b72;
+}
+
+.date-event-item.past-event {
+  opacity: 0.58;
+}
+
 @media (max-width: 680px) {
-  .date-event-add-row {
+  .date-event-add-row,
+  .date-event-add-row.has-time {
     grid-template-columns: 1fr;
   }
 }

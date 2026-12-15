@@ -1170,6 +1170,18 @@ class ByteSlothService:
             raise ValueError(f"Invalid calendar month/day: {raw_date!r}")
         return f"{mm:02d}-{dd:02d}", origin_year, full_date
 
+    @staticmethod
+    def _parse_event_time(raw_time: str) -> str:
+        """Parse `HH:MM` (24-hour local time) -> normalized `HH:MM`."""
+        text = raw_time.strip()
+        parts = text.split(":")
+        if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+            raise ValueError("Time must be formatted as HH:MM (24-hour).")
+        hh, mm = int(parts[0]), int(parts[1])
+        if not (0 <= hh <= 23 and 0 <= mm <= 59):
+            raise ValueError(f"Invalid time of day: {raw_time!r}")
+        return f"{hh:02d}:{mm:02d}"
+
     async def add_plugin_date_event(
         self,
         *,
@@ -1177,19 +1189,37 @@ class ByteSlothService:
         setting_key: str,
         date_str: str,
         description: str,
+        time_str: str | None = None,
     ) -> dict[str, Any]:
-        """Add a recurring date+description event to a plugin and ask AI to suggest a face or proposal."""
+        """Add a recurring `date_events` or timed `calendar_events` entry and ask AI for a face or proposal."""
         lp = self.plugin_manager.get_plugin(plugin_id)
         schema_keys = {f.key: f for f in lp.manifest.settings}
         field_def = schema_keys.get(setting_key)
-        if field_def is None or field_def.type != "date_events":
-            raise ValueError(f"Plugin '{plugin_id}' has no date_events setting '{setting_key}'.")
+        if field_def is None or field_def.type not in {"date_events", "calendar_events"}:
+            raise ValueError(
+                f"Plugin '{plugin_id}' has no date_events/calendar_events setting '{setting_key}'."
+            )
 
+        is_calendar = field_def.type == "calendar_events"
         mmdd, origin_year, full_date = self._parse_event_date(date_str)
+        norm_time: str | None = None
+        if is_calendar:
+            if not full_date:
+                raise ValueError("Calendar appointments require a full YYYY-MM-DD date.")
+            norm_time = self._parse_event_time(time_str or "09:00")
+        elif time_str and time_str.strip():
+            norm_time = self._parse_event_time(time_str)
+
         clean_desc = sanitize_caption(description, max_length=200)
+        display_date = full_date or mmdd
+        when_label = f"{display_date} {norm_time}" if norm_time else display_date
 
         ai_out, used_llm, model_used = await self.brain.evaluate_plugin_event(
-            lp, full_date or mmdd, clean_desc
+            lp,
+            display_date,
+            clean_desc,
+            event_time=norm_time,
+            is_calendar_event=is_calendar,
         )
 
         created_proposal: dict[str, Any] | None = None
@@ -1204,40 +1234,59 @@ class ByteSlothService:
                         max_length=80,
                     ),
                     observations=[
-                        f"User added recurring event `{full_date or mmdd}` in `{plugin_id}`: \"{clean_desc}\".",
+                        f"User added {'calendar appointment' if is_calendar else 'recurring event'} `{when_label}` in `{plugin_id}`: \"{clean_desc}\".",
                         f"AI fit assessment: `{ai_out.fit_quality}` (temporary face: `{ai_out.emotion}`).",
                         ai_out.reason,
                     ],
                     expected_impact=ai_out.proposal_expected_impact
-                    or "Adds a bespoke 1-bit portrait face tailored to this user-configured occasion.",
+                    or "Adds a bespoke 1-bit portrait face tailored to this user-configured event.",
                     agy_prompt=ai_out.proposal_agy_prompt.strip(),
                 ),
                 now_local=now_local,
                 used_llm=used_llm,
                 model=model_used,
-                metrics={"source": "admin_date_event", "plugin_id": plugin_id, "date": full_date or mmdd},
+                metrics={
+                    "source": "admin_calendar_event" if is_calendar else "admin_date_event",
+                    "plugin_id": plugin_id,
+                    "date": when_label,
+                },
             )
             created_proposal = prop.model_dump()
             proposal_id = prop.id
 
-        event_id = f"evt_{mmdd.replace('-', '')}_{int(datetime.now(timezone.utc).timestamp() * 1000) % 100000}"
-        event_obj: dict[str, Any] = {
-            "id": event_id,
-            "date": mmdd,
-            "origin_year": origin_year,
-            "full_date": full_date,
-            "description": clean_desc,
-            "emotion": ai_out.emotion,
-            "badge": ai_out.badge,
-            "fit_quality": ai_out.fit_quality,
-            "ai_reason": ai_out.reason,
-            "proposal_id": proposal_id,
-        }
+        ts_suffix = int(datetime.now(timezone.utc).timestamp() * 1000) % 100000
+        if is_calendar:
+            event_id = f"cal_{(full_date or '').replace('-', '')}_{(norm_time or '').replace(':', '')}_{ts_suffix}"
+            event_obj: dict[str, Any] = {
+                "id": event_id,
+                "date": full_date,
+                "time": norm_time,
+                "description": clean_desc,
+                "emotion": ai_out.emotion,
+                "badge": ai_out.badge,
+                "fit_quality": ai_out.fit_quality,
+                "ai_reason": ai_out.reason,
+                "proposal_id": proposal_id,
+            }
+        else:
+            event_id = f"evt_{mmdd.replace('-', '')}_{ts_suffix}"
+            event_obj = {
+                "id": event_id,
+                "date": mmdd,
+                "origin_year": origin_year,
+                "full_date": full_date,
+                "description": clean_desc,
+                "emotion": ai_out.emotion,
+                "badge": ai_out.badge,
+                "fit_quality": ai_out.fit_quality,
+                "ai_reason": ai_out.reason,
+                "proposal_id": proposal_id,
+            }
 
         async with self._lock:
             existing = list(lp.settings.get(setting_key) or [])
             existing.append(event_obj)
-            existing.sort(key=lambda item: str(item.get("date", "")))
+            existing.sort(key=lambda item: (str(item.get("date", "")), str(item.get("time", ""))))
             updated_lp = self.plugin_manager.update_plugin(
                 plugin_id, new_settings={setting_key: existing}
             )
