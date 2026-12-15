@@ -1326,17 +1326,105 @@ textarea:focus {
   margin: 0;
 }
 
-.plugin-guide-pre {
-  margin: 8px 0 0;
-  padding: 10px 12px;
-  border-radius: 8px;
+.plugin-guide-md {
+  margin-top: 10px;
+  padding: 14px 16px;
+  border-radius: 9px;
   background: var(--surface);
   border: 1px solid var(--border);
+  font-size: 0.86rem;
+  line-height: 1.55;
+  color: var(--text);
+}
+
+.plugin-guide-md .md-h1,
+.plugin-guide-md .md-h2 {
+  margin: 14px 0 6px;
+  font-size: 0.96rem;
+  color: #ffffff;
+}
+
+.plugin-guide-md .md-h1:first-child,
+.plugin-guide-md .md-h2:first-child {
+  margin-top: 0;
+}
+
+.plugin-guide-md .md-h3,
+.plugin-guide-md .md-h4 {
+  margin: 12px 0 4px;
+  font-size: 0.88rem;
+  color: #e6edf3;
+}
+
+.plugin-guide-md .md-p {
+  margin: 6px 0 8px;
+  color: #c9d1d9;
+}
+
+.plugin-guide-md .md-ul,
+.plugin-guide-md .md-ol {
+  margin: 6px 0 10px;
+  padding-left: 20px;
+  color: #c9d1d9;
+}
+
+.plugin-guide-md li {
+  margin-bottom: 5px;
+}
+
+.plugin-guide-md .md-li-sub {
+  margin-left: 16px;
+  list-style-type: circle;
+  color: var(--muted);
+}
+
+.plugin-guide-md code {
   font-family: var(--mono);
-  font-size: 0.76rem;
+  font-size: 0.79rem;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: #79c0ff;
+}
+
+.plugin-guide-md .md-hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 12px 0;
+}
+
+.md-code-wrap {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 8px 0 10px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+
+.md-code-wrap .md-code {
+  margin: 0;
+  flex: 1 1 auto;
+  overflow-x: auto;
+  font-family: var(--mono);
+  font-size: 0.79rem;
+  line-height: 1.45;
+  color: #e6edf3;
   white-space: pre-wrap;
   word-break: break-word;
-  color: #c9d1d9;
-  max-height: 320px;
-  overflow-y: auto;
+}
+
+.md-code-wrap .md-code code {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+}
+
+.btn-copy-md-code {
+  flex-shrink: 0;
 }

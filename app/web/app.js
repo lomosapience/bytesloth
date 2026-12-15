@@ -154,6 +154,113 @@
       .replace(/"/g, "&quot;");
   }
 
+  function renderInlineMd(rawText) {
+    const codeTokens = [];
+    let text = escapeHtml(rawText).replace(/`([^`]+)`/g, (_m, code) => {
+      const idx = codeTokens.length;
+      codeTokens.push(`<code>${code}</code>`);
+      return `@@CODE_${idx}@@`;
+    });
+    text = text.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    text = text.replace(/(^|[^*])\*([^*]+)\*(?!\*)/g, "$1<em>$2</em>");
+    text = text.replace(/@@CODE_(\d+)@@/g, (_m, i) => codeTokens[Number(i)] || "");
+    return text;
+  }
+
+  function renderMarkdownSafe(md) {
+    const lines = String(md ?? "").replace(/\r\n/g, "\n").split("\n");
+    const out = [];
+    let i = 0;
+
+    while (i < lines.length) {
+      const line = lines[i];
+      const trimmed = line.trim();
+
+      if (!trimmed) {
+        i += 1;
+        continue;
+      }
+
+      // Fenced code block
+      if (trimmed.startsWith("```")) {
+        const codeLines = [];
+        i += 1;
+        while (i < lines.length && !lines[i].trim().startsWith("```")) {
+          codeLines.push(lines[i]);
+          i += 1;
+        }
+        if (i < lines.length) i += 1; // skip closing ```
+        const codeText = codeLines.join("\n").trimEnd();
+        out.push(
+          `<div class="md-code-wrap"><pre class="md-code"><code>${escapeHtml(codeText)}</code></pre><button type="button" class="btn btn-secondary btn-sm btn-copy-md-code">Copy</button></div>`
+        );
+        continue;
+      }
+
+      // Horizontal rule
+      if (/^[-*_]{3,}$/.test(trimmed)) {
+        out.push('<hr class="md-hr" />');
+        i += 1;
+        continue;
+      }
+
+      // Headings
+      const hMatch = trimmed.match(/^(#{1,4})\s+(.*)$/);
+      if (hMatch) {
+        const level = hMatch[1].length;
+        const tag = level <= 2 ? "h4" : "h5";
+        out.push(`<${tag} class="md-h${level}">${renderInlineMd(hMatch[2])}</${tag}>`);
+        i += 1;
+        continue;
+      }
+
+      // Unordered list (supports indented sub-bullets cleanly)
+      if (/^\s*[-*]\s+/.test(line)) {
+        const items = [];
+        while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+          const isNested = /^\s{2,}[-*]\s+/.test(lines[i]);
+          const content = lines[i].replace(/^\s*[-*]\s+/, "");
+          items.push(
+            `<li class="${isNested ? "md-li-sub" : ""}">${renderInlineMd(content)}</li>`
+          );
+          i += 1;
+        }
+        out.push(`<ul class="md-ul">${items.join("")}</ul>`);
+        continue;
+      }
+
+      // Ordered list
+      if (/^\s*\d+\.\s+/.test(line)) {
+        const items = [];
+        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+          const content = lines[i].replace(/^\s*\d+\.\s+/, "");
+          items.push(`<li>${renderInlineMd(content)}</li>`);
+          i += 1;
+        }
+        out.push(`<ol class="md-ol">${items.join("")}</ol>`);
+        continue;
+      }
+
+      // Paragraph
+      const paraLines = [];
+      while (
+        i < lines.length &&
+        lines[i].trim() &&
+        !lines[i].trim().startsWith("```") &&
+        !/^[-*_]{3,}$/.test(lines[i].trim()) &&
+        !/^#{1,4}\s+/.test(lines[i].trim()) &&
+        !/^\s*[-*]\s+/.test(lines[i]) &&
+        !/^\s*\d+\.\s+/.test(lines[i])
+      ) {
+        paraLines.push(lines[i].trim());
+        i += 1;
+      }
+      out.push(`<p class="md-p">${renderInlineMd(paraLines.join(" "))}</p>`);
+    }
+
+    return out.join("\n");
+  }
+
   function switchTab(tabName) {
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       const active = btn.dataset.tab === tabName;
@@ -660,7 +767,7 @@
           ? `
             <details class="plugin-settings-box plugin-guide-box" data-plugin-id="${escapeHtml(p.id)}" ${openGuidePlugins.has(p.id) ? "open" : ""}>
               <summary>Setup Guide &amp; Instructions</summary>
-              <pre class="plugin-guide-pre">${escapeHtml(p.readme_md)}</pre>
+              <div class="plugin-guide-md">${renderMarkdownSafe(p.readme_md)}</div>
             </details>
           `
           : "";
@@ -748,6 +855,19 @@
 
     installedPluginsList.querySelectorAll(".btn-open-radar-tab").forEach((btn) => {
       btn.addEventListener("click", () => switchTab("radar"));
+    });
+
+    installedPluginsList.querySelectorAll(".btn-copy-md-code").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const codeEl = btn.closest(".md-code-wrap")?.querySelector("code");
+        if (!codeEl) return;
+        try {
+          await navigator.clipboard.writeText((codeEl.textContent || "").trim());
+          showToast("Copied command to clipboard!");
+        } catch (_) {
+          showToast("Select & copy the code block");
+        }
+      });
     });
 
     // Pressing Enter inside Special Date / Calendar inputs submits "Add & Ask AI" instead of outer form
