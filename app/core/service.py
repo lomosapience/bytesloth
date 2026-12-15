@@ -517,27 +517,86 @@ class ByteSlothService:
                 sleep_s = (
                     self._animation_interval
                     if (self._animation_enabled and self._animation_interval > 0)
-                    else 0.5
+                    else 1.0
                 )
                 await asyncio.sleep(max(0.2, sleep_s))
                 if self._animation_enabled and self._animation_interval > 0:
                     await self.step_animation()
+                else:
+                    await self.refresh_clock_if_minute_changed()
             except asyncio.CancelledError:
                 break
             except Exception as exc:
                 logger.debug("Animation ticker step failed: %s", exc)
+
+    def _sync_live_clock_and_vitals(self, now: datetime | None = None) -> bool:
+        """Keep the rendered status-bar clock and cached hardware vitals live between AI cycles.
+
+        Returns True if the displayed clock minute (`HH:MM`) changed.
+        """
+        if self._current_context is None:
+            return False
+        if self._current_context.simulated_scenario:
+            return False
+
+        now_local = now.astimezone(self.plugin_manager._tz) if now else datetime.now(self.plugin_manager._tz)
+        new_time = now_local.strftime("%H:%M")
+        new_date = now_local.strftime("%a %d %b")
+        minute_changed = (
+            new_time != self._current_context.local_time_str
+            or new_date != self._current_context.local_date_str
+        )
+
+        # Merge fresh cached hardware vitals (updated every 30s by live watcher) with zero I/O
+        ambient = dict(self._current_context.ambient_data)
+        try:
+            sv_lp = self.plugin_manager.get_plugin("system_vitals")
+            if sv_lp.enabled and sv_lp.cached_context and sv_lp.cached_context.ambient_data:
+                ambient.update(sv_lp.cached_context.ambient_data)
+        except KeyError:
+            pass
+
+        self._current_context = self._current_context.model_copy(
+            update={
+                "timestamp_iso": now_local.isoformat(timespec="seconds"),
+                "local_time_str": new_time,
+                "local_date_str": new_date,
+                "day_of_week": now_local.strftime("%A"),
+                "hour": now_local.hour,
+                "ambient_data": ambient,
+            }
+        )
+        return minute_changed
+
+    async def refresh_clock_if_minute_changed(self, now: datetime | None = None) -> bool:
+        """Redraw once on minute rollover even when sprite animation is paused."""
+        updated = False
+        async with self._lock:
+            if self._current_context is None or self._current_frame is None:
+                return False
+            if not self._sync_live_clock_and_vitals(now=now):
+                return False
+            img = self.renderer.render(
+                self._current_frame, self._current_context, anim_frame=self._tick_counter
+            )
+            self.display.update(img, force_full=False, quiet=True)
+            updated = True
+        if updated:
+            await self._notify_frame_updated()
+        return updated
 
     async def _notify_frame_updated(self) -> None:
         async with self._frame_cond:
             self._frame_version += 1
             self._frame_cond.notify_all()
 
-    async def step_animation(self) -> None:
-        """Advance to the next sprite animation frame without calling the LLM or writing history."""
+    async def step_animation(self, now: datetime | None = None) -> None:
+        """Advance sprite frame & sync live clock/vitals without calling the LLM or writing history."""
         updated = False
         async with self._lock:
             if self._current_context is None or self._current_frame is None:
                 return
+            self._sync_live_clock_and_vitals(now=now)
             self._frame_count = self.renderer.get_frame_count(
                 self._current_frame.plugin_id, self._current_frame.emotion
             )

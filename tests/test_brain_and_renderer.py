@@ -177,3 +177,34 @@ def test_renderer_info_block_plugin_override_and_vitals_fallback(tmp_path: Path)
     assert img_vitals.size == (CANVAS_WIDTH, CANVAS_HEIGHT) and img_vitals.mode == "1"
     assert img_info.size == (CANVAS_WIDTH, CANVAS_HEIGHT) and img_info.mode == "1"
     assert img_vitals.tobytes() != img_info.tobytes()
+
+
+def test_step_animation_and_paused_clock_sync_live_time_without_llm(tmp_path: Path) -> None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from app.core.service import ByteSlothService
+
+    tz = ZoneInfo("Europe/Stockholm")
+    settings = Settings(gemini_api_key="", data_dir=str(tmp_path / "data"))
+    pm = PluginManager(settings)
+    pm.update_plugin("weather_outfits", enabled=False)
+    pm.update_plugin("system_vitals", new_settings={"check_connectivity": False})
+    pm.update_plugin("swedish_fika", new_settings={"enable_winter_blues": False})
+    pm.update_plugin("jewish_holidays", new_settings={"use_live_hebcal": False})
+    pm.update_plugin("biathlon", new_settings={"use_live_ical": False})
+
+    svc = ByteSlothService(settings, plugin_manager=pm)
+    asyncio.run(svc.refresh(source="startup", force_full=True))
+    hist_before = len(svc.history.get_recent_entries(limit=50))
+
+    # Advance clock to 20:42 via step_animation() -> updates displayed clock without LLM or history
+    t1 = datetime(2026, 12, 15, 20, 42, 10, tzinfo=tz)
+    asyncio.run(svc.step_animation(now=t1))
+    assert svc._current_context is not None
+    assert svc._current_context.local_time_str == "20:42"
+    assert len(svc.history.get_recent_entries(limit=50)) == hist_before
+
+    # Paused minute-rollover helper only redraws when HH:MM changes
+    assert asyncio.run(svc.refresh_clock_if_minute_changed(now=datetime(2026, 12, 15, 20, 42, 45, tzinfo=tz))) is False
+    assert asyncio.run(svc.refresh_clock_if_minute_changed(now=datetime(2026, 12, 15, 20, 43, 1, tzinfo=tz))) is True
+    assert svc._current_context.local_time_str == "20:43"
