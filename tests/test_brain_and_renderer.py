@@ -120,3 +120,60 @@ def test_renderer_dark_mode_and_idle_animation(tmp_path: Path) -> None:
 
     assert ImageStat.Stat(day_frames[0].convert("L")).mean[0] > 150
     assert ImageStat.Stat(sleep_img.convert("L")).mean[0] < 100
+
+
+def test_renderer_info_block_plugin_override_and_vitals_fallback(tmp_path: Path) -> None:
+    settings = Settings(gemini_api_key="", data_dir=str(tmp_path / "data"))
+    pm = PluginManager(settings)
+    renderer = FrameRenderer(pm)
+
+    barca_sc = pm.find_scenario("barca_goal")
+    assert barca_sc is not None
+    ctx_base = asyncio.run(pm.build_scenario_context(barca_sc))
+
+    # 1. No plugin info_line -> shows Pi hardware vitals from ambient_data
+    ctx_vitals = ctx_base.model_copy(
+        update={
+            "active_context": ctx_base.active_context.model_copy(update={"info_line": ""}),
+            "ambient_data": {
+                **ctx_base.ambient_data,
+                "cpu_pct": 14.2,
+                "cpu_temp_c": 49.4,
+                "mem_pct": 38.1,
+                "online": True,
+            },
+        }
+    )
+    assert renderer.resolve_info_line(ctx_vitals) == "CPU 14% 49C RAM 38%"
+
+    # 2. Plugin provides info_line -> plugin contextual info wins over default vitals
+    ctx_plugin_info = ctx_vitals.model_copy(
+        update={
+            "active_context": ctx_vitals.active_context.model_copy(
+                update={"info_line": "FCB vs Zaragoza 21:00"}
+            )
+        }
+    )
+    assert renderer.resolve_info_line(ctx_plugin_info) == "FCB vs Zaragoza 21:00"
+
+    # 3. Offline ambient flag -> shows offline cabin fever status
+    ctx_offline = ctx_vitals.model_copy(
+        update={"ambient_data": {**ctx_vitals.ambient_data, "online": False, "cabin_fever": 62}}
+    )
+    assert renderer.resolve_info_line(ctx_offline) == "OFFLINE | CF 62%"
+
+    # 4. Rendering succeeds cleanly at 250x122 1-bit with info block drawn
+    from app.models import ActiveFrameState
+
+    frame_state = ActiveFrameState(
+        plugin_id="fc_barcelona",
+        plugin_name="FC Barcelona Match Day",
+        emotion="celebrating",
+        caption="Two hours until kickoff. My heart rate beats slower, but only barely.",
+        badge="FCB 21:00",
+    )
+    img_vitals = renderer.render(frame_state, ctx_vitals, anim_frame=0)
+    img_info = renderer.render(frame_state, ctx_plugin_info, anim_frame=0)
+    assert img_vitals.size == (CANVAS_WIDTH, CANVAS_HEIGHT) and img_vitals.mode == "1"
+    assert img_info.size == (CANVAS_WIDTH, CANVAS_HEIGHT) and img_info.mode == "1"
+    assert img_vitals.tobytes() != img_info.tobytes()

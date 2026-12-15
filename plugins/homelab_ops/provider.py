@@ -88,6 +88,7 @@ class Plugin(BasePlugin):
                 ambient_data={"homelab_down": len(failures), "homelab_total": len(targets)},
                 event_signature=f"homelab:down:{len(failures)}:{emotion}",
                 live_poll_seconds=45,
+                info_line=f"OPS DOWN {len(failures)}/{len(targets)}",
             )
 
         # Transition from outage -> resolved victory state!
@@ -107,6 +108,7 @@ class Plugin(BasePlugin):
                 ambient_data={"homelab_down": 0, "homelab_total": len(targets)},
                 event_signature="homelab:resolved",
                 live_poll_seconds=60,
+                info_line=f"OPS OK: {len(targets)}/{len(targets)} UP",
             )
 
         show_healthy = bool(settings.get("show_monitoring_costume", False))

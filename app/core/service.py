@@ -249,6 +249,7 @@ class ByteSlothService:
                     summary=f"Offline survival mode ({dur}, cabin fever {self.soul.identity.cabin_fever}/100).",
                     details="Local Autonomous Soul active while disconnected from external LLM nodes.",
                     preferred_emotion=cf_emotion,
+                    info_line=f"OFFLINE {self.soul.identity.offline_minutes}m | CF {self.soul.identity.cabin_fever}%",
                     is_sleep=(cf_emotion == "sleep"),
                 ),
             }
@@ -304,6 +305,7 @@ class ByteSlothService:
                         f"External plugins were just refreshed."
                     ),
                     preferred_emotion=reconn_emotion,
+                    info_line=f"RECONNECTED ({isolation_minutes}m)",
                     fallback_captions=[
                         f"Back online after {duration_label}! Sweet, sweet packets!",
                         f"Escaped {duration_label} of localhost exile! I missed the cloud!",

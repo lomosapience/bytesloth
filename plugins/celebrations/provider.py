@@ -75,6 +75,7 @@ class Plugin(BasePlugin):
                 preferred_emotion=emotion,
                 fallback_captions=[fallback],
                 event_signature=f"celebrations:{mmdd}:{item.get('id', 'evt')}",
+                info_line=f"{badge}: {desc[:18]}",
             )
 
         # 2. Generic Winter Holidays / New Year mode

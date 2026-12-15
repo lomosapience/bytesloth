@@ -164,6 +164,7 @@ def parse_hebcal_context(
                 ],
                 event_signature=f"hebcal:hanukkah:{night_num}:{'eve' if is_lighting_evening else 'day'}",
                 live_poll_seconds=300,
+                info_line=f"Hanukkah {night_num}/8 | {lit_dt.strftime('%H:%M')}",
             )
 
     # 2. Passover (Pesach)
@@ -183,6 +184,7 @@ def parse_hebcal_context(
                 "Chag Sameach! Fueling tonight's desk shift on matzah.",
             ],
             event_signature=f"hebcal:pesach:{today.isoformat()}",
+            info_line=f"Passover | {pesach_title[:14]}",
         )
 
     # 3. Weekly Shabbat (exact astronomical sunset to Havdalah)
@@ -202,6 +204,7 @@ def parse_hebcal_context(
             ],
             event_signature=f"hebcal:shabbat:{fri_dt.date().isoformat()}",
             live_poll_seconds=60 if mins_to_hav <= 45 else 300,
+            info_line=f"Shabbat {fri_dt.strftime('%H:%M')}-{hav_dt.strftime('%H:%M')}",
         )
 
     return None

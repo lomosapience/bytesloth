@@ -97,6 +97,7 @@ class Plugin(BasePlugin):
                     ],
                     event_signature=f"barca:{match_id}:ft:{bs}-{os_}:{outcome}",
                     live_poll_seconds=300,
+                    info_line=f"FT {bs}-{os_} vs {opp_name[:12]}",
                 )
             if outcome == "loss":
                 return PluginContext(
@@ -110,6 +111,7 @@ class Plugin(BasePlugin):
                     ],
                     event_signature=f"barca:{match_id}:ft:{bs}-{os_}:{outcome}",
                     live_poll_seconds=300,
+                    info_line=f"FT {bs}-{os_} vs {opp_name[:12]}",
                 )
             return PluginContext(
                 badge=f"FT {bs}-{os_}",
@@ -121,6 +123,7 @@ class Plugin(BasePlugin):
                 ],
                 event_signature=f"barca:{match_id}:ft:{bs}-{os_}:{outcome}",
                 live_poll_seconds=300,
+                info_line=f"FT {bs}-{os_} vs {opp_name[:12]}",
             )
 
         # 2. HALF-TIME
@@ -137,6 +140,7 @@ class Plugin(BasePlugin):
                 ],
                 event_signature=f"barca:{match_id}:ht:{bs}-{os_}",
                 live_poll_seconds=30,
+                info_line=f"HT {bs}-{os_} vs {opp_name[:12]}",
             )
 
         # 3. LIVE MATCH (KICKOFF / GOAL / CONCEDED / LIVE ACTION)
@@ -158,6 +162,7 @@ class Plugin(BasePlugin):
                     ],
                     event_signature=f"barca:{match_id}:goal_barca:{bs}-{os_}",
                     live_poll_seconds=30,
+                    info_line=f"GOAL! FCB {bs}-{os_} {detail}",
                 )
 
             # Opponent just scored!
@@ -175,6 +180,7 @@ class Plugin(BasePlugin):
                     ],
                     event_signature=f"barca:{match_id}:goal_opp:{bs}-{os_}",
                     live_poll_seconds=30,
+                    info_line=f"LIVE FCB {bs}-{os_} {detail}",
                 )
 
             # Kickoff or 2nd half restart
@@ -192,6 +198,7 @@ class Plugin(BasePlugin):
                     ],
                     event_signature=f"barca:{match_id}:kickoff:{bs}-{os_}",
                     live_poll_seconds=30,
+                    info_line=f"KICKOFF vs {opp_name[:12]}",
                 )
 
             return PluginContext(
@@ -204,6 +211,7 @@ class Plugin(BasePlugin):
                 ],
                 event_signature=f"barca:{match_id}:{phase}:{bs}-{os_}",
                 live_poll_seconds=30,
+                info_line=f"LIVE FCB {bs}-{os_} {detail}",
             )
 
         # 4. PRE-MATCH BUILDUP (polls faster in final 15 min so kickoff fires on time!)
@@ -221,6 +229,7 @@ class Plugin(BasePlugin):
             ],
             event_signature=f"barca:{match_id}:pre",
             live_poll_seconds=poll_s,
+            info_line=f"FCB vs {opp_name[:10]} {kickoff_hhmm}",
         )
 
     async def _fetch_espn_live(

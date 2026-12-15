@@ -104,6 +104,10 @@ class PluginContext(BaseModel):
         default=False,
         description="When True, critical conditions (e.g. Pi overheat or OOM) override the nighttime sleep schedule.",
     )
+    info_line: str = Field(
+        default="",
+        description="Optional short plain-ASCII contextual line shown in the bottom-right e-ink info block (falls back to Pi vitals when empty).",
+    )
     is_sleep: bool = False
 
 

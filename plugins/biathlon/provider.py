@@ -148,6 +148,7 @@ def evaluate_race_events(
                 ],
                 event_signature=f"biathlon:{race_key}:pre",
                 live_poll_seconds=30,
+                info_line=f"IBU {start_local.strftime('%H:%M')} {ev.summary[:14]}",
             )
 
         if 0 <= mins < 10:
@@ -161,6 +162,7 @@ def evaluate_race_events(
                 ],
                 event_signature=f"biathlon:{race_key}:start",
                 live_poll_seconds=30,
+                info_line=f"START {ev.summary[:18]}",
             )
 
         if 10 <= mins < 45:
@@ -174,6 +176,7 @@ def evaluate_race_events(
                 ],
                 event_signature=f"biathlon:{race_key}:live",
                 live_poll_seconds=45,
+                info_line=f"IBU LIVE {int(mins)}m",
             )
 
         # 45 <= mins < 65: Finish & podium window
@@ -187,6 +190,7 @@ def evaluate_race_events(
             ],
             event_signature=f"biathlon:{race_key}:finish",
             live_poll_seconds=120,
+            info_line=f"IBU FINISH {ev.summary[:13]}",
         )
 
     return None

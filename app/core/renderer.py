@@ -101,6 +101,9 @@ class FrameRenderer:
         self._frames_cache: dict[tuple[str, str, tuple[float, ...]], list[Image.Image]] = {}
         self._status_font = _load_font(11, bold=True, custom_path=custom_font_path)
         self._badge_font = _load_font(10, bold=True, custom_path=custom_font_path)
+        self._info_fonts = [
+            _load_font(sz, bold=True, custom_path=custom_font_path) for sz in (10, 9)
+        ]
         self._caption_fonts = [
             _load_font(sz, bold=False, custom_path=custom_font_path) for sz in (13, 12, 11, 10)
         ]
@@ -154,18 +157,18 @@ class FrameRenderer:
     def _draw_speech_bubble(
         self, draw: ImageDraw.ImageDraw, caption: str, tick: int, is_sleep: bool
     ) -> None:
-        # Allocate 142x102 panel on the right (x=106..247, y=20..120) beside the 100x102 portrait
-        bx0, by0, bx1, by1 = 107, 21, 246, 118
+        # Allocate 140x75 speech bubble on the upper-right (x=107..246, y=21..95) beside the 100x102 portrait
+        bx0, by0, bx1, by1 = 107, 21, 246, 95
         draw.rounded_rectangle([bx0 + 1, by0 + 1, bx1 + 1, by1 + 1], radius=7, outline=0, width=1)
         draw.rounded_rectangle([bx0, by0, bx1, by1], radius=7, fill=1, outline=0, width=1)
 
         # Gentle synchronized tail pulse pointing left toward the portrait
-        tail_y = 66 + (-1 if tick % 4 in (1, 2) else 0)
+        tail_y = 56 + (-1 if tick % 4 in (1, 2) else 0)
         draw.polygon([(bx0, tail_y - 5), (bx0 - 6, tail_y), (bx0, tail_y + 5)], fill=1, outline=0)
         draw.line([(bx0, tail_y - 4), (bx0, tail_y + 4)], fill=1, width=1)
 
         text_pad_x = 7
-        text_pad_y = 6
+        text_pad_y = 5
         max_w = (bx1 - bx0) - 2 * text_pad_x
         max_h = (by1 - by0) - 2 * text_pad_y
         clean_caption = sanitize_caption(caption)
@@ -179,8 +182,8 @@ class FrameRenderer:
             lines = _wrap_text(draw, clean_caption, font, max_w)
             bbox = draw.textbbox((0, 0), "Ag", font=font)
             glyph_h = max(9, bbox[3] - bbox[1])
-            line_h = glyph_h + 4
-            total_h = len(lines) * line_h - 4
+            line_h = glyph_h + 3
+            total_h = len(lines) * line_h - 3
             if total_h <= max_h:
                 chosen_font = font
                 chosen_lines = lines
@@ -192,12 +195,12 @@ class FrameRenderer:
             chosen_line_h = line_h
             chosen_top_offset = bbox[1]
 
-        max_lines = max(1, (max_h + 4) // chosen_line_h)
+        max_lines = max(1, (max_h + 3) // chosen_line_h)
         if len(chosen_lines) > max_lines:
             chosen_lines = chosen_lines[:max_lines]
             chosen_lines[-1] = chosen_lines[-1][:-3].rstrip() + "..."
 
-        block_h = len(chosen_lines) * chosen_line_h - 4
+        block_h = len(chosen_lines) * chosen_line_h - 3
         start_y = by0 + text_pad_y + max(0, (max_h - block_h) // 2) - chosen_top_offset
 
         for idx, line in enumerate(chosen_lines):
@@ -206,13 +209,76 @@ class FrameRenderer:
 
         # Bottom-right animated UI indicator: floating mini-z in sleep mode, blinking terminal cursor when awake
         if is_sleep:
-            zy = by1 - 10 - (tick % 3) * 2
+            zy = by1 - 9 - (tick % 3) * 2
             zx = bx1 - 11 + (tick % 2)
             draw.line([(zx, zy), (zx + 4, zy)], fill=0, width=1)
             draw.line([(zx + 4, zy), (zx, zy + 4)], fill=0, width=1)
             draw.line([(zx, zy + 4), (zx + 4, zy + 4)], fill=0, width=1)
         elif tick % 2 == 0:
             draw.rectangle([bx1 - 9, by1 - 8, bx1 - 5, by1 - 5], fill=0)
+
+    @staticmethod
+    def resolve_info_line(ctx: ResolvedContext) -> str:
+        """Return plugin-specific additional info if present, else compact Pi hardware vitals."""
+        plugin_info = (ctx.active_context.info_line or "").strip()
+        if plugin_info:
+            return sanitize_caption(plugin_info, max_length=32)
+
+        amb = ctx.ambient_data or {}
+        if amb.get("online") is False:
+            cf = amb.get("cabin_fever")
+            return f"OFFLINE | CF {int(cf)}%" if cf is not None and int(cf) > 0 else "OFFLINE | LOCAL MODE"
+
+        parts: list[str] = []
+        cpu_pct = amb.get("cpu_pct")
+        cpu_temp = amb.get("cpu_temp_c")
+        mem_pct = amb.get("mem_pct")
+        disk_pct = amb.get("disk_pct")
+
+        if cpu_pct is not None:
+            parts.append(f"CPU {round(float(cpu_pct))}%")
+        if cpu_temp is not None:
+            parts.append(f"{round(float(cpu_temp))}C")
+        if mem_pct is not None:
+            parts.append(f"RAM {round(float(mem_pct))}%")
+        if not parts and disk_pct is not None:
+            parts.append(f"DSK {round(float(disk_pct))}%")
+
+        if parts:
+            return " ".join(parts)
+
+        age = amb.get("sloth_age")
+        if isinstance(age, dict) and age.get("days_old") is not None:
+            return f"DAY {int(age['days_old'])} | ONLINE"
+        return "BYTESLOTH v2.0"
+
+    def _draw_info_block(self, draw: ImageDraw.ImageDraw, ctx: ResolvedContext) -> None:
+        """Draw crisp 140x22 bottom-right info strip (x=107..246, y=98..119) under the speech bubble."""
+        ix0, iy0, ix1, iy1 = 107, 98, 246, 119
+        draw.rounded_rectangle([ix0, iy0, ix1, iy1], radius=4, fill=1, outline=0, width=1)
+
+        text = self.resolve_info_line(ctx)
+        max_w = (ix1 - ix0) - 8  # 4px horizontal padding on each side
+
+        chosen_font = self._info_fonts[-1]
+        for font in self._info_fonts:
+            if draw.textlength(text, font=font) <= max_w:
+                chosen_font = font
+                break
+
+        # Ellipsis-truncate cleanly if an extra-long plugin info_line still exceeds box width
+        if draw.textlength(text, font=chosen_font) > max_w:
+            trimmed = text
+            while len(trimmed) > 3 and draw.textlength(trimmed + "..", font=chosen_font) > max_w:
+                trimmed = trimmed[:-1].rstrip()
+            text = trimmed + ".."
+
+        text_w = draw.textlength(text, font=chosen_font)
+        bbox = draw.textbbox((0, 0), text, font=chosen_font)
+        text_h = bbox[3] - bbox[1]
+        tx = ix0 + max(4, int(((ix1 - ix0) - text_w) // 2))
+        ty = iy0 + max(2, int(((iy1 - iy0) - text_h) // 2)) - bbox[1]
+        draw.text((tx, ty), text, fill=0, font=chosen_font)
 
     def render(
         self, frame_state: ActiveFrameState, ctx: ResolvedContext, anim_frame: int = 0
@@ -233,6 +299,7 @@ class FrameRenderer:
         canvas.paste(sprite, (sprite_x, sprite_y))
 
         self._draw_speech_bubble(draw, frame_state.caption, anim_frame, is_sleep=is_sleep)
+        self._draw_info_block(draw, ctx)
 
         if is_sleep:
             canvas = ImageOps.invert(canvas.convert("L")).convert("1")
