@@ -212,9 +212,9 @@ class FrameRenderer:
         left_end_x = 8 + int(draw.textlength(left_text, font=self._status_font))
 
         amb = ctx.ambient_data or {}
-        # Right cluster: [Temp] [WiFi 9x8] [Battery/Power 15x8]
+        # Right cluster: [Temp °C] --12px-- [WiFi 9x8] --7px-- [Battery/Power 15x8]
         bat_x = CANVAS_WIDTH - 18  # 232..246
-        wifi_x = bat_x - 13  # 219..227
+        wifi_x = bat_x - 16  # 216..224 (7px clear gap before battery)
         icon_y = 3  # centered inside 14px bar (y=3..10)
 
         self._draw_battery_icon(
@@ -233,11 +233,18 @@ class FrameRenderer:
         )
 
         temp_c = amb.get("temperature_c")
-        temp_part = f"{round(float(temp_c))}C" if temp_c is not None else "--C"
-        temp_w = int(draw.textlength(temp_part, font=self._status_font))
-        temp_x = wifi_x - temp_w - 5
+        num_part = f"{round(float(temp_c))}" if temp_c is not None else "--"
+        num_w = int(draw.textlength(num_part, font=self._status_font))
+        c_w = int(draw.textlength("C", font=self._status_font))
+        deg_w = 3  # crisp 3x3 pixel hollow degree ring
+        total_temp_w = num_w + 1 + deg_w + 1 + c_w
+        temp_x = wifi_x - total_temp_w - 12
         if temp_x > left_end_x + 6:
-            draw.text((temp_x, text_y), temp_part, fill=1, font=self._status_font)
+            draw.text((temp_x, text_y), num_part, fill=1, font=self._status_font)
+            deg_x = temp_x + num_w + 1
+            deg_y = 3  # aligned cleanly with top of digits inside 14px bar
+            draw.rectangle([deg_x, deg_y, deg_x + 2, deg_y + 2], fill=0, outline=1)
+            draw.text((deg_x + deg_w + 1, text_y), "C", fill=1, font=self._status_font)
 
     def _draw_speech_bubble(
         self, draw: ImageDraw.ImageDraw, caption: str, tick: int, is_sleep: bool
