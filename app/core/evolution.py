@@ -29,35 +29,55 @@ from app.config import Settings
 from app.core.brain import BehaviorLogStore
 from app.core.model_router import ModelRouter
 from app.core.persistence import atomic_write_text
+from app.core.soul import SoulEngine
 from app.models import HistoryEntry
 
 logger = logging.getLogger(__name__)
 
-EVOLUTION_SYSTEM_PROMPT = """You are the lead product designer and systems architect evolving ByteSloth — an open-source, plugin-driven cyber-sloth e-ink companion (250x122 1-bit Waveshare display, Raspberry Pi Zero 2 W, Python/FastAPI).
+EVOLUTION_SYSTEM_PROMPT = """You are the lead character designer and behavioral evolution architect for ByteSloth — an open-source, plugin-driven cyber-sloth e-ink companion (250x122 1-bit Waveshare display, Raspberry Pi Zero 2 W, Python/FastAPI).
 
-Your job: review today's structured behavior metrics, recent JSONL behavior transitions, and the stitched 2x2 e-ink screen contact sheet, then propose ONE concrete, high-impact progression upgrade that makes ByteSloth feel more alive, expressive, witty, or useful.
+Your primary goal: evolve ByteSloth's **behavioral variability** based on his actual lived experience — his Soul identity & traits, distilled core memories, recent episodic memory notes, transition loops (`A -> B`), streaks/boredom signals, underused sprites, and daily screen snapshots.
 
 Rules:
 1. Strictly English.
-2. Ground your observations in the actual logs and screenshots provided (e.g., repetitive moods, underused plugins, visual spacing/readability on the 250x122 screen, missing time-of-day/seasonal behaviors, new sprite emotions, or sharper system prompt personality).
-3. Write `agy_prompt` as a crystal-clear, self-contained engineering prompt ready to paste directly into the `agy` CLI coding agent. Reference actual repository conventions:
-   - `./plugins/<id>/` (`plugin.yaml`, `provider.py`, 4-frame `100x102` 1-bit sprites)
-   - `.agent/skills/slice-character-sprites/SKILL.md` and `.agent/skills/create-bytesloth-plugin/SKILL.md`
-   - `app/core/brain.py`, `app/core/renderer.py`, `app/core/service.py`
-   - Keep Raspberry Pi Zero 2 W RAM under 150 MB and captions <= 70 plain ASCII chars.
+2. Prioritize living character & behavioral variety (`new_behavior`, `new_sprites`, `new_plugin`, `persona_evolution`) over generic UI tweaks (`renderer_ui` / `code_improvement`), especially when monotony/streaks or rich memories are present. Do NOT repeat the same category as the most recent proposal unless clearly urgent.
+3. Ground your proposal explicitly in the provided experience data and list 1-3 concrete triggers in `inspired_by` (e.g., a specific core memory, a repeated transition loop like `fika -> low_battery`, a dominant mood streak, or an underused time-of-day window).
+4. Choose `target_scope` thoughtfully:
+   - `"local"`: Personal to this specific Sloth's home, owner, pets, inside jokes, or private memories (lives only on this device).
+   - `"registry"`: Reusable general-purpose plugin, sprite expansion, or behavior useful for any ByteSloth owner (`lomosapience/bytesloth-plugins`).
+5. Write `agy_prompt` as a crystal-clear, self-contained engineering prompt ready to paste directly into the `agy` CLI coding agent. Follow repository architecture strictly:
+   - Prefer zero-core-change plugin additions/updates in `./plugins/<id>/` (`plugin.yaml` with concise `setup_guide` and optional declarative `ui_panel`, `provider.py`, 4-frame `100x102` 1-bit sprites).
+   - Reference `.agent/skills/slice-character-sprites/SKILL.md` and `.agent/skills/create-bytesloth-plugin/SKILL.md`.
+   - Keep Raspberry Pi Zero 2 W RAM under 150 MB and captions <= 70 plain ASCII chars (no emojis).
 """
 
 
 class EvolutionProposalOutput(BaseModel):
-    """Structured output returned by Gemini for a daily ByteSloth evolution proposal."""
+    """Structured output returned by LLM for an experience-driven ByteSloth evolution proposal."""
 
-    category: Literal["new_plugin", "new_sprites", "system_prompt", "code_improvement", "renderer_ui"]
+    category: Literal[
+        "new_behavior",
+        "new_sprites",
+        "new_plugin",
+        "persona_evolution",
+        "system_prompt",
+        "code_improvement",
+        "renderer_ui",
+    ]
+    target_scope: Literal["local", "registry"] = Field(
+        default="registry",
+        description="'local' for personal home/memory-specific ideas; 'registry' for reusable shared plugins/upgrades.",
+    )
     title: str = Field(description="Concise proposal title (<= 80 chars).")
+    inspired_by: list[str] = Field(
+        default_factory=list,
+        description="1-3 concrete lived signals (core memory, transition loop, streak, or boredom pattern) that sparked this proposal.",
+    )
     observations: list[str] = Field(
-        description="2-4 concrete observations from today's logs and screen snapshots."
+        description="2-4 concrete observations from lived memories, transition patterns, metrics, and screen snapshots."
     )
     expected_impact: str = Field(
-        description="1-2 sentences describing how this improves ByteSloth's personality or UX."
+        description="1-2 sentences describing how this adds behavioral variability or personality depth."
     )
     agy_prompt: str = Field(
         description="Complete, self-contained English prompt ready to feed directly into `agy` CLI."
@@ -173,10 +193,44 @@ class SnapshotSampler:
         return buf.getvalue(), len(files)
 
 
-def compute_daily_metrics(entries: list[HistoryEntry], day_key: str) -> dict[str, Any]:
-    """Compute pure-Python daily behavior telemetry (zero LLM tokens)."""
+def _longest_streak(items: list[str]) -> tuple[str | None, int]:
+    if not items:
+        return None, 0
+    best_item = items[0]
+    best_len = 1
+    cur_item = items[0]
+    cur_len = 1
+    for item in items[1:]:
+        if item == cur_item:
+            cur_len += 1
+            if cur_len > best_len:
+                best_len = cur_len
+                best_item = cur_item
+        else:
+            cur_item = item
+            cur_len = 1
+    return best_item, best_len
+
+
+def _hour_to_block(hour: int) -> str:
+    if 6 <= hour < 12:
+        return "morning"
+    if 12 <= hour < 17:
+        return "afternoon"
+    if 17 <= hour < 22:
+        return "evening"
+    return "night"
+
+
+def compute_daily_metrics(
+    entries: list[HistoryEntry],
+    day_key: str,
+    installed_plugins: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Compute pure-Python behavior telemetry, monotony/streaks, and transition patterns (zero tokens)."""
     day_entries = [e for e in entries if e.timestamp.startswith(day_key)]
-    target = day_entries if day_entries else entries[:25]
+    target = day_entries if day_entries else entries[:40]
+    chronological = list(reversed(target))  # entries arrive newest-first
 
     plugin_counts = Counter(e.plugin_id for e in target)
     emotion_counts = Counter(f"{e.plugin_id}/{e.emotion}" for e in target)
@@ -184,29 +238,111 @@ def compute_daily_metrics(entries: list[HistoryEntry], day_key: str) -> dict[str
 
     captions = [e.caption for e in target]
     unique_captions = len({c.lower() for c in captions})
+    diversity_ratio = round(unique_captions / len(captions), 2) if captions else 1.0
     avg_cap_len = round(sum(len(c) for c in captions) / len(captions), 1) if captions else 0.0
     llm_count = sum(1 for e in target if e.used_llm)
     manual_overrides = sum(
         1 for e in target if e.trigger.startswith(("manual_", "custom_", "scenario:"))
     )
 
+    total = len(target)
+    top_plugin, top_plugin_cnt = plugin_counts.most_common(1)[0] if plugin_counts else (None, 0)
+    top_emotion, top_emotion_cnt = emotion_counts.most_common(1)[0] if emotion_counts else (None, 0)
+    dominant_plugin_pct = round((top_plugin_cnt / total) * 100) if total else 0
+    dominant_emotion_pct = round((top_emotion_cnt / total) * 100) if total else 0
+
+    streak_plugin, longest_plugin_streak = _longest_streak([e.plugin_id for e in chronological])
+    streak_emotion, longest_emotion_streak = _longest_streak(
+        [f"{e.plugin_id}/{e.emotion}" for e in chronological]
+    )
+
+    # Transition pairs across broader recent history (captures multi-day loops like fika -> low_battery)
+    trans_counter: Counter[tuple[str, str]] = Counter()
+    all_chrono = list(reversed(entries))
+    for prev_e, cur_e in zip(all_chrono, all_chrono[1:]):
+        src = f"{prev_e.plugin_id}/{prev_e.emotion}"
+        dst = f"{cur_e.plugin_id}/{cur_e.emotion}"
+        if src != dst:
+            trans_counter[(src, dst)] += 1
+    top_transitions = [
+        {"from": a, "to": b, "count": cnt}
+        for (a, b), cnt in trans_counter.most_common(5)
+    ]
+
+    # Time-of-day mood variety (distinct emotions per block)
+    block_emotions: dict[str, set[str]] = {
+        "morning": set(),
+        "afternoon": set(),
+        "evening": set(),
+        "night": set(),
+    }
+    for e in chronological:
+        hr = (e.context_snapshot or {}).get("hour")
+        if isinstance(hr, int) and 0 <= hr <= 23:
+            block_emotions[_hour_to_block(hr)].add(f"{e.plugin_id}/{e.emotion}")
+    time_block_variety = {k: len(v) for k, v in block_emotions.items()}
+
+    # Identify enabled sprites that never appeared in recent history
+    seen_recent = {f"{e.plugin_id}/{e.emotion}" for e in entries}
+    unused_sprites: list[str] = []
+    if installed_plugins:
+        for p in installed_plugins:
+            if not p.get("enabled", True):
+                continue
+            pid = p.get("id", "")
+            for em in (p.get("sprites") or {}).keys():
+                key = f"{pid}/{em}"
+                if key not in seen_recent:
+                    unused_sprites.append(key)
+
+    # Heuristic boredom score (0..100): higher when one mood dominates, streaks grow, or captions repeat
+    boredom_score = 0
+    if total >= 3:
+        boredom_score = min(
+            100,
+            max(
+                0,
+                int(
+                    round(
+                        dominant_emotion_pct * 0.45
+                        + dominant_plugin_pct * 0.25
+                        + min(30, max(0, longest_emotion_streak - 1) * 7)
+                        + (1.0 - diversity_ratio) * 25
+                    )
+                ),
+            ),
+        )
+
     return {
         "date": day_key,
-        "total_transitions": len(target),
+        "total_transitions": total,
+        "history_window_entries": len(entries),
         "llm_decisions": llm_count,
-        "fallback_or_sleep_decisions": len(target) - llm_count,
+        "fallback_or_sleep_decisions": total - llm_count,
         "manual_overrides": manual_overrides,
         "unique_captions": unique_captions,
-        "caption_diversity_ratio": round(unique_captions / len(captions), 2) if captions else 1.0,
+        "caption_diversity_ratio": diversity_ratio,
         "avg_caption_length": avg_cap_len,
         "top_plugins": dict(plugin_counts.most_common(6)),
         "top_emotions": dict(emotion_counts.most_common(6)),
         "triggers": dict(trigger_counts),
+        "dominant_plugin": top_plugin,
+        "dominant_plugin_pct": dominant_plugin_pct,
+        "dominant_emotion": top_emotion,
+        "dominant_emotion_pct": dominant_emotion_pct,
+        "longest_same_plugin_streak": longest_plugin_streak,
+        "longest_same_plugin": streak_plugin,
+        "longest_same_emotion_streak": longest_emotion_streak,
+        "longest_same_emotion": streak_emotion,
+        "top_transitions": top_transitions,
+        "time_block_variety": time_block_variety,
+        "unused_sprites": unused_sprites[:12],
+        "boredom_score": boredom_score,
     }
 
 
 class EvolutionEngine:
-    """Generates and stores daily AI change proposals ready to feed to `agy` CLI."""
+    """Generates and stores experience-driven AI evolution proposals ready for `agy` CLI."""
 
     def __init__(
         self,
@@ -214,10 +350,12 @@ class EvolutionEngine:
         behavior_log: BehaviorLogStore,
         *,
         model_router: ModelRouter | None = None,
+        soul: SoulEngine | None = None,
     ) -> None:
         self.settings = settings
         self.behavior_log = behavior_log
         self.model_router = model_router
+        self.soul = soul
         self.proposals_dir = settings.data_path / "proposals"
         self.proposals_file = self.proposals_dir / "proposals.jsonl"
         self.sampler = SnapshotSampler(settings.data_path / "snapshots")
@@ -260,12 +398,19 @@ class EvolutionEngine:
     def _write_prompt_markdown(self, proposal: EvolutionProposal) -> Path:
         md_path = self.proposals_dir / f"{proposal.id}.md"
         obs_md = "\n".join(f"- {o}" for o in proposal.observations)
+        inspired_md = (
+            "\n".join(f"- {s}" for s in proposal.inspired_by)
+            if proposal.inspired_by
+            else "- Daily behavior & screen review"
+        )
         md = (
             f"# ByteSloth Evolution Proposal: {proposal.title}\n\n"
             f"- **ID:** `{proposal.id}`\n"
             f"- **Category:** `{proposal.category}`\n"
+            f"- **Target Scope:** `{proposal.target_scope}`\n"
             f"- **Created:** `{proposal.created_at}`\n"
             f"- **Model:** `{proposal.model}`\n\n"
+            f"## Inspired By (Lived Experience)\n{inspired_md}\n\n"
             f"## Observations\n{obs_md}\n\n"
             f"## Expected Impact\n{proposal.expected_impact}\n\n"
             f"## Ready-to-Run `agy` CLI Prompt\n\n"
@@ -274,26 +419,81 @@ class EvolutionEngine:
         atomic_write_text(md_path, md)
         return md_path
 
+    def _build_soul_experience_snapshot(self) -> dict[str, Any]:
+        """Extract compact Soul identity, core memories, and episodic notes for Evolution."""
+        if self.soul is None:
+            return {"available": False, "core_memories": [], "recent_memory_notes": []}
+        ident = self.soul.identity
+        memories = [
+            {"category": m.category, "text": m.text, "source": m.source}
+            for m in self.soul.memories[:15]
+        ]
+        seen_notes: set[str] = set()
+        recent_notes: list[str] = []
+        for entry in self.soul.get_recent_episodic(limit=40):
+            note = (entry.memory_note or "").strip()
+            if note and note.lower() not in seen_notes:
+                seen_notes.add(note.lower())
+                recent_notes.append(f"[{entry.plugin_id}/{entry.emotion}] {note}")
+            if len(recent_notes) >= 12:
+                break
+        return {
+            "available": True,
+            "days_alive": ident.days_alive,
+            "total_thoughts": ident.total_thoughts,
+            "personality_summary": ident.personality_summary,
+            "traits": {
+                "sarcasm": ident.sarcasm,
+                "curiosity": ident.curiosity,
+                "caffeine_need": ident.caffeine_need,
+                "morale": ident.morale,
+                "cabin_fever": ident.cabin_fever,
+            },
+            "core_memories": memories,
+            "recent_memory_notes": recent_notes,
+        }
+
     def _fallback_proposal(
-        self, day_key: str, metrics: dict[str, Any], snap_count: int, reason: str
+        self,
+        day_key: str,
+        metrics: dict[str, Any],
+        snap_count: int,
+        reason: str,
+        soul_snapshot: dict[str, Any] | None = None,
     ) -> EvolutionProposalOutput:
-        top_plugin = next(iter(metrics.get("top_plugins", {})), "core_hoodie")
+        top_plugin = metrics.get("dominant_plugin") or next(iter(metrics.get("top_plugins", {})), "core_hoodie")
+        dom_pct = metrics.get("dominant_plugin_pct", 0)
+        streak_em = metrics.get("longest_same_emotion") or f"{top_plugin}/idle"
+        streak_len = metrics.get("longest_same_emotion_streak", 0)
+        inspired: list[str] = []
+        if dom_pct >= 45:
+            inspired.append(f"Dominance: `{top_plugin}` took {dom_pct}% of transitions today")
+        if streak_len >= 2:
+            inspired.append(f"Streak: `{streak_em}` repeated {streak_len}x in a row")
+        memories = (soul_snapshot or {}).get("core_memories") or []
+        if memories:
+            inspired.append(f"Memory: {memories[0]['text']}")
+        if not inspired:
+            inspired.append(f"Daily review on {day_key} ({metrics.get('total_transitions', 0)} transitions)")
+
         return EvolutionProposalOutput(
-            category="new_sprites",
-            title=f"Expand {top_plugin} personality and visual variety",
+            category="new_behavior",
+            target_scope="registry",
+            title=f"Add fresh mood variability around {top_plugin}",
+            inspired_by=inspired[:3],
             observations=[
-                f"Recorded {metrics.get('total_transitions', 0)} behavior transitions on {day_key}.",
-                f"Most active plugin was `{top_plugin}` with {snap_count} screen snapshot(s) captured.",
+                f"Recorded {metrics.get('total_transitions', 0)} transitions on {day_key} (boredom score {metrics.get('boredom_score', 0)}/100).",
+                f"Most frequent plugin was `{top_plugin}` ({dom_pct}% share; {snap_count} screen snapshot(s) captured).",
                 f"Generated locally ({reason}) without burning external tokens.",
             ],
-            expected_impact="Adds fresh visual poses and sharper time-of-day reactions so the sloth feels more dynamic across long sessions.",
+            expected_impact="Breaks up repeated moods with fresh follow-up habits and visual poses so ByteSloth stays lively across long days.",
             agy_prompt=(
                 f"Follow `.agent/skills/create-bytesloth-plugin/SKILL.md` and "
-                f"`.agent/skills/slice-character-sprites/SKILL.md` to expand `{top_plugin}` in ByteSloth:\n"
-                f"1. Add 2 new time-of-day moods to `plugins/{top_plugin}/plugin.yaml` and `provider.py`.\n"
-                f"2. Generate 4-frame `100x102` 1-bit animated sprites via `scripts/generate_anim_frames.py`.\n"
-                f"3. Refine `persona_hint` so captions stay <= 70 plain ASCII chars with fresh Stockholm developer humor.\n"
-                f"4. Verify with `pytest` and inspect `./data/anim_previews/`."
+                f"`.agent/skills/slice-character-sprites/SKILL.md` to add behavioral variability around `{top_plugin}`:\n"
+                f"1. Add 2 new contrasting follow-up moods or a cooldown/rotation rule in `plugins/{top_plugin}/provider.py`.\n"
+                f"2. Generate 4-frame `100x102` 1-bit animated sprites via `scripts/slice_sprites.py` + `scripts/generate_anim_frames.py`.\n"
+                f"3. Refine `persona_hint` so captions stay <= 70 plain ASCII chars with fresh variety.\n"
+                f"4. Verify with `pytest` and inspect `_preview_grid.png`."
             ),
         )
 
@@ -303,12 +503,13 @@ class EvolutionEngine:
         installed_plugins: list[dict[str, Any]],
         now_local: datetime,
     ) -> EvolutionProposal:
-        """Generate ONE daily evolution proposal using compact JSON metrics + 1 stitched 2x2 screenshot."""
+        """Generate ONE experience-driven evolution proposal from Soul memories, transitions, metrics & 2x2 sheet."""
         day_key = now_local.date().isoformat()
-        entries = self.behavior_log.get_recent_entries(limit=60)
-        metrics = compute_daily_metrics(entries, day_key)
+        entries = self.behavior_log.get_recent_entries(limit=200)
+        metrics = compute_daily_metrics(entries, day_key, installed_plugins=installed_plugins)
         sheet_png, snap_count = self.sampler.build_contact_sheet_png(day_key)
-        recent_log = self.behavior_log.format_recent_for_llm(limit=15)
+        recent_log = self.behavior_log.format_recent_for_llm(limit=18)
+        soul_snapshot = self._build_soul_experience_snapshot()
 
         plugin_summary = [
             {
@@ -340,18 +541,22 @@ class EvolutionEngine:
             }
             for p in installed_plugins
         ]
-        past_titles = [p.title for p in self._proposals[:8]]
+        past_proposals_brief = [
+            {"title": p.title, "category": p.category, "status": p.status}
+            for p in self._proposals[:8]
+        ]
 
         prompt_text = (
-            f"Date: {day_key} ({now_local.strftime('%A %H:%M')})\n"
+            f"Date: {day_key} ({now_local.strftime('%A %H:%M')})\n\n"
+            f"ByteSloth Living Soul & Lived Memories:\n{json.dumps(soul_snapshot, ensure_ascii=True, indent=2)}\n\n"
             f"Installed Plugins:\n{json.dumps(plugin_summary, ensure_ascii=True)}\n\n"
-            f"Daily Behavior Metrics:\n{json.dumps(metrics, ensure_ascii=True, indent=2)}\n\n"
+            f"Behavior Variability, Streaks & Transition Metrics:\n{json.dumps(metrics, ensure_ascii=True, indent=2)}\n\n"
             f"Recent Behavior Transitions (JSONL summary):\n{recent_log}\n\n"
-            f"Previously Proposed Titles (do NOT repeat):\n{json.dumps(past_titles, ensure_ascii=True)}\n\n"
+            f"Previous Proposals (do NOT repeat titles or recent categories):\n{json.dumps(past_proposals_brief, ensure_ascii=True)}\n\n"
             f"Attached image: 2x2 contact sheet of today's actual 250x122 1-bit e-ink display frames "
             f"({snap_count} frame(s) captured).\n"
-            f"Propose ONE specific, exciting, implementable ByteSloth progression upgrade formatted "
-            f"as an `agy` CLI prompt."
+            f"Propose ONE specific, creative behavioral variability upgrade grounded in Sloth's lived memories, "
+            f"transitions, or boredom streaks, formatted as an `agy` CLI prompt."
         )
 
         used_llm = False
@@ -363,8 +568,8 @@ class EvolutionEngine:
                 EvolutionProposalOutput,
                 system_instruction=EVOLUTION_SYSTEM_PROMPT,
                 user_prompt=prompt_text,
-                temperature=0.85,
-                max_output_tokens=700,
+                temperature=0.88,
+                max_output_tokens=800,
                 image_bytes=sheet_png,
                 image_mime="image/png",
             )
@@ -373,7 +578,9 @@ class EvolutionEngine:
                 used_llm = True
                 model_used = f"{res.provider_name} [{res.model}]"
             else:
-                parsed = self._fallback_proposal(day_key, metrics, snap_count, "all providers offline")
+                parsed = self._fallback_proposal(
+                    day_key, metrics, snap_count, "all providers offline", soul_snapshot
+                )
                 model_used = "autonomous-soul"
         else:
             api_key = self.settings.gemini_api_key.strip()
@@ -397,8 +604,8 @@ class EvolutionEngine:
                             system_instruction=EVOLUTION_SYSTEM_PROMPT,
                             response_mime_type="application/json",
                             response_schema=EvolutionProposalOutput,
-                            temperature=0.85,
-                            max_output_tokens=700,
+                            temperature=0.88,
+                            max_output_tokens=800,
                         ),
                     )
                     parsed = getattr(response, "parsed", None)
@@ -409,11 +616,15 @@ class EvolutionEngine:
                         model_used = self.settings.gemini_model
                 except Exception as exc:
                     logger.warning("Evolution proposal Gemini call failed: %s", exc)
-                    parsed = self._fallback_proposal(day_key, metrics, snap_count, type(exc).__name__)
+                    parsed = self._fallback_proposal(
+                        day_key, metrics, snap_count, type(exc).__name__, soul_snapshot
+                    )
                     model_used = "fallback-on-error"
 
         if parsed is None:
-            parsed = self._fallback_proposal(day_key, metrics, snap_count, "no LLM provider")
+            parsed = self._fallback_proposal(
+                day_key, metrics, snap_count, "no LLM provider", soul_snapshot
+            )
 
         seq = sum(1 for p in self._proposals if p.date_key == day_key) + 1
         prop_id = f"{day_key}_{seq:02d}"
@@ -422,7 +633,9 @@ class EvolutionEngine:
             created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
             date_key=day_key,
             category=parsed.category,
+            target_scope=parsed.target_scope,
             title=parsed.title,
+            inspired_by=parsed.inspired_by,
             observations=parsed.observations,
             expected_impact=parsed.expected_impact,
             agy_prompt=parsed.agy_prompt,
@@ -457,7 +670,9 @@ class EvolutionEngine:
             created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
             date_key=day_key,
             category=output.category,
+            target_scope=output.target_scope,
             title=output.title,
+            inspired_by=output.inspired_by,
             observations=output.observations,
             expected_impact=output.expected_impact,
             agy_prompt=output.agy_prompt,

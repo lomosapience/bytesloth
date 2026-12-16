@@ -144,3 +144,88 @@ def test_sloth_age_and_celebration_origin_year(tmp_path: Path) -> None:
     assert ctx_yr1 is not None
     assert "turning 1 year old" in ctx_yr1.summary
 
+
+def test_experience_driven_evolution_metrics_streaks_transitions_and_soul(tmp_path: Path) -> None:
+    import asyncio
+    from app.core.brain import BehaviorLogStore
+    from app.core.evolution import EvolutionEngine, compute_daily_metrics
+    from app.core.soul import SoulEngine
+    from app.models import BehaviorSnapshot, BehaviorTransition, HistoryEntry
+
+    settings = Settings(gemini_api_key="", data_dir=str(tmp_path / "data"))
+    log = BehaviorLogStore(settings.data_path / "behavior_log.jsonl")
+    soul = SoulEngine(settings.data_path / "soul")
+    soul.add_memory("Celebrated Barca 3-0 victory with cold beer.", category="sports")
+
+    day = "2026-12-16"
+    # Record a repetitive fika -> low_battery streak (chronological)
+    sequence = [
+        ("swedish_fika", "fika_eating", 15, "Eating kanelbulle #1."),
+        ("swedish_fika", "low_battery", 16, "Dark at 3pm."),
+        ("swedish_fika", "low_battery", 17, "Still dark."),
+        ("swedish_fika", "low_battery", 18, "Battery low."),
+        ("swedish_fika", "fika_eating", 15, "Eating kanelbulle #2."),
+        ("swedish_fika", "low_battery", 16, "Dark again."),
+    ]
+    for idx, (pid, em, hr, cap) in enumerate(sequence):
+        log.record(
+            HistoryEntry(
+                timestamp=f"{day}T{hr:02d}:{idx:02d}:00+00:00",
+                created_at=f"{day}T{hr:02d}:{idx:02d}:00+00:00",
+                trigger="scheduled",
+                source="scheduled",
+                transition=BehaviorTransition(
+                    to=BehaviorSnapshot(plugin_id=pid, emotion=em, caption=cap)
+                ),
+                reason="test",
+                plugin_id=pid,
+                emotion=em,
+                caption=cap,
+                used_llm=True,
+                context_snapshot={"hour": hr},
+            )
+        )
+
+    plugins_info = [
+        {
+            "id": "swedish_fika",
+            "priority": 45,
+            "enabled": True,
+            "sprites": {"fika_eating": "", "low_battery": "", "candle_hygge": ""},
+        },
+        {
+            "id": "core_hoodie",
+            "priority": 10,
+            "enabled": True,
+            "sprites": {"coding": "", "coffee": ""},
+        },
+    ]
+
+    entries = log.get_recent_entries(limit=200)
+    metrics = compute_daily_metrics(entries, day, installed_plugins=plugins_info)
+    assert metrics["dominant_plugin"] == "swedish_fika"
+    assert metrics["dominant_plugin_pct"] == 100
+    assert metrics["longest_same_emotion"] == "swedish_fika/low_battery"
+    assert metrics["longest_same_emotion_streak"] == 3
+    assert metrics["boredom_score"] > 50
+    assert metrics["top_transitions"][0]["from"] == "swedish_fika/fika_eating"
+    assert metrics["top_transitions"][0]["to"] == "swedish_fika/low_battery"
+    assert metrics["top_transitions"][0]["count"] == 2
+    assert "core_hoodie/coding" in metrics["unused_sprites"]
+    assert "swedish_fika/candle_hygge" in metrics["unused_sprites"]
+
+    # Offline fallback proposal incorporates soul memory + dominance + streak in inspired_by
+    evo = EvolutionEngine(settings, log, soul=soul)
+    prop = asyncio.run(
+        evo.generate_proposal(
+            installed_plugins=plugins_info,
+            now_local=datetime(2026, 12, 16, 23, 0, tzinfo=TZ),
+        )
+    )
+    assert prop.category == "new_behavior"
+    assert prop.target_scope == "registry"
+    assert len(prop.inspired_by) >= 2
+    assert any("Barca" in s for s in prop.inspired_by)
+    assert (settings.data_path / "proposals" / f"{prop.id}.md").exists()
+
+

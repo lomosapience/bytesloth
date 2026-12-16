@@ -1574,12 +1574,19 @@
     const topPlugins = Object.entries(m.top_plugins || {})
       .map(([k, v]) => `${k}(${v})`)
       .join(", ") || "None yet";
+    const topTrans = (m.top_transitions || [])[0];
+    const topTransStr = topTrans
+      ? `${topTrans.from} -> ${topTrans.to} (${topTrans.count}x)`
+      : "Gathering...";
 
     evolutionMetrics.innerHTML = `
       <span><strong>Schedule:</strong> Daily at ${String(evo.scheduled_hour ?? 23).padStart(2, "0")}:00</span>
-      <span><strong>Transitions Today:</strong> ${escapeHtml(m.total_transitions ?? 0)}</span>
-      <span><strong>Caption Diversity:</strong> ${Math.round((m.caption_diversity_ratio ?? 1) * 100)}%</span>
+      <span><strong>Transitions:</strong> ${escapeHtml(m.total_transitions ?? 0)}</span>
+      <span><strong>Boredom:</strong> ${escapeHtml(m.boredom_score ?? 0)}/100</span>
+      <span><strong>Max Streak:</strong> ${escapeHtml(m.longest_same_emotion_streak ?? 0)}x</span>
+      <span><strong>Memories Fed:</strong> ${escapeHtml(evo.memories_fed ?? 0)}</span>
       <span><strong>Snapshots:</strong> ${escapeHtml(evo.snapshots_today ?? 0)} / ${escapeHtml(evo.max_snapshots_per_day ?? 4)}</span>
+      <span><strong>Top Loop:</strong> ${escapeHtml(topTransStr)}</span>
       <span><strong>Top Plugins:</strong> ${escapeHtml(topPlugins)}</span>
     `;
 
@@ -1617,6 +1624,16 @@
             : p.status === "dismissed"
             ? '<span class="tag">DISMISSED</span>'
             : '<span class="tag tag-frame">PENDING</span>';
+        const scopeTag =
+          p.target_scope === "local"
+            ? '<span class="tag tag-warn">LOCAL</span>'
+            : '<span class="tag">REGISTRY</span>';
+        const inspiredList = p.inspired_by || [];
+        const inspiredHtml = inspiredList.length
+          ? `<div class="proposal-inspired"><span class="muted">Inspired by:</span> ${inspiredList
+              .map((s) => `<span class="tag">${escapeHtml(s)}</span>`)
+              .join("")}</div>`
+          : "";
 
         const actionsHtml = `
           <div class="plugin-actions">
@@ -1643,6 +1660,7 @@
                   <div class="plugin-title-row">
                     <h3>${escapeHtml(p.title)}</h3>
                     <span class="tag">${escapeHtml(p.category)}</span>
+                    ${scopeTag}
                     ${statusTag}
                     <span class="tag">${escapeHtml(p.date_key || "")}</span>
                   </div>
@@ -1652,6 +1670,7 @@
                     <p class="plugin-desc">${escapeHtml(p.expected_impact)}</p>
                     ${actionsHtml}
                   </div>
+                  ${inspiredHtml}
                   <ul class="proposal-obs">${obsHtml}</ul>
                   <pre class="proposal-prompt" id="prompt-${escapeHtml(p.id)}">${escapeHtml(p.agy_prompt)}</pre>
                   <span class="setting-help">Saved prompt file: ${escapeHtml(p.prompt_file || "")}</span>
@@ -1668,6 +1687,7 @@
                 <div class="plugin-title-row">
                   <h3>${escapeHtml(p.title)}</h3>
                   <span class="tag">${escapeHtml(p.category)}</span>
+                  ${scopeTag}
                   ${statusTag}
                   <span class="tag">${escapeHtml(p.model || "local")}</span>
                 </div>
@@ -1675,6 +1695,7 @@
               </div>
               ${actionsHtml}
             </div>
+            ${inspiredHtml}
             <ul class="proposal-obs">${obsHtml}</ul>
             <pre class="proposal-prompt" id="prompt-${escapeHtml(p.id)}">${escapeHtml(p.agy_prompt)}</pre>
             <span class="setting-help">Saved prompt file: ${escapeHtml(p.prompt_file || "")}</span>

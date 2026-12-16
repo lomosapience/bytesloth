@@ -65,7 +65,7 @@ class ByteSlothService:
         self.display = display or create_display_driver(settings)
         self.history = history or BehaviorLogStore(settings.data_path / "behavior_log.jsonl")
         self.evolution = EvolutionEngine(
-            settings, self.history, model_router=self.model_router
+            settings, self.history, model_router=self.model_router, soul=self.soul
         )
 
         self._lock = asyncio.Lock()
@@ -416,14 +416,20 @@ class ByteSlothService:
     def get_evolution_payload(self) -> dict[str, Any]:
         now_local = datetime.now(self.plugin_manager._tz)
         day_key = now_local.date().isoformat()
-        entries = self.history.get_recent_entries(limit=60)
-        metrics = compute_daily_metrics(entries, day_key)
+        entries = self.history.get_recent_entries(limit=200)
+        active_pid = self._current_frame.plugin_id if self._current_frame else None
+        plugins_info = [
+            self.plugin_manager.serialize_plugin(lp, active_plugin_id=active_pid)
+            for lp in self.plugin_manager.list_plugins()
+        ]
+        metrics = compute_daily_metrics(entries, day_key, installed_plugins=plugins_info)
         snapshots = self.evolution.sampler.list_day_snapshots(day_key)
         return {
             "enabled": self.settings.evolution_enabled,
             "scheduled_hour": self.settings.evolution_hour,
             "last_evolution_date": self.runtime_store.state.last_evolution_date,
             "today_metrics": metrics,
+            "memories_fed": len(self.soul.memories),
             "snapshots_today": len(snapshots),
             "max_snapshots_per_day": self.evolution.sampler.max_per_day,
             "proposals": [p.model_dump() for p in self.evolution.list_proposals(limit=20)],
