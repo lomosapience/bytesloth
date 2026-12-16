@@ -104,6 +104,7 @@
   let animPollTimer = null;
   const openSettingsPlugins = new Set();
   const openGuidePlugins = new Set();
+  const openResolvedProposals = new Set();
   const lastEventAiResult = {};
 
   function showToast(message) {
@@ -251,6 +252,7 @@
   }
 
   function switchTab(tabName) {
+    const prevTab = activeTabName;
     activeTabName = tabName;
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       const active = btn.dataset.tab === tabName;
@@ -260,6 +262,13 @@
     document.querySelectorAll(".tab-panel").forEach((panel) => {
       panel.classList.toggle("active", panel.id === `tab-${tabName}`);
     });
+    // Ensure applied/dismissed proposals start collapsed whenever the user visits Evolution
+    if (tabName === "evolution" && prevTab !== "evolution") {
+      openResolvedProposals.clear();
+      proposalsList?.querySelectorAll("details.proposal-collapsed").forEach((det) => {
+        det.open = false;
+      });
+    }
   }
 
   document.querySelectorAll(".tab-btn").forEach((btn) => {
@@ -1560,7 +1569,7 @@
     const m = evo.today_metrics || {};
     const proposals = evo.proposals || [];
     const pendingCount = proposals.filter((p) => p.status === "pending").length;
-    proposalCountBadge.textContent = String(pendingCount || proposals.length);
+    proposalCountBadge.textContent = String(pendingCount);
 
     const topPlugins = Object.entries(m.top_plugins || {})
       .map(([k, v]) => `${k}(${v})`)
@@ -1589,17 +1598,69 @@
       return;
     }
 
-    proposalsList.innerHTML = proposals
+    // Show pending proposals first (expanded), then applied/dismissed proposals collapsed by default
+    const sortedProposals = [...proposals].sort((a, b) => {
+      const aPending = a.status === "pending" ? 0 : 1;
+      const bPending = b.status === "pending" ? 0 : 1;
+      return aPending - bPending;
+    });
+
+    proposalsList.innerHTML = sortedProposals
       .map((p) => {
         const obsHtml = (p.observations || [])
           .map((o) => `<li>${escapeHtml(o)}</li>`)
           .join("");
+        const isResolved = p.status === "applied" || p.status === "dismissed";
         const statusTag =
           p.status === "applied"
             ? '<span class="tag tag-active">APPLIED</span>'
             : p.status === "dismissed"
             ? '<span class="tag">DISMISSED</span>'
             : '<span class="tag tag-frame">PENDING</span>';
+
+        const actionsHtml = `
+          <div class="plugin-actions">
+            <button class="btn btn-primary btn-sm btn-copy-agy" data-id="${escapeHtml(p.id)}">Copy agy Prompt</button>
+            ${
+              p.status !== "applied"
+                ? `<button class="btn btn-secondary btn-sm btn-mark-prop" data-id="${escapeHtml(p.id)}" data-status="applied">Mark Applied</button>`
+                : ""
+            }
+            ${
+              p.status !== "dismissed"
+                ? `<button class="btn btn-ghost btn-sm btn-mark-prop" data-id="${escapeHtml(p.id)}" data-status="dismissed">Dismiss</button>`
+                : ""
+            }
+          </div>
+        `;
+
+        if (isResolved) {
+          const isOpen = openResolvedProposals.has(p.id);
+          return `
+            <article class="plugin-card proposal-resolved">
+              <details class="proposal-collapsed" data-proposal-id="${escapeHtml(p.id)}" ${isOpen ? "open" : ""}>
+                <summary class="proposal-summary-row">
+                  <div class="plugin-title-row">
+                    <h3>${escapeHtml(p.title)}</h3>
+                    <span class="tag">${escapeHtml(p.category)}</span>
+                    ${statusTag}
+                    <span class="tag">${escapeHtml(p.date_key || "")}</span>
+                  </div>
+                </summary>
+                <div class="proposal-collapsed-body">
+                  <div class="plugin-card-top">
+                    <p class="plugin-desc">${escapeHtml(p.expected_impact)}</p>
+                    ${actionsHtml}
+                  </div>
+                  <ul class="proposal-obs">${obsHtml}</ul>
+                  <pre class="proposal-prompt" id="prompt-${escapeHtml(p.id)}">${escapeHtml(p.agy_prompt)}</pre>
+                  <span class="setting-help">Saved prompt file: ${escapeHtml(p.prompt_file || "")}</span>
+                </div>
+              </details>
+            </article>
+          `;
+        }
+
         return `
           <article class="plugin-card">
             <div class="plugin-card-top">
@@ -1612,11 +1673,7 @@
                 </div>
                 <p class="plugin-desc">${escapeHtml(p.expected_impact)}</p>
               </div>
-              <div class="plugin-actions">
-                <button class="btn btn-primary btn-sm btn-copy-agy" data-id="${escapeHtml(p.id)}">Copy agy Prompt</button>
-                <button class="btn btn-secondary btn-sm btn-mark-prop" data-id="${escapeHtml(p.id)}" data-status="applied">Mark Applied</button>
-                <button class="btn btn-ghost btn-sm btn-mark-prop" data-id="${escapeHtml(p.id)}" data-status="dismissed">Dismiss</button>
-              </div>
+              ${actionsHtml}
             </div>
             <ul class="proposal-obs">${obsHtml}</ul>
             <pre class="proposal-prompt" id="prompt-${escapeHtml(p.id)}">${escapeHtml(p.agy_prompt)}</pre>
@@ -1625,6 +1682,15 @@
         `;
       })
       .join("");
+
+    proposalsList.querySelectorAll("details.proposal-collapsed").forEach((det) => {
+      det.addEventListener("toggle", () => {
+        const pid = det.dataset.proposalId;
+        if (!pid) return;
+        if (det.open) openResolvedProposals.add(pid);
+        else openResolvedProposals.delete(pid);
+      });
+    });
 
     proposalsList.querySelectorAll(".btn-copy-agy").forEach((btn) => {
       btn.addEventListener("click", async () => {

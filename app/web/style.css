@@ -747,6 +747,40 @@ textarea:focus {
   color: var(--muted);
 }
 
+.proposal-resolved {
+  opacity: 0.82;
+}
+
+.proposal-collapsed > summary.proposal-summary-row {
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  user-select: none;
+}
+
+.proposal-collapsed > summary.proposal-summary-row::-webkit-details-marker {
+  display: none;
+}
+
+.proposal-collapsed > summary.proposal-summary-row::before {
+  content: "\25B6";
+  font-size: 0.68rem;
+  color: var(--muted);
+  transition: transform 0.15s ease;
+}
+
+.proposal-collapsed[open] > summary.proposal-summary-row::before {
+  transform: rotate(90deg);
+}
+
+.proposal-collapsed-body {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
 .history-details {
   margin-top: 6px;
   font-size: 0.76rem;
