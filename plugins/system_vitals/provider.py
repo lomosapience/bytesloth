@@ -150,10 +150,16 @@ async def check_tcp_connectivity(host: str, port: int, timeout: float = 2.0) -> 
         return False
 
 
-def evaluate_vitals(snap: VitalsSnapshot, settings: dict[str, Any]) -> PluginContext:
-    """Pure evaluation of hardware vitals into ambient telemetry or autonomous critical alert."""
+def evaluate_vitals(
+    snap: VitalsSnapshot,
+    settings: dict[str, Any],
+    now: datetime | None = None,
+) -> PluginContext:
+    """Pure evaluation of hardware vitals into ambient telemetry, warnings, periodic check-in, or critical alert."""
     temp_crit = float(settings.get("temp_crit_c", 78))
+    temp_warn = float(settings.get("temp_warn_c", 65))
     mem_crit = float(settings.get("mem_crit_pct", 88))
+    mem_warn = float(settings.get("mem_warn_pct", 75))
     cpu_crit = float(settings.get("cpu_crit_pct", 92))
     disk_crit = float(settings.get("disk_crit_pct", 92))
     check_net = bool(settings.get("check_connectivity", True))
@@ -161,6 +167,7 @@ def evaluate_vitals(snap: VitalsSnapshot, settings: dict[str, Any]) -> PluginCon
     ambient: dict[str, Any] = {
         "cpu_temp_c": snap.cpu_temp_c,
         "mem_pct": snap.mem_pct,
+        "ram_pct": snap.mem_pct,
         "mem_free_mb": snap.mem_free_mb,
         "cpu_pct": snap.cpu_pct,
         "disk_pct": snap.disk_pct,
@@ -241,6 +248,47 @@ def evaluate_vitals(snap: VitalsSnapshot, settings: dict[str, Any]) -> PluginCon
         )
 
     if not issues:
+        # Early non-critical warnings (warm CPU or elevated RAM) before critical guard trips
+        if snap.cpu_temp_c is not None and snap.cpu_temp_c >= temp_warn:
+            t_str = f"{snap.cpu_temp_c:.0f}C"
+            return PluginContext(
+                badge=f"WARM {t_str}"[:12],
+                summary=f"Raspberry Pi CPU is running warm ({t_str}).",
+                details=(
+                    f"CPU temp is {t_str} (warn threshold {temp_warn:.0f}C, critical {temp_crit:.0f}C). "
+                    "MUST choose emotion='overheat'. Give a lighthearted heads-up to keep airflow clear."
+                ),
+                preferred_emotion="overheat",
+                info_line=f"CPU {t_str} | RAM {snap.mem_pct:.0f}%" if snap.mem_pct is not None else f"CPU {t_str}",
+                fallback_captions=[f"CPU warming up ({t_str}). Cracking open a virtual window."],
+                triggers_costume=True,
+                ambient_data=ambient,
+                event_signature=f"vitals:warn:overheat:{int(snap.cpu_temp_c)}",
+                live_poll_seconds=30,
+                autonomous=False,
+                override_sleep=False,
+            )
+
+        if snap.mem_pct is not None and snap.mem_pct >= mem_warn:
+            free_note = f" ({snap.mem_free_mb}MB free)" if snap.mem_free_mb is not None else ""
+            return PluginContext(
+                badge=f"RAM {snap.mem_pct:.0f}%"[:12],
+                summary=f"Memory pressure elevated ({snap.mem_pct:.0f}% used{free_note}).",
+                details=(
+                    f"RAM usage is {snap.mem_pct:.0f}%{free_note} (warn {mem_warn:.0f}%, crit {mem_crit:.0f}%). "
+                    "MUST choose emotion='low_memory'. Remind user gently about Pi Zero 2 W's 512MB RAM."
+                ),
+                preferred_emotion="low_memory",
+                info_line=f"RAM {snap.mem_pct:.0f}%{free_note}"[:22],
+                fallback_captions=[f"RAM getting cozy ({snap.mem_pct:.0f}% used). Watching every megabyte."],
+                triggers_costume=True,
+                ambient_data=ambient,
+                event_signature=f"vitals:warn:low_memory:{int(snap.mem_pct // 5) * 5}",
+                live_poll_seconds=30,
+                autonomous=False,
+                override_sleep=False,
+            )
+
         parts: list[str] = []
         if snap.cpu_temp_c is not None:
             parts.append(f"CPU {snap.cpu_temp_c:.0f}C")
@@ -251,6 +299,42 @@ def evaluate_vitals(snap: VitalsSnapshot, settings: dict[str, Any]) -> PluginCon
         if snap.disk_pct is not None:
             parts.append(f"Disk {snap.disk_pct:.0f}%")
         parts.append("Online" if snap.online else "Offline")
+
+        # Brief daytime periodic vitals check-in (e.g., 10:00 and 16:00 for 15 minutes)
+        if (
+            now is not None
+            and bool(settings.get("periodic_check_enabled", True))
+            and 9 <= now.hour <= 20
+            and now.minute < 15
+        ):
+            step_h = max(2, min(12, int(settings.get("periodic_check_hours", 6))))
+            if (now.hour - 10) % step_h == 0:
+                # Pick the sprite matching whichever metric is currently closest to its threshold
+                ratios = [
+                    ("overheat", (snap.cpu_temp_c or 0.0) / max(1.0, temp_crit)),
+                    ("low_memory", (snap.mem_pct or 0.0) / max(1.0, mem_crit)),
+                    ("cpu_overload", (snap.cpu_pct or 0.0) / max(1.0, cpu_crit)),
+                ]
+                check_emotion = max(ratios, key=lambda r: r[1])[0]
+                summary_line = ", ".join(parts)
+                return PluginContext(
+                    badge="VITALS OK",
+                    summary=f"Scheduled hardware self-check: {summary_line}.",
+                    details=(
+                        f"Routine Pi Zero 2 W vitals check: {summary_line}. All metrics healthy. "
+                        f"MUST choose emotion='{check_emotion}'. Report the healthy diagnostic cheerfully."
+                    ),
+                    preferred_emotion=check_emotion,
+                    info_line=summary_line[:22],
+                    fallback_captions=[f"Vitals check OK: {summary_line[:48]}."],
+                    triggers_costume=True,
+                    ambient_data=ambient,
+                    event_signature=f"vitals:checkin:{now.strftime('%Y-%m-%d-%H')}",
+                    live_poll_seconds=30,
+                    autonomous=False,
+                    override_sleep=False,
+                )
+
         return PluginContext(
             badge="VITALS OK",
             summary=f"System vitals healthy ({', '.join(parts)}).",
@@ -262,13 +346,19 @@ def evaluate_vitals(snap: VitalsSnapshot, settings: dict[str, Any]) -> PluginCon
 
     primary_code, emotion, badge, caption, override_sleep = issues[0]
     all_codes = "+".join(i[0] for i in issues)
-    details = "; ".join(i[3] for i in issues)
+    details = f"{'; '.join(i[3] for i in issues)} MUST choose emotion='{emotion}'."
+    info_parts = []
+    if snap.cpu_temp_c is not None:
+        info_parts.append(f"CPU {snap.cpu_temp_c:.0f}C")
+    if snap.mem_pct is not None:
+        info_parts.append(f"RAM {snap.mem_pct:.0f}%")
 
     return PluginContext(
         badge=badge[:12],
         summary=f"CRITICAL SYSTEM CONDITION: {all_codes}!",
         details=details,
         preferred_emotion=emotion,
+        info_line=" | ".join(info_parts)[:22],
         fallback_captions=[caption],
         triggers_costume=True,
         ambient_data=ambient,
@@ -342,7 +432,7 @@ class Plugin(BasePlugin):
             thermal_throttled=thermal_throttled,
             battery_pct=battery_pct,
         )
-        return evaluate_vitals(snap, settings)
+        return evaluate_vitals(snap, settings, now=now)
 
     def get_preview_scenarios(self) -> list[Scenario]:
         return [

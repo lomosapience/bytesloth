@@ -1,7 +1,7 @@
 id: system_vitals
 name: System Vitals & Autonomous Guard
-version: "1.0.0"
-description: Monitors CPU temperature, memory usage, CPU load, disk space, Pi under-voltage, and internet connectivity. Operates autonomously offline during critical alerts.
+version: "1.1.0"
+description: Monitors CPU temperature, memory usage, CPU load, disk space, Pi under-voltage, and internet connectivity. Supports critical autonomous guards, early warmth/RAM warnings, and periodic daytime vitals check-ins.
 enabled: true
 priority: 100
 ttl_seconds: 30
@@ -21,11 +21,21 @@ settings:
     type: number
     default: 78
     description: Triggers autonomous overheat alert when CPU thermal sensor reaches or exceeds this temperature.
+  - key: temp_warn_c
+    label: Warm CPU Warning Temperature (C)
+    type: number
+    default: 65
+    description: Shows an early warm-CPU check-in with the overheat sprite before critical throttling occurs.
   - key: mem_crit_pct
     label: Critical Memory Usage (%)
     type: number
     default: 88
     description: Triggers autonomous low-memory alert when RAM usage reaches or exceeds this percentage.
+  - key: mem_warn_pct
+    label: Elevated Memory Warning (%)
+    type: number
+    default: 75
+    description: Shows an early low-memory heads-up before RAM hits critical threshold.
   - key: cpu_crit_pct
     label: Critical CPU Utilization (%)
     type: number
@@ -56,3 +66,13 @@ settings:
     type: number
     default: 2.0
     description: Maximum wait time for the connectivity probe before declaring offline mode.
+  - key: periodic_check_enabled
+    label: Periodic Daytime Vitals Check-In
+    type: boolean
+    default: true
+    description: Shows a brief 15-minute self-diagnostic check-in during daytime hours so you can see Pi vitals even when healthy.
+  - key: periodic_check_hours
+    label: Periodic Check Interval (hours)
+    type: number
+    default: 6
+    description: Hours between brief daytime vitals check-ins (e.g. 6 = 10:00 and 16:00).

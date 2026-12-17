@@ -1,7 +1,7 @@
 id: celebrations
 name: Birthdays & Special Dates
-version: "1.1.0"
-description: Generic birthdays, anniversaries, and custom recurring dates managed from the Admin Dashboard with AI face suggestions and winter holiday mode.
+version: "1.2.0"
+description: Generic birthdays, anniversaries, and custom recurring dates managed from the Admin Dashboard with automatic morning party / afternoon cake transitions, 1-day countdown teasers, and winter holiday mode.
 enabled: true
 priority: 98
 ttl_seconds: 900
@@ -25,3 +25,8 @@ settings:
     type: boolean
     default: true
     description: Switches to festive Santa sloth during winter holidays and New Year.
+  - key: enable_eve_countdown
+    label: Enable 1-Day Eve Countdown Teaser
+    type: boolean
+    default: true
+    description: Shows a friendly reminder the day before a configured birthday or VIP anniversary (09:00-11:59 and 18:00-20:59).
