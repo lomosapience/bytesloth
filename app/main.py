@@ -220,6 +220,21 @@ def create_app(
 
     # ---- Plugin Manager & Local Hub Registry ----
 
+    @app.get("/api/sprites")
+    async def list_shared_sprites(
+        plugin: str | None = None,
+        mood: str | None = None,
+        tag: str | None = None,
+    ) -> dict[str, Any]:
+        svc: ByteSlothService = app.state.service
+        entries = svc.plugin_manager.sprite_registry.list_sprites(
+            plugin=plugin, mood=mood, tag=tag
+        )
+        return {
+            "count": len(entries),
+            "sprites": [e.to_dict() for e in entries],
+        }
+
     @app.get("/api/plugins")
     async def list_plugins() -> dict[str, Any]:
         svc: ByteSlothService = app.state.service

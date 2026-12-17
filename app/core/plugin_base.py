@@ -150,6 +150,7 @@ class PluginRuntime:
     capture_state_snapshot: Callable[[], dict[str, Any]]
     push_frame: Callable[..., Awaitable[dict[str, Any]]]
     get_enabled_plugin_ids: Callable[[], list[str]]
+    sprite_registry: Any = None
 
 
 class BasePlugin(ABC):
