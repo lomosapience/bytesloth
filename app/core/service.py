@@ -81,6 +81,7 @@ class ByteSlothService:
             get_enabled_plugin_ids=lambda: [
                 lp.manifest.id for lp in self.plugin_manager.list_plugins() if lp.enabled
             ],
+            sprite_registry=self.plugin_manager.sprite_registry,
         )
         self._attach_plugin_runtimes()
 
@@ -1635,7 +1636,19 @@ class ByteSlothService:
     ) -> dict[str, Any]:
         """Generic hook allowing any plugin to push an immediate frame onto the 250x122 e-ink screen."""
         lp = self.plugin_manager.get_plugin(plugin_id)
-        safe_emotion = emotion if emotion in lp.manifest.sprites else next(iter(lp.manifest.sprites))
+        resolved_entry = self.plugin_manager.sprite_registry.resolve(
+            plugin_id, emotion, allow_cross_plugin=True
+        )
+        if resolved_entry is not None:
+            safe_emotion = (
+                resolved_entry.sprite_id
+                if resolved_entry.namespace == plugin_id
+                else resolved_entry.qualified_id
+            )
+        else:
+            safe_emotion = (
+                emotion if emotion in lp.manifest.sprites else next(iter(lp.manifest.sprites))
+            )
         clean_caption = sanitize_caption(caption, max_length=70)
         clean_badge = sanitize_caption(badge or lp.manifest.id.upper(), max_length=12).upper()
         clean_info = sanitize_caption(info_line, max_length=22) if info_line else ""

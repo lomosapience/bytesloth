@@ -1,0 +1,212 @@
+"""Tests for the shared, plugin-aware SpriteRegistry (auto-discovery, manifests, cross-plugin reuse, API)."""
+
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from app.config import Settings
+from app.core.plugin_base import PluginContext
+from app.core.plugin_manager import PluginManager, ResolvedContext
+from app.core.renderer import FrameRenderer
+from app.core.service import ByteSlothService
+from app.core.sprite_registry import SpriteRegistry
+from app.main import create_app
+from app.models import ActiveFrameState
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _write_1bit_png(path: Path, *, fill: int = 0) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    img = Image.new("1", (100, 102), 1)
+    if fill == 0:
+        # Draw a crisp black square marker so we can verify pixels rendered cleanly
+        for y in range(20, 80):
+            for x in range(20, 80):
+                img.putpixel((x, y), 0)
+    img.save(path, format="PNG")
+
+
+def test_sprite_registry_discovers_assets_core_packs_and_manifests(tmp_path: Path) -> None:
+    assets_dir = tmp_path / "assets" / "sprites"
+
+    # 1. Shared core sprites (`assets/sprites/core/`) with `sprites.yaml`
+    core_dir = assets_dir / "core"
+    _write_1bit_png(core_dir / "idle_coffee.png")
+    _write_1bit_png(core_dir / "shield_up.png")
+    (core_dir / "sprites.yaml").write_text(
+        """
+idle_coffee:
+  file: "idle_coffee.png"
+  moods: ["chill", "cozy"]
+  tags: ["coffee", "hoodie"]
+  description: "Base sloth holding coffee mug."
+shield_up:
+  file: "shield_up.png"
+  moods: ["alert", "defensive"]
+  tags: ["security", "shield"]
+evil_traversal:
+  file: "../../etc/passwd"
+  moods: ["bad"]
+""",
+        encoding="utf-8",
+    )
+
+    # 2. Migrated/shared pack (`assets/sprites/tarantino/`) with `sprites.json`
+    qt_dir = assets_dir / "tarantino"
+    _write_1bit_png(qt_dir / "pulp_fiction.png")
+    (qt_dir / "sprites.json").write_text(
+        json.dumps(
+            {
+                "pulp_fiction": {
+                    "file": "pulp_fiction.png",
+                    "moods": ["cool", "smug"],
+                    "tags": ["tarantino", "suit", "briefcase"],
+                    "description": "Vincent Vega sloth with dark shades.",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    reg = SpriteRegistry(assets_sprites_dir=assets_dir)
+    count = reg.rebuild(plugins=[])
+    assert count == 3  # evil_traversal safely rejected!
+    assert reg.get("core", "evil_traversal") is None
+
+    # Lookup by qualified ID, mood, and tags
+    pf = reg.get_qualified("tarantino:pulp_fiction")
+    assert pf is not None
+    assert pf.source == "assets_pack"
+    assert "cool" in pf.moods
+    assert "briefcase" in pf.tags
+
+    assert [e.qualified_id for e in reg.find_by_mood("cool")] == ["tarantino:pulp_fiction"]
+    assert [e.qualified_id for e in reg.find_by_tags(["tarantino", "suit"], match_all=True)] == [
+        "tarantino:pulp_fiction"
+    ]
+    assert [e.qualified_id for e in reg.find_by_mood("cozy")] == ["core:idle_coffee"]
+
+    # Cross-plugin resolution works by qualified ref, unqualified ID, and mood alias
+    assert reg.resolve("any_plugin", "tarantino:pulp_fiction").qualified_id == "tarantino:pulp_fiction"
+    assert reg.resolve("any_plugin", "idle_coffee").qualified_id == "core:idle_coffee"
+    assert reg.resolve("any_plugin", "defensive").qualified_id == "core:shield_up"
+
+
+def test_plugin_manager_shared_pool_cross_plugin_render_hot_reload_and_api(tmp_path: Path) -> None:
+    plugins_dir = tmp_path / "plugins"
+    shutil.copytree(PROJECT_ROOT / "plugins", plugins_dir)
+
+    # Add a shared `assets/sprites/tarantino/` sprite pack alongside plugins
+    qt_dir = tmp_path / "assets" / "sprites" / "tarantino"
+    _write_1bit_png(qt_dir / "pulp_fiction.png")
+    (qt_dir / "sprites.yaml").write_text(
+        """
+pulp_fiction:
+  file: "pulp_fiction.png"
+  moods: ["cool", "cinema"]
+  tags: ["tarantino", "suit", "briefcase"]
+""",
+        encoding="utf-8",
+    )
+
+    settings = Settings(
+        display_backend="mock",
+        gemini_api_key="",
+        plugins_dir=str(plugins_dir),
+        data_dir=str(tmp_path / "data"),
+        hub_registry_dir=str(PROJECT_ROOT / "hub_registry"),
+    )
+    pm = PluginManager(settings)
+    pm.update_plugin("weather_outfits", enabled=False)
+    pm.update_plugin("system_vitals", new_settings={"check_connectivity": False})
+    pm.update_plugin("swedish_fika", new_settings={"enable_winter_blues": False})
+
+    # All 44 built-in plugin sprites + 1 shared tarantino sprite indexed automatically
+    assert len(pm.sprite_registry) == 45
+    assert pm.sprite_registry.get("tarantino", "pulp_fiction") is not None
+    assert pm.sprite_registry.get("core_hoodie", "smug") is not None
+
+    # Cross-plugin reuse directly through FrameRenderer (zero renderer code changes!)
+    renderer = FrameRenderer(pm)
+    ctx = ResolvedContext(
+        timestamp_iso="2026-12-18T18:00:00+01:00",
+        local_time_str="18:00",
+        local_date_str="2026-12-18",
+        day_of_week="Friday",
+        hour=18,
+        active_plugin_id="core_hoodie",
+        active_plugin_name="Core Hoodie",
+        active_context=PluginContext(badge="CINEMA", summary="Cross-plugin sprite test"),
+    )
+    img_q = renderer.render(
+        ActiveFrameState(
+            plugin_id="core_hoodie",
+            plugin_name="Core Hoodie",
+            emotion="tarantino:pulp_fiction",
+            caption="Borrowing Pulp Fiction sprite cleanly.",
+            badge="CINEMA",
+        ),
+        ctx,
+    )
+    assert img_q.size == (250, 122)
+    assert img_q.mode == "1"
+
+    # Mood-based resolution also finds the shared sprite cleanly
+    ns, sid = pm.coerce_sprite("core_hoodie", "cinema")
+    assert (ns, sid) == ("tarantino", "pulp_fiction")
+
+    # Adding a brand-new plugin sprite and hot-reloading automatically indexes it!
+    new_plugin_dir = plugins_dir / "neon_dj"
+    new_plugin_dir.mkdir()
+    (new_plugin_dir / "plugin.yaml").write_text(
+        """
+id: neon_dj
+name: Neon DJ
+version: "1.0.0"
+priority: 40
+sprites:
+  laser_jam:
+    description: "Sloth spinning neon vinyl."
+    moods: ["party", "groovy"]
+    tags: ["music", "neon"]
+""",
+        encoding="utf-8",
+    )
+    (new_plugin_dir / "provider.py").write_text(
+        """
+from app.core.plugin_base import BasePlugin
+class Plugin(BasePlugin):
+    async def fetch_context(self, now, settings):
+        return None
+""",
+        encoding="utf-8",
+    )
+    _write_1bit_png(new_plugin_dir / "sprites" / "laser_jam" / "frame_0.png")
+    pm.reload_plugins()
+
+    assert pm.sprite_registry.get("neon_dj", "laser_jam") is not None
+    assert [e.qualified_id for e in pm.sprite_registry.find_by_mood("groovy")] == ["neon_dj:laser_jam"]
+    assert [e.qualified_id for e in pm.sprite_registry.find_by_tags(["neon"])] == ["neon_dj:laser_jam"]
+
+    # GET /api/sprites exposes the shared pool with filters & PluginRuntime attaches sprite_registry
+    service = ByteSlothService(settings, plugin_manager=pm)
+    assert pm.get_plugin("core_hoodie").plugin.runtime.sprite_registry is pm.sprite_registry
+    app = create_app(settings, service=service, run_scheduler=False)
+    with TestClient(app) as client:
+        r_all = client.get("/api/sprites")
+        assert r_all.status_code == 200
+        assert r_all.json()["count"] == 46
+
+        r_mood = client.get("/api/sprites?mood=groovy")
+        assert r_mood.status_code == 200
+        assert [s["qualified_id"] for s in r_mood.json()["sprites"]] == ["neon_dj:laser_jam"]
+
+        r_tag = client.get("/api/sprites?tag=briefcase")
+        assert r_tag.status_code == 200
+        assert [s["qualified_id"] for s in r_tag.json()["sprites"]] == ["tarantino:pulp_fiction"]

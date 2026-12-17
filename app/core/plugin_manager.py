@@ -30,6 +30,7 @@ from app.core.plugin_base import (
     Scenario,
     ensure_plugin_sprites,
 )
+from app.core.sprite_registry import SpriteRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +88,7 @@ class PluginManager:
         self.plugins_dir = settings.plugins_path
         self.data_dir = settings.data_path
         self.hub_dir = settings.hub_registry_path
+        self.assets_sprites_dir = self.plugins_dir.parent / "assets" / "sprites"
         self.state_file = self.data_dir / "plugins_state.json"
 
         self._tz = ZoneInfo(settings.timezone)
@@ -95,6 +97,7 @@ class PluginManager:
 
         self._plugins: dict[str, LoadedPlugin] = {}
         self._state: dict[str, dict[str, Any]] = {}
+        self.sprite_registry = SpriteRegistry(assets_sprites_dir=self.assets_sprites_dir)
         self._load_state()
         self.reload_plugins()
 
@@ -200,6 +203,9 @@ class PluginManager:
                 logger.error("Failed to load plugin in %s: %s", child, exc)
 
         self._plugins = loaded
+        self.sprite_registry.rebuild(
+            plugins=self._plugins, assets_sprites_dir=self.assets_sprites_dir
+        )
         return list(loaded.keys())
 
     # ---- Accessors & Mutations ----
@@ -285,7 +291,11 @@ class PluginManager:
         return out
 
     def coerce_sprite(self, plugin_id: str, emotion: str) -> tuple[str, str]:
-        """Validate (plugin_id, emotion) and fall back safely to an existing plugin/sprite."""
+        """Resolve `(plugin_id, emotion)` via shared SpriteRegistry (supports cross-plugin refs & moods)."""
+        entry = self.sprite_registry.resolve(plugin_id, emotion, allow_cross_plugin=True)
+        if entry is not None:
+            return entry.namespace, entry.sprite_id
+
         if plugin_id in self._plugins:
             lp = self._plugins[plugin_id]
             if emotion in lp.manifest.sprites:
@@ -300,10 +310,13 @@ class PluginManager:
         return fallback_pid, first_em
 
     def sprite_path(self, plugin_id: str, emotion: str) -> Path:
-        pid, em = self.coerce_sprite(plugin_id, emotion)
-        return self._plugins[pid].plugin.sprite_path(em)
+        frames = self.sprite_frames(plugin_id, emotion)
+        return frames[0]
 
     def sprite_frames(self, plugin_id: str, emotion: str) -> list[Path]:
+        entry = self.sprite_registry.resolve(plugin_id, emotion, allow_cross_plugin=True)
+        if entry is not None and entry.frames:
+            return list(entry.frames)
         pid, em = self.coerce_sprite(plugin_id, emotion)
         return self._plugins[pid].plugin.sprite_frames(em)
 
