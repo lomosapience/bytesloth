@@ -1,100 +1,116 @@
-# ByteSloth v2.0 — Autonomous Soul & Priority Model Failover Edition
+# ByteSloth
 
-An extensible, plugin-driven cyber-sloth desktop companion ("tamagotchi") designed for a **Raspberry Pi Zero 2 W** with a **Waveshare 2.13" V4 e-ink display (250x122, 1-bit monochrome)**, developed and simulated locally on Apple Silicon macOS via Docker, a live MJPEG Web UI, a Priority Model Failover Chain, a persistent On-Device Living Soul Engine, and a local Plugin Hub.
+**ByteSloth** is a tiny, living AI desktop companion ("cyber-tamagotchi") built for a **Raspberry Pi Zero 2 W** and a **Waveshare 2.13" V4 e-ink display (250×122, 1-bit monochrome)**.
 
----
-
-## What's New in v2.0
-
-1. **Backward-Compatible Priority Model Router (`app/core/model_router.py`, `./data/models_chain.json`):**
-   - Ordered priority failover (`1 -> N`) across any OpenAI-compatible `/v1` server (**Ollama**, **llama.cpp**, **OpenRouter**) and **Google Gemini** (native `google-genai` or OpenAI-compatible).
-   - **Zero-Breakage Auto-Seeding:** On first startup (when `./data/models_chain.json` does not exist), automatically seeds `LLM_BASE_URL` / `LLM_MODEL` as Priority `1` (if configured) and `GEMINI_API_KEY` / `GEMINI_MODEL` as an enabled provider so existing `.env` setups work out of the box.
-   - **Fast Probe & Circuit Breaker:** Uses a `1.5s` `GET /models` reachability probe and a `5-minute` cooldown backoff so sleeping local machines never stall the refresh loop.
-   - **Built-in Final Tier (Always Active):** Seamlessly falls back to the **On-Device Autonomous Soul Engine** with zero errors or tracebacks when all external providers are unreachable or disabled.
-2. **On-Device Living Soul & Memory Engine (`app/core/soul.py`, `./data/soul/`):**
-   - Persists each container's diverging life history in `./data/soul/`:
-     - `identity.json` — evolving personality traits (`sarcasm`, `curiosity`, `caffeine_need`, `morale`, `cabin_fever` `0..100`, `days_alive`, `total_thoughts`).
-     - `core_memories.json` — long-term memories and inside jokes distilled from lived contexts.
-     - `episodic_log.jsonl` — per-thought log tagged with which `provider.name` and `model` shaped each thought.
-     - `offline_deck.json` — 20–30 LLM-pregenerated mood-tagged captions (`idle`, `night`, `weekend`, `cabin_fever_mild`, `cabin_fever_deep`) for offline survival.
-   - **Autonomous Reflection Loop:** Every 6 LLM cycles, runs a background reflection prompt on the active model to distill core memories and subtly drift trait weights automatically.
-3. **Isolation ("Cabin Fever") & Reconnection Euphoria:**
-   - Offline streaks increment `offline_minutes` and gradually escalate `cabin_fever` (`0 -> 100`), shifting idle sprites past `40` and `75` toward `low_battery`, `winter_blues`, or `sleep` with existential "trapped in localhost" remarks while local date/holiday plugins keep running.
-   - Returning online after `offline_minutes >= 30` triggers a one-time `RECONNECTED_AFTER_ISOLATION` event, forces an excited sprite (`idea`, `resolved`, or `celebrating`), refreshes external plugins, logs the survival milestone in `core_memories.json`, and resets `cabin_fever` to `0`.
-4. **Web Admin UI Upgrades (`http://localhost:8080`):**
-   - **Live Active Brain Banner** directly beneath the 3x e-ink preview (`Active Brain: <Provider> [<Model>]` or `Fallback: On-Device Autonomous Soul`).
-   - **Models / Brain Chain Tab:** Add/Edit/Delete providers, **Fetch Models** auto-discovery dropdown, Move Up (`▲`) / Move Down (`▼`) live priority reordering, Enable/Disable toggles, and **Ping / Test** latency + status badges.
-   - **Soul & Memory Tab:** Live trait bars, `Days Alive`, `core_memories.json` editor, and one-click **"Simulate Isolation (Cabin Fever)"** / **"Simulate Reconnection"** buttons.
+Instead of a static dashboard, ByteSloth is an animated pixel-art sloth who reacts to your day — checking Stockholm weather and SL transit, celebrating birthdays and holidays, tracking FC Barcelona and biathlon, spotting the ISS and Northern Lights, monitoring your homelab, and guarding your home network — while building a persistent personality and memory over time.
 
 ---
 
-## Architecture Overview
+## Key Features
 
-- **Decoupled Dual-Loop Runtime (`app/core/service.py`):**
-  - **Slow AI Brain Loop (every 15 min):** Polls enabled plugins concurrently, resolves highest priority, routes through the priority model chain with Soul context, and triggers full e-ink refresh on state changes.
-  - **Fast Animation Ticker Loop (adaptive):** Cycles 4-frame `100x102` 1-bit portrait loops (`0.33s` on `mock` Web preview; `3.5s` on `waveshare_v4` hardware via `displayPartial()`, with automatic full anti-ghosting refreshes every 60 partials).
-- **Dynamic Plugin System (`app/core/plugin_manager.py`, `./plugins/`):**
-  - Volume-mounted `./plugins/` with 10 built-in plugins (`core_hoodie`, `weather_outfits`, `fc_barcelona`, `biathlon`, `jewish_holidays`, `celebrations`, `swedish_fika`, `weekend_dj`, `homelab_ops`, `system_vitals`), TTL caching, and instant `.zip` upload/install from `./hub_registry/`.
-- **Runtime RAM Target:** `<150 MB` on Raspberry Pi Zero 2 W (512 MB RAM).
+- **Expressive 1-Bit E-Ink Animations:** Crisp `100×102` 4-frame animated pixel portraits paired with witty short captions, a compact top status bar (time, Wi-Fi, temperature, battery/power), and a live bottom info strip (contextual telemetry or Pi vitals).
+- **Living Soul & Persistent Memory:** Each ByteSloth tracks its age (`Days Alive`), evolves personality traits (`sarcasm`, `curiosity`, `caffeine_need`, `morale`, `cabin_fever`), remembers milestones across reboots in `./data/soul/`, and survives offline stretches gracefully.
+- **Modular Plugin Ecosystem:** Install, configure, and update behaviors in one click from the Admin Dashboard via the remote plugin catalog ([`lomosapience/bytesloth-plugins`](https://github.com/lomosapience/bytesloth-plugins)) — no container restarts needed.
+- **Priority AI Brain Chain + Offline Fallback:** Combine local LLMs (Ollama / llama.cpp), Google Gemini, or OpenRouter in priority order, with an always-on **On-Device Autonomous Soul** fallback when offline (plus zero-token nighttime sleep mode `00:30–07:30`).
+- **Lightweight for Pi Zero 2 W:** Runs comfortably under `150 MB` RAM in a single Docker container with crash-safe atomic JSON persistence on SD cards.
 
 ---
 
-## Local macOS Workflow
+## Building the Device (Hardware)
 
-### Run with Docker Compose (Host Ollama Ready)
-`docker-compose.yml` includes `extra_hosts: ["host.docker.internal:host-gateway"]` so ByteSloth can reach local Ollama (`http://host.docker.internal:11434/v1`) or llama.cpp running on your host machine seamlessly.
+### Bill of Materials
+| Component | Notes |
+| --- | --- |
+| **Raspberry Pi Zero 2 W** | With pre-soldered 40-pin GPIO header (recommended) |
+| **Waveshare 2.13" e-Paper HAT (V4)** | 250×122 black & white partial-refresh e-ink HAT |
+| **microSD Card (16 GB+)** | Flashed with **Raspberry Pi OS Lite (64-bit, Bookworm)** |
+| **5V USB Power Supply** | Micro-USB power adapter + cable (or PiSugar / UPS HAT) |
+| **Case / Stand** *(optional)* | 3D-printed desktop enclosure with a 2.13" display cutout |
 
+### Assembly & Host Preparation
+1. **Flash Raspberry Pi OS Lite (64-bit)** using Raspberry Pi Imager with SSH and Wi-Fi pre-configured.
+2. **Power off the Pi** and firmly seat the **Waveshare 2.13" V4 HAT** onto all 40 GPIO pins (make sure the display aligns over the board, not hanging off the wrong side).
+3. **Boot the Pi and enable SPI:**
+   ```bash
+   sudo raspi-config
+   # Interface Options -> SPI -> Yes -> Reboot
+   ```
+4. **Install Docker & Docker Compose** on the Pi (`curl -fsSL https://get.docker.com | sh && sudo usermod -aG docker $USER`).
+
+For complete OS flashing, SPI verification, and building/pushing ARM64 images from a Mac over SSH, see **[`docs/PI_DEPLOYMENT_GUIDE.md`](docs/PI_DEPLOYMENT_GUIDE.md)**.
+
+---
+
+## Installing & Running ByteSloth
+
+### Option 1 — Run on Raspberry Pi Zero 2 W (E-Ink Hardware)
 ```bash
+git clone https://github.com/lomosapience/bytesloth.git ~/bytesloth
+cd ~/bytesloth
 cp .env.example .env
-# Existing GEMINI_API_KEY in .env works immediately on startup!
-# Optionally set LLM_BASE_URL=http://host.docker.internal:11434/v1 & LLM_MODEL=qwen2.5:7b
+# Edit .env to set GEMINI_API_KEY (or leave blank to configure local Ollama/models in the Web UI)
 
+docker compose -f docker-compose.pi.yml up -d
+```
+Wait ~15 seconds for startup, then open **`http://<your-pi-ip>:8080`** in a browser.
+
+### Option 2 — Try Locally on macOS / Linux (Web Simulator)
+You can develop, test plugins, and preview the exact 1-bit `250×122` e-ink screen on your laptop without any hardware:
+```bash
+git clone https://github.com/lomosapience/bytesloth.git
+cd bytesloth
+cp .env.example .env
 docker compose up --build
 ```
-Open **[http://localhost:8080](http://localhost:8080)**.
+Open **[http://localhost:8080](http://localhost:8080)**.  
+*(Local Ollama on your host is reachable from Docker at `http://host.docker.internal:11434/v1`.)*
+
+### Persistence & Reboots
+All runtime state, Soul memories, installed plugins, schedules, and settings are stored in bind-mounted folders (`./data/` and `./plugins/`), so your Sloth remembers everything across reboots and container updates.
 
 ---
 
-## Key v2.0 HTTP API Endpoints
+## Managing ByteSloth (Web Admin Dashboard)
 
-- **GitHub Plugin Registry (`lomosapience/bytesloth-plugins`):**
-  - `GET /api/registry` — inspect configured registry sources (`./data/config/registry_sources.json`) and cached remote catalog
-  - `POST /api/registry/check` — fetch live `registry.json` from GitHub and detect SemVer updates
-  - `POST /api/registry/install/{plugin_id}` — download `.zip`, verify SHA-256 checksum, extract, and hot-reload without restarting
-- **Model Priority Chain:**
-  - `GET /api/models` — list ordered chain, live health, and active brain info
-  - `POST /api/models` — add a new OpenAI-compatible or Gemini provider
-  - `PATCH /api/models/{provider_id}` — edit URL, model, API key, timeout, or toggle enabled
-  - `DELETE /api/models/{provider_id}` — remove a provider
-  - `POST /api/models/{provider_id}/move` — reorder up/down (`{"direction": "up" | "down"}`)
-  - `POST /api/models/reorder` — set exact priority order (`{"ordered_ids": [...]}`)
-  - `POST /api/models/{provider_id}/ping` — measure live latency (`ms`) and reachability
-  - `POST /api/models/fetch` — query `<base_url>/models` (or Gemini API) to populate model dropdowns
-- **Living Soul & Isolation Dynamics:**
-  - `GET /api/soul` — live identity traits, `days_alive`, core memories, episodic log, offline deck stats
-  - `GET /api/soul/episodic-log` — raw `./data/soul/episodic_log.jsonl` stream
-  - `POST /api/soul/memories` / `DELETE /api/soul/memories/{memory_id}` — manage core memories
-  - `POST /api/soul/reflect` — trigger an autonomous reflection cycle immediately
-  - `POST /api/soul/simulate-isolation` — simulate Cabin Fever escalation on the live screen
-  - `POST /api/soul/simulate-reconnection` — simulate `RECONNECTED_AFTER_ISOLATION` euphoria & milestone logging
+Everything you need to operate your Sloth lives at **`http://<device-ip>:8080`**:
+
+- **Screen Tab:** Watch the live e-ink display, trigger an immediate refresh, preview any plugin sprite or scenario, make ByteSloth say a custom phrase, and adjust display/animation cadence.
+- **Plugin Hub Tab:**
+  - Click **Check for Updates** to browse and install plugins in one click from [`lomosapience/bytesloth-plugins`](https://github.com/lomosapience/bytesloth-plugins) (SHA-256 verified and hot-reloaded without restarting Docker).
+  - Toggle plugins on/off, edit inline settings, or manually upload a `.zip` package.
+  - **Built-in & Registry Plugins include:** Everyday Hoodie (`core_hoodie`), Pi Vitals (`system_vitals`), Weather Outfits (`weather_outfits`), Celebrations & Birthdays (`celebrations`), Calendar Appointments (`calendar_events`), Swedish Fika (`swedish_fika`), Sloth Fitness & Fun (`daily_hobbies`), FC Barcelona (`fc_barcelona`), Biathlon (`biathlon`), Jewish Holidays (`jewish_holidays`), Weekend DJ (`weekend_dj`), Homelab Monitor (`homelab_ops`), Home LAN Radar (`lan_radar`), Home Perimeter Defender (`perimeter_defender`), ISS Overhead (`iss_overhead`), Solar Flare & Aurora (`solar_flare`), and Stockholm SL Transit (`stockholm_transit`).
+- **Models / Brain Chain Tab:** Add, reorder, ping, and test AI providers (local Ollama, llama.cpp, Gemini Cloud, OpenRouter). If a primary model goes to sleep or hits a quota limit, ByteSloth automatically fails over to the next tier and finally to its built-in On-Device Soul.
+- **Soul & Memory Tab:** Inspect ByteSloth's `Days Alive`, personality trait bars, distilled core memories, and episodic log.
+- **Evolution Tab:** Review once-daily self-improvement proposals generated from your Sloth's lived memories and behavior patterns.
+- **Interactive Plugin Tabs:** Plugins that declare an interactive panel automatically add their own tab when installed — for example:
+  - **Home Radar:** Discover LAN devices, track friends' arrivals/departures, and mark devices as `Skip Nmap`.
+  - **Perimeter Guard:** View your home LAN security grade (`A–F`), allowlist findings, and toggle the one-click **Nmap Kill Switch**.
+  - **SL Transit:** Search nearby Stockholm SL stops by home address/area, pick transport modes (`SHIP`, `BUS`, `METRO`, `TRAIN`, `TRAM`), and set personal commute windows.
 
 ---
 
-## Publishing Plugins to `lomosapience/bytesloth-plugins`
+## Updating ByteSloth
 
-ByteSloth fetches remote community/optional plugins from:
-`https://raw.githubusercontent.com/lomosapience/bytesloth-plugins/main/registry.json`
-
-To publish a new plugin or release a SemVer update:
-1. In the sibling repository `../bytesloth-plugins` (`https://github.com/lomosapience/bytesloth-plugins`), add or edit `plugins/<plugin_id>/` (`plugin.yaml`, `provider.py`, and 4-frame `100x102` 1-bit `sprites/`).
-2. Set or bump `version` (SemVer, e.g. `"1.1.0"`), keep `min_core_version: "2.0.0"`, and update `changelog` in `plugin.yaml`.
-3. Optionally validate locally with `python scripts/build_registry.py`.
-4. Commit and push to `main` — `.github/workflows/build-registry.yml` automatically validates all manifests & sprites, packages `dist/<plugin_id>-<version>.zip` with SHA-256 checksums, and updates `registry.json` (`[skip ci]`).
-5. Open ByteSloth's Web Admin UI → **Plugin Hub** → click **Check for Updates** → install or update in one click.
-6. If `lomosapience/bytesloth-plugins` is ever made private, set `GITHUB_REGISTRY_TOKEN` in `.env` so `app/core/registry.py` authenticates automatically with `Authorization: Bearer <token>`.
+- **Update plugins (zero downtime):** Open **Plugin Hub -> Check for Updates -> Update**.
+- **Update ByteSloth core on your Pi:**
+  ```bash
+  cd ~/bytesloth && git pull && docker compose -f docker-compose.pi.yml up -d --build
+  ```
 
 ---
 
-## Deploying to Raspberry Pi Zero 2 W (64-bit Bookworm)
+## Privacy & Security Design
 
-See [`docs/PI_DEPLOYMENT_GUIDE.md`](docs/PI_DEPLOYMENT_GUIDE.md) for the complete SPI setup, `docker buildx` ARM64 build, SSH image streaming, and `docker-compose.pi.yml` instructions.
+- **Isolated Container:** Runs in standard Docker bridge mode with **zero extra Linux capabilities** (`cap_add` none, no `network_mode: host`).
+- **Least-Privilege Optional Host Probes:** Network plugins (`lan_radar`, `perimeter_defender`) stay completely dormant unless you explicitly install their optional systemd timers on the Pi host. Each probe runs under its own unprivileged system user with empty Linux capabilities and writes only to a one-way read-only drop-box mounted into Docker (`:ro`).
+- **Safe-by-Default Kill Switch:** `perimeter_defender` starts paused (`scan_enabled: false`) until you exclude sensitive devices and arm it in the Admin Dashboard.
+- **Local Personal Data:** Birthdays, appointments, transit stops, and LAN device lists are stored exclusively in your local `./data/` directory.
+
+---
+
+## Further Documentation
+
+- **[`docs/PI_DEPLOYMENT_GUIDE.md`](docs/PI_DEPLOYMENT_GUIDE.md)** — Detailed Raspberry Pi Zero 2 W hardware, SPI, and ARM64 Docker deployment guide.
+- **[`docs/ROADMAP_AND_PROGRESS.md`](docs/ROADMAP_AND_PROGRESS.md)** — Completed milestones and upcoming features (Core Updates, Full Security Hardening).
+- **[`lomosapience/bytesloth-plugins`](https://github.com/lomosapience/bytesloth-plugins)** — Community & optional plugin catalog and packaging scripts.
+- **Interactive HTTP API Reference:** Available automatically on any running ByteSloth instance at `http://<device-ip>:8080/docs`.
