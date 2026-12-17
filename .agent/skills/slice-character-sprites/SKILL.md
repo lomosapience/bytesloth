@@ -105,6 +105,11 @@ Whenever executing this skill reveals a deviation from the standard — such as 
 - **Root Cause:** Inter-pose gutters on `1344px`-wide sheets are ~half the pixel width of `2816px`-wide sheets, so a fixed pixel dilation radius of `12–15px` expands across the gutter.
 - **Updated Standard Rule:** Scale `--merge-radius` proportionally to sheet width: use `--merge-radius 15` for `~2800px` wide sheets and `--merge-radius 7` for `~1344px` wide sheets so detached props (lightbulb, `Zzz`, sweat drops, shock burst) stay grouped without bridging adjacent poses.
 
+### 7. Colored 3x3 Grid Sheets With Graph-Paper Backgrounds & Text Labels (`tarantino_fan`)
+- **Symptom:** Standard grayscale Otsu thresholding or Floyd-Steinberg dithering on full-color comic sheets with faint light-gray graph-paper backgrounds and per-cell header/subtitle text (`BASE / IDLE`, `01. IDLE / COFFEE`) produced muddy gray dithered clothing and risked capturing grid lines or text banners.
+- **Root Cause:** Graph-paper lines (`luma ~210-235`, low chroma) and mid-tone colored fills (`luma ~90-180`) fall inside global threshold ranges, while divider borders can fool naive top/bottom whitespace scans.
+- **Updated Standard Rule:** For colored grid sheets with text labels, split on detected divider lines (trimmed `+18px` inside each cell), flood-fill background from cell borders using low-chroma bright mask (`luma >= 185` & `chroma <= 22`) to preserve interior white clothing/props, keep **only the largest connected component** to strip top/bottom labels deterministically, and preserve crisp comic outlines before downscaling (`luma < 64` for solid black ink/suits, `(blur - luma) > 30` for dark outlines on colored fabrics, and `(luma > blur + 24)` for interior lapel/clapperboard highlights).
+
 
 
 
