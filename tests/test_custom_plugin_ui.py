@@ -97,3 +97,14 @@ def test_custom_plugin_ui_asset_serving_and_path_containment(tmp_path: Path) -> 
         assert body["ui_panel"]["type"] == "custom_page"
         assert body["ui_panel"]["entry"] == "ui/index.html"
         assert body["view"]["hello"] == "world"
+
+        # 6. Core dashboard index and static assets set Cache-Control: no-cache
+        r_idx = client.get("/")
+        assert r_idx.status_code == 200
+        assert r_idx.headers.get("cache-control") == "no-cache"
+        r_js = client.get("/static/app.js")
+        assert r_js.status_code == 200
+        assert r_js.headers.get("cache-control") == "no-cache"
+        r_css = client.get("/static/style.css")
+        assert r_css.status_code == 200
+        assert r_css.headers.get("cache-control") == "no-cache"

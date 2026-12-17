@@ -34,6 +34,15 @@ from app.models import (
 WEB_DIR = Path(__file__).resolve().parent / "web"
 
 
+class NoCacheStaticFiles(StaticFiles):
+    """Serve static Web UI files with `Cache-Control: no-cache` so browsers always revalidate."""
+
+    async def get_response(self, path: str, scope) -> Response:
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 def create_app(
     settings: Settings | None = None,
     *,
@@ -66,11 +75,11 @@ def create_app(
     app.state.service = sloth_service
 
     if WEB_DIR.exists():
-        app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
+        app.mount("/static", NoCacheStaticFiles(directory=WEB_DIR), name="static")
 
     @app.get("/", include_in_schema=False)
     async def index() -> FileResponse:
-        return FileResponse(WEB_DIR / "index.html")
+        return FileResponse(WEB_DIR / "index.html", headers={"Cache-Control": "no-cache"})
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
