@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -138,12 +140,41 @@ class Scenario(BaseModel):
     context: PluginContext
 
 
+@dataclass
+class PluginRuntime:
+    """Generic runtime services injected by ByteSloth core into any plugin via `attach_runtime()`."""
+
+    data_dir: Path
+    model_router: Any
+    soul: Any
+    capture_state_snapshot: Callable[[], dict[str, Any]]
+    push_frame: Callable[..., Awaitable[dict[str, Any]]]
+    get_enabled_plugin_ids: Callable[[], list[str]]
+
+
 class BasePlugin(ABC):
     """Abstract base class subclassed by every `./plugins/<id>/provider.py`."""
 
     def __init__(self, manifest: PluginManifest, plugin_dir: Path) -> None:
         self.manifest = manifest
         self.plugin_dir = plugin_dir
+        self.runtime: PluginRuntime | None = None
+
+    def attach_runtime(self, runtime: PluginRuntime) -> None:
+        """Receive generic ByteSloth runtime services (router, soul, state snapshot, frame push)."""
+        self.runtime = runtime
+
+    async def on_start(self, settings: dict[str, Any]) -> None:
+        """Optional async startup hook (e.g. background polling loops)."""
+        return None
+
+    async def on_stop(self) -> None:
+        """Optional async shutdown hook for graceful teardown."""
+        return None
+
+    async def on_settings_updated(self, settings: dict[str, Any], enabled: bool) -> None:
+        """Optional async hook called when plugin enabled state or settings change."""
+        return None
 
     @abstractmethod
     async def fetch_context(
@@ -166,10 +197,28 @@ class BasePlugin(ABC):
         now: datetime,
         settings: dict[str, Any],
     ) -> dict[str, Any]:
-        """Optional handler for `POST /api/plugins/{plugin_id}/action/{action}`."""
+        """Optional synchronous handler for `POST /api/plugins/{plugin_id}/action/{action}`."""
         raise NotImplementedError(
             f"Plugin '{self.manifest.id}' does not implement action '{action}'."
         )
+
+    async def handle_async_action(
+        self,
+        action: str,
+        payload: dict[str, Any],
+        now: datetime,
+        settings: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Optional async action handler; return `None` to fall back to sync `handle_action()`."""
+        return None
+
+    def get_evolution_signals(
+        self,
+        limit: int = 12,
+        since: datetime | str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Optional experience/feedback signals contributed by this plugin to Evolution."""
+        return []
 
     def sprite_frames(self, emotion: str) -> list[Path]:
         """Resolve ordered animation frame paths for ``emotion``.

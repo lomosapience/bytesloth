@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncIterator
@@ -12,7 +13,7 @@ from app.core.brain import BehaviorLogStore, BrainResult, SlothBrain, make_histo
 from app.core.evolution import EvolutionEngine, EvolutionProposalOutput, compute_daily_metrics
 from app.core.model_router import ModelRouter
 from app.core.persistence import RuntimeStateStore, format_sloth_age
-from app.core.plugin_base import PluginContext
+from app.core.plugin_base import PluginContext, PluginRuntime
 from app.core.plugin_manager import LoadedPlugin, PluginManager, ResolvedContext
 from app.core.registry import PluginRegistryClient
 from app.core.renderer import FrameRenderer
@@ -20,14 +21,6 @@ from app.core.soul import SoulEngine, format_isolation_duration
 from app.display import create_display_driver
 from app.display.base import DisplayDriver
 from app.models import ActiveFrameState, sanitize_caption
-from plugins.direct_chat.channels import (
-    IncomingMessage,
-    OutgoingReply,
-    TelegramChannel,
-    WebAdminChannel,
-    resolve_channel_config,
-)
-from plugins.direct_chat.chat_service import DirectChatService, capture_state_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -73,12 +66,23 @@ class ByteSlothService:
         self.display = display or create_display_driver(settings)
         self.history = history or BehaviorLogStore(settings.data_path / "behavior_log.jsonl")
         self.evolution = EvolutionEngine(
-            settings, self.history, model_router=self.model_router, soul=self.soul
+            settings,
+            self.history,
+            model_router=self.model_router,
+            soul=self.soul,
+            signal_provider=self.collect_plugin_evolution_signals,
         )
-        self.direct_chat = DirectChatService(settings.data_path)
-        self.web_chat_channel = WebAdminChannel()
-        self.telegram_chat_channel = TelegramChannel()
-        self._bind_direct_chat_plugin_data_dir()
+        self._plugin_runtime = PluginRuntime(
+            data_dir=settings.data_path,
+            model_router=self.model_router,
+            soul=self.soul,
+            capture_state_snapshot=self.capture_state_snapshot,
+            push_frame=self.push_plugin_frame,
+            get_enabled_plugin_ids=lambda: [
+                lp.manifest.id for lp in self.plugin_manager.list_plugins() if lp.enabled
+            ],
+        )
+        self._attach_plugin_runtimes()
 
         self._lock = asyncio.Lock()
         self._frame_cond = asyncio.Condition()
@@ -129,10 +133,20 @@ class ByteSlothService:
             self._animation_task = asyncio.create_task(
                 self._animation_ticker_loop(), name="bytesloth-anim-ticker"
             )
-            await self._sync_telegram_channel()
+            self._attach_plugin_runtimes()
+            for lp in self.plugin_manager.list_plugins():
+                if lp.enabled:
+                    try:
+                        await lp.plugin.on_start(dict(lp.settings))
+                    except Exception as exc:
+                        logger.warning("Plugin '%s' on_start failed: %s", lp.manifest.id, exc)
 
     async def stop(self) -> None:
-        await self.telegram_chat_channel.stop()
+        for lp in self.plugin_manager.list_plugins():
+            try:
+                await lp.plugin.on_stop()
+            except Exception as exc:
+                logger.debug("Plugin '%s' on_stop failed: %s", lp.manifest.id, exc)
         tasks: list[asyncio.Task[Any]] = [
             t
             for t in (self._animation_task, self._live_watcher_task, self._brain_task)
@@ -1485,63 +1499,212 @@ class ByteSlothService:
             "plugin": self.plugin_manager.serialize_plugin(updated_lp, active_plugin_id=active_pid),
         }
 
-    # ---- Direct Chat (Channel-Agnostic Web Admin + Outbound Telegram) ----
+    # ---- Generic Plugin Runtime, State Snapshot & Optional Chat Dispatch ----
 
-    def _bind_direct_chat_plugin_data_dir(self) -> None:
-        try:
-            lp = self.plugin_manager.get_plugin("direct_chat")
-            if hasattr(lp.plugin, "set_data_dir"):
-                lp.plugin.set_data_dir(self.settings.data_path)
-        except KeyError:
-            pass
+    def _attach_plugin_runtimes(self) -> None:
+        """Ensure every loaded plugin (including hot-installed Hub plugins) receives `PluginRuntime`."""
+        for lp in self.plugin_manager.list_plugins():
+            if lp.plugin.runtime is not self._plugin_runtime:
+                lp.plugin.attach_runtime(self._plugin_runtime)
 
-    async def sync_telegram_channel(self) -> None:
-        await self._sync_telegram_channel()
+    def collect_plugin_evolution_signals(
+        self,
+        limit: int = 12,
+        since: datetime | str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Collect evolution signals generically from all enabled plugins."""
+        self._attach_plugin_runtimes()
+        combined: list[dict[str, Any]] = []
+        for lp in self.plugin_manager.list_plugins():
+            if not lp.enabled:
+                continue
+            try:
+                sigs = lp.plugin.get_evolution_signals(limit=limit, since=since)
+                for s in sigs or []:
+                    if isinstance(s, dict):
+                        combined.append(s)
+            except Exception as exc:
+                logger.debug("Plugin '%s' evolution signals skipped: %s", lp.manifest.id, exc)
+        combined.sort(key=lambda x: str(x.get("timestamp") or ""), reverse=True)
+        return combined[:limit]
 
-    async def _sync_telegram_channel(self) -> None:
-        """Start or stop outbound Telegram long-polling based on `direct_chat` plugin settings."""
-        try:
-            lp = self.plugin_manager.get_plugin("direct_chat")
-        except KeyError:
-            await self.telegram_chat_channel.stop()
-            return
-
-        settings = dict(lp.settings)
-        if lp.enabled and self.telegram_chat_channel.is_enabled(settings):
-            async def _on_tg_message(incoming: IncomingMessage) -> OutgoingReply:
-                res = await self.handle_direct_chat(
-                    message=incoming.message,
-                    source=incoming.source,
-                    sender_id=incoming.sender_id,
-                    chat_id=incoming.chat_id,
-                )
-                return OutgoingReply(
-                    id=res["id"],
-                    reply=res["reply"],
-                    eink_reply=res["eink_reply"],
-                    mood=res["mood"],
-                    memory_note=res["memory_note"],
-                    feedback_signal=res.get("feedback_signal", ""),
-                    offline_queued=res["offline_queued"],
-                    used_llm=res["used_llm"],
-                    provider_name=res["provider_name"],
-                    model=res["model"],
-                    source=res["source"],
-                    timestamp=res["timestamp"],
-                )
-
-            await self.telegram_chat_channel.start(_on_tg_message, settings)
+    def capture_state_snapshot(self) -> dict[str, Any]:
+        """Capture an immutable in-memory snapshot of ByteSloth's current state (zero blocking I/O)."""
+        now_local = datetime.now(self.plugin_manager._tz)
+        hour = now_local.hour
+        if 6 <= hour < 12:
+            tod = "morning"
+        elif 12 <= hour < 17:
+            tod = "afternoon"
+        elif 17 <= hour < 22:
+            tod = "evening"
         else:
-            await self.telegram_chat_channel.stop()
+            tod = "night"
+
+        active_plugin = self._current_frame.plugin_id if self._current_frame else "core_hoodie"
+        mood = self._current_frame.emotion if self._current_frame else "idle"
+        display_text = self._current_frame.caption if self._current_frame else ""
+        badge = self._current_frame.badge if self._current_frame else ""
+
+        ambient = dict(self._current_context.ambient_data) if self._current_context else {}
+        summary = self._current_context.active_context.summary if self._current_context else ""
+        info_line = self._current_context.active_context.info_line if self._current_context else ""
+
+        recent_hist = self.history.get_recent_entries(limit=12)
+        recent_plugins: list[str] = []
+        for h_entry in recent_hist:
+            if h_entry.plugin_id and h_entry.plugin_id not in recent_plugins:
+                recent_plugins.append(h_entry.plugin_id)
+            if len(recent_plugins) >= 8:
+                break
+        if active_plugin and active_plugin not in recent_plugins:
+            recent_plugins.insert(0, active_plugin)
+
+        last_hist = recent_hist[0] if recent_hist else None
+        last_event = {
+            "plugin": last_hist.plugin_id if last_hist is not None else active_plugin,
+            "type": last_hist.trigger if last_hist is not None else "scheduled",
+            "header": str(badge or info_line or ""),
+            "summary": str(summary or (last_hist.context_summary if last_hist is not None else "")),
+            "emitted_at": (
+                last_hist.timestamp if last_hist is not None else now_local.isoformat(timespec="seconds")
+            ),
+        }
+
+        # Pure in-memory LLM host & network mode check (zero network calls)
+        active_prov = self.model_router.get_active_provider()
+        llm_online = active_prov is not None and not self.model_router.is_in_cooldown(active_prov.id)
+        amb_online = ambient.get("online")
+        if amb_online is False:
+            network_mode = "offline"
+        elif llm_online:
+            network_mode = "online"
+        else:
+            network_mode = "local_only" if amb_online is True else "offline"
+
+        applied_count = sum(
+            1 for p in self.evolution.list_proposals(limit=50) if p.status == "applied"
+        )
+        ident = self.soul.identity
+        score = int(ident.days_alive) + (int(ident.total_thoughts) // 20) + (applied_count * 5)
+        if score >= 60:
+            evo_stage = "stage_4_cyber_sage"
+        elif score >= 25:
+            evo_stage = "stage_3_seasoned_sloth"
+        elif score >= 7:
+            evo_stage = "stage_2_curious_companion"
+        else:
+            evo_stage = "stage_1_hatchling"
+
+        return copy.deepcopy(
+            {
+                "timestamp": now_local.isoformat(timespec="seconds"),
+                "day_of_week": now_local.strftime("%A"),
+                "time_of_day": tod,
+                "evolution_stage": evo_stage,
+                "mood": mood,
+                "outfit_or_sprite": f"{active_plugin}/{mood}",
+                "active_plugin": active_plugin,
+                "last_event": last_event,
+                "display_text_on_screen": display_text,
+                "recent_plugins_active": recent_plugins,
+                "system_state": {
+                    "llm_host_online": bool(llm_online),
+                    "network_mode": network_mode,
+                },
+            }
+        )
+
+    async def push_plugin_frame(
+        self,
+        *,
+        plugin_id: str,
+        emotion: str,
+        caption: str,
+        badge: str = "",
+        info_line: str = "",
+        summary: str = "",
+        source: str = "plugin_push",
+        reason: str = "",
+        used_llm: bool = False,
+        model: str = "autonomous-soul",
+        provider_name: str = "On-Device Autonomous Soul",
+        memory_note: str = "",
+        event_signature: str = "",
+        force_full: bool = False,
+    ) -> dict[str, Any]:
+        """Generic hook allowing any plugin to push an immediate frame onto the 250x122 e-ink screen."""
+        lp = self.plugin_manager.get_plugin(plugin_id)
+        safe_emotion = emotion if emotion in lp.manifest.sprites else next(iter(lp.manifest.sprites))
+        clean_caption = sanitize_caption(caption, max_length=70)
+        clean_badge = sanitize_caption(badge or lp.manifest.id.upper(), max_length=12).upper()
+        clean_info = sanitize_caption(info_line, max_length=22) if info_line else ""
+
+        async with self._lock:
+            lp.cached_at = None
+            lp.cached_context = None
+            base_ctx = self._current_context or await self.plugin_manager.poll_and_resolve(force=False)
+            pushed_ctx = base_ctx.model_copy(
+                update={
+                    "active_plugin_id": lp.manifest.id,
+                    "active_plugin_name": lp.manifest.name,
+                    "is_sleep_time": False,
+                    "simulated_scenario": None,
+                    "active_context": PluginContext(
+                        badge=clean_badge,
+                        summary=summary or f"{lp.manifest.name}: {clean_caption}",
+                        details=summary or clean_caption,
+                        preferred_emotion=safe_emotion,
+                        info_line=clean_info,
+                        fallback_captions=[clean_caption],
+                        triggers_costume=True,
+                        event_signature=event_signature or f"{plugin_id}:push:{safe_emotion}",
+                        autonomous=True,
+                    ),
+                }
+            )
+            frame_state = ActiveFrameState(
+                plugin_id=lp.manifest.id,
+                plugin_name=lp.manifest.name,
+                emotion=safe_emotion,
+                caption=clean_caption,
+                is_sleep=False,
+                badge=clean_badge,
+            )
+            return await self._apply_and_record(
+                resolved=pushed_ctx,
+                frame_state=frame_state,
+                source=source,
+                reason=reason or f"Immediate frame pushed by plugin '{plugin_id}'.",
+                used_llm=used_llm,
+                model=model,
+                provider_id=None,
+                provider_name=provider_name,
+                memory_note=memory_note,
+                context_summary=summary or clean_caption,
+                prompt_preview=summary[:400],
+                force_full=force_full,
+            )
+
+    async def notify_plugin_updated(self, plugin_id: str) -> None:
+        self._attach_plugin_runtimes()
+        lp = self.plugin_manager.get_plugin(plugin_id)
+        try:
+            await lp.plugin.on_settings_updated(dict(lp.settings), lp.enabled)
+        except Exception as exc:
+            logger.warning("Plugin '%s' on_settings_updated failed: %s", plugin_id, exc)
 
     def get_direct_chat_history(self, limit: int = 20) -> dict[str, Any]:
-        self._bind_direct_chat_plugin_data_dir()
-        turns = [t.model_dump() for t in self.direct_chat.store.list_turns(limit=limit)]
-        overlay = self.direct_chat.store.load_active_overlay()
+        """Thin generic proxy to installed `direct_chat` plugin history."""
+        self._attach_plugin_runtimes()
+        lp = self.plugin_manager.get_plugin("direct_chat")
+        now_local = datetime.now(self.plugin_manager._tz)
+        view = lp.plugin.get_ui_state(now_local, dict(lp.settings)) or {}
+        turns = list(view.get("history") or [])[: max(1, int(limit))]
         return {
             "messages": turns,
             "count": len(turns),
-            "active_overlay": overlay,
+            "active_overlay": view.get("active_overlay"),
         }
 
     async def handle_direct_chat(
@@ -1552,157 +1715,32 @@ class ByteSlothService:
         sender_id: str = "admin",
         chat_id: int | None = None,
     ) -> dict[str, Any]:
-        """Process a direct chat message from any channel, update e-ink immediately, and persist signals."""
-        clean_msg = (message or "").strip()
-        if not clean_msg:
-            raise ValueError("Chat message cannot be empty.")
-
-        self._bind_direct_chat_plugin_data_dir()
+        """Thin generic proxy to installed `direct_chat` plugin `send_message` action."""
+        self._attach_plugin_runtimes()
         lp = self.plugin_manager.get_plugin("direct_chat")
         if not lp.enabled:
             raise ValueError("Direct Chat plugin is currently disabled.")
-        settings = dict(lp.settings)
-        ch_cfg = resolve_channel_config(settings)
-        if source == "web_admin" and not ch_cfg["web_admin"]["enabled"]:
-            raise ValueError("Web Admin chat channel is disabled in direct_chat settings.")
-
-        async with self._lock:
-            now_local = datetime.now(self.plugin_manager._tz)
-            live_state: dict[str, Any] = {}
-            if self._current_frame is not None:
-                live_state = {
-                    "plugin_id": self._current_frame.plugin_id,
-                    "plugin_name": self._current_frame.plugin_name,
-                    "emotion": self._current_frame.emotion,
-                    "caption": self._current_frame.caption,
-                    "badge": self._current_frame.badge,
-                }
-            if self._current_context is not None:
-                live_state["ambient"] = dict(self._current_context.ambient_data)
-                live_state["summary"] = self._current_context.active_context.summary
-                live_state["info_line"] = self._current_context.active_context.info_line
-
-            # Read recent in-memory behavior history (zero disk/network I/O)
-            recent_hist = self.history.get_recent_entries(limit=12)
-            recent_plugins_active: list[str] = []
-            for h_entry in recent_hist:
-                if h_entry.plugin_id and h_entry.plugin_id not in recent_plugins_active:
-                    recent_plugins_active.append(h_entry.plugin_id)
-                if len(recent_plugins_active) >= 8:
-                    break
-            if live_state.get("plugin_id") and live_state["plugin_id"] not in recent_plugins_active:
-                recent_plugins_active.insert(0, str(live_state["plugin_id"]))
-
-            last_hist = recent_hist[0] if recent_hist else None
-            last_event = {
-                "plugin": (
-                    last_hist.plugin_id
-                    if last_hist is not None
-                    else str(live_state.get("plugin_id") or "core_hoodie")
-                ),
-                "type": last_hist.trigger if last_hist is not None else "scheduled",
-                "header": str(live_state.get("badge") or live_state.get("info_line") or ""),
-                "summary": str(
-                    live_state.get("summary")
-                    or (last_hist.context_summary if last_hist is not None else "")
-                ),
-                "emitted_at": (
-                    last_hist.timestamp
-                    if last_hist is not None
-                    else now_local.isoformat(timespec="seconds")
-                ),
-            }
-            applied_count = sum(
-                1 for p in self.evolution.list_proposals(limit=50) if p.status == "applied"
-            )
-            state_before = capture_state_snapshot(
-                live_state=live_state,
-                soul=self.soul,
-                model_router=self.model_router,
-                recent_plugins_active=recent_plugins_active,
-                last_event=last_event,
-                applied_proposals=applied_count,
-                now_local=now_local,
-            )
-
-            active_plugins = [p.manifest.id for p in self.plugin_manager.list_plugins() if p.enabled]
-            incoming = IncomingMessage(
-                message=clean_msg,
-                source=source,
-                sender_id=sender_id,
-                chat_id=chat_id,
-            )
-            reply = await self.direct_chat.handle_message(
-                incoming,
-                settings,
-                model_router=self.model_router,
-                soul=self.soul,
-                live_state=live_state,
-                active_plugins=active_plugins,
-                state_before=state_before,
-                now_local=now_local,
-            )
-
-            # Invalidate direct_chat cache and render reply immediately onto the 250x122 e-ink screen
-            lp.cached_at = None
-            lp.cached_context = None
-            base_ctx = self._current_context or await self.plugin_manager.poll_and_resolve(force=False)
-            badge = "TG CHAT" if source == "telegram" else "CHAT"
-            info_line = sanitize_caption(
-                f"{'TG' if source == 'telegram' else 'YOU'}: {clean_msg}",
-                max_length=22,
-            )
-            chat_ctx = base_ctx.model_copy(
-                update={
-                    "active_plugin_id": lp.manifest.id,
-                    "active_plugin_name": lp.manifest.name,
-                    "is_sleep_time": False,
-                    "simulated_scenario": None,
-                    "active_context": PluginContext(
-                        badge=badge,
-                        summary=f"Direct Chat ({source}): {clean_msg[:80]}",
-                        details=f"Owner message: {clean_msg[:180]}",
-                        preferred_emotion=reply.mood,
-                        info_line=info_line,
-                        fallback_captions=[reply.eink_reply],
-                        triggers_costume=True,
-                        event_signature=f"direct_chat:{reply.id}",
-                        autonomous=True,
-                    ),
-                }
-            )
-            frame_state = ActiveFrameState(
-                plugin_id=lp.manifest.id,
-                plugin_name=lp.manifest.name,
-                emotion=reply.mood if reply.mood in lp.manifest.sprites else "chatting",
-                caption=reply.eink_reply,
-                is_sleep=False,
-                badge=badge,
-            )
-            render_payload = await self._apply_and_record(
-                resolved=chat_ctx,
-                frame_state=frame_state,
-                source=f"direct_chat:{source}",
-                reason=f"Direct chat reply via {source} ({reply.provider_name}).",
-                used_llm=reply.used_llm,
-                model=reply.model,
-                provider_id=None,
-                provider_name=reply.provider_name,
-                memory_note=reply.memory_note,
-                context_summary=f"Direct chat from {source} at {now_local.strftime('%H:%M')}: {clean_msg[:80]}",
-                prompt_preview=clean_msg[:400],
-                force_full=False,
-            )
-
-            out = reply.model_dump()
-            out["frame"] = render_payload.get("frame")
-            return out
+        now_local = datetime.now(self.plugin_manager._tz)
+        res = await lp.plugin.handle_async_action(
+            action="send_message",
+            payload={
+                "message": message,
+                "source": source,
+                "sender_id": sender_id,
+                "chat_id": chat_id,
+            },
+            now=now_local,
+            settings=dict(lp.settings),
+        )
+        if not isinstance(res, dict) or "chat" not in res:
+            raise ValueError("Installed direct_chat plugin returned an invalid response.")
+        return dict(res["chat"])
 
     # ---- Generic Plugin Declarative UI & Action Bridge ----
 
     def get_plugin_ui_view(self, plugin_id: str) -> dict[str, Any]:
         """Return declarative JSON view state for any plugin declaring `ui_panel`."""
-        self._bind_direct_chat_plugin_data_dir()
+        self._attach_plugin_runtimes()
         lp = self.plugin_manager.get_plugin(plugin_id)
         now_local = datetime.now(self.plugin_manager._tz)
         view = lp.plugin.get_ui_state(now_local, dict(lp.settings))
@@ -1722,23 +1760,43 @@ class ByteSlothService:
         action: str,
         payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Dispatch a generic UI action to a plugin, invalidate its cache, and return fresh view state."""
-        self._bind_direct_chat_plugin_data_dir()
-        if plugin_id == "direct_chat" and action == "send_message":
-            data = dict(payload or {})
-            chat_res = await self.handle_direct_chat(
-                message=str(data.get("message") or ""),
-                source=str(data.get("source") or "web_admin"),
-                sender_id=str(data.get("sender_id") or "admin"),
-            )
-            view_wrap = self.get_plugin_ui_view("direct_chat")
-            view_wrap["chat"] = chat_res
-            view_wrap["message"] = "Replied on e-ink!"
-            return view_wrap
-
+        """Dispatch a generic UI action (async or sync) to a plugin and return fresh view state."""
+        self._attach_plugin_runtimes()
         lp = self.plugin_manager.get_plugin(plugin_id)
+        now_local = datetime.now(self.plugin_manager._tz)
+
+        # Try generic async action handler first (outside self._lock so plugins may call runtime.push_frame)
+        async_res = await lp.plugin.handle_async_action(
+            action=action,
+            payload=dict(payload or {}),
+            now=now_local,
+            settings=dict(lp.settings),
+        )
+        if async_res is not None:
+            lp.cached_at = None
+            lp.cached_context = None
+            view = (
+                async_res.get("view")
+                if isinstance(async_res, dict) and "view" in async_res
+                else lp.plugin.get_ui_state(now_local, dict(lp.settings))
+            )
+            out: dict[str, Any] = {
+                "plugin_id": lp.manifest.id,
+                "name": lp.manifest.name,
+                "version": lp.manifest.version,
+                "enabled": bool(lp.enabled),
+                "setup_guide": lp.manifest.setup_guide.strip(),
+                "ui_panel": lp.manifest.ui_panel.model_dump() if lp.manifest.ui_panel else None,
+                "message": str(async_res.get("message", "")) if isinstance(async_res, dict) else "",
+                "view": view,
+            }
+            if isinstance(async_res, dict):
+                for extra_k in ("chat", "ok", "cleared"):
+                    if extra_k in async_res:
+                        out[extra_k] = async_res[extra_k]
+            return out
+
         async with self._lock:
-            now_local = datetime.now(self.plugin_manager._tz)
             result = lp.plugin.handle_action(
                 action=action,
                 payload=dict(payload or {}),

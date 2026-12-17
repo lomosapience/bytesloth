@@ -181,12 +181,23 @@ def create_app(
                 source=req.source,
                 sender_id=req.sender_id,
             )
-        except (KeyError, ValueError) as exc:
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=404,
+                detail="Direct Chat plugin is not installed. Install `direct_chat` from Plugin Hub.",
+            ) from exc
+        except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/chat/history")
     async def direct_chat_history(limit: int = 20) -> dict[str, Any]:
-        return app.state.service.get_direct_chat_history(limit=max(1, min(100, limit)))
+        try:
+            return app.state.service.get_direct_chat_history(limit=max(1, min(100, limit)))
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=404,
+                detail="Direct Chat plugin is not installed. Install `direct_chat` from Plugin Hub.",
+            ) from exc
 
     @app.post("/api/simulate/{scenario_id}")
     async def simulate_scenario(scenario_id: str) -> dict[str, Any]:
@@ -229,8 +240,7 @@ def create_app(
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        if plugin_id == "direct_chat":
-            await svc.sync_telegram_channel()
+        await svc.notify_plugin_updated(plugin_id)
         active_pid = svc._current_frame.plugin_id if svc._current_frame else None
         return {"plugin": svc.plugin_manager.serialize_plugin(lp, active_plugin_id=active_pid)}
 
