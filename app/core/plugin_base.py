@@ -33,11 +33,13 @@ class SettingField(BaseModel):
 
 
 class PluginUIPanel(BaseModel):
-    """Optional declarative Admin Dashboard panel auto-rendered by ByteSloth core."""
+    """Optional Admin Dashboard panel auto-rendered by ByteSloth core."""
 
-    type: Literal["two_column_tracker"] = "two_column_tracker"
+    type: Literal["two_column_tracker", "custom_page"] = "two_column_tracker"
     tab_label: str = ""
     subtitle: str = ""
+    entry: str = "ui/index.html"
+    height: int = Field(default=720, ge=240, le=3000)
     left_title: str = "Discovered"
     left_description: str = ""
     right_title: str = "Tracked"

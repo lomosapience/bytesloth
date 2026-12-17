@@ -167,8 +167,8 @@ Whenever creating, testing, or installing a ByteSloth plugin reveals a new data-
 - **Root Cause:** Standard `settings:` fields cover forms, but interactive two-column lists (discovered vs. tracked items) and custom button actions had no generic contract.
 - **Updated Standard Rule:** Never add plugin-specific routes or tabs to core `app/`. Instead:
   1. Put a concise 3–5 line Markdown `setup_guide:` in `plugin.yaml` (rendered safely with copyable code blocks in the Admin UI; reserve long architecture docs for `README.md`).
-  2. For interactive dashboards, declare `ui_panel:` (`type: two_column_tracker`, `tab_label`, `left_title`, `right_title`, etc.) in `plugin.yaml` and implement `get_ui_state(now, settings)` + `handle_action(action, payload, now, settings)` on `BasePlugin`.
-  3. Core automatically creates a dynamic tab and dispatches `GET /api/plugins/{id}/view` and `POST /api/plugins/{id}/action/{action}` using pure XSS-safe JSON — zero core edits and zero untrusted plugin JavaScript.
+  2. For standard two-column lists, declare `ui_panel: {type: two_column_tracker, tab_label, left_title, right_title, ...}` in `plugin.yaml` and implement `get_ui_state(now, settings)` + `handle_action(action, payload, now, settings)` on `BasePlugin`.
+  3. For plugins needing custom HTML/CSS/JS widgets (time pickers, custom grids, charts) that evolve independently of core Docker rebuilds, declare `ui_panel: {type: custom_page, tab_label, entry: ui/index.html}` and place assets inside `./plugins/<plugin_id>/ui/`. Core serves them strictly jailed at `GET /api/plugins/{id}/ui/{asset_path}` (`Cache-Control: no-store`), embeds them in a sandboxed iframe (`sandbox="allow-scripts allow-forms"`), and scopes a `window.postMessage` bridge (`bytesloth:getView`, `bytesloth:action`, `bytesloth:resize`, `bytesloth:toast`) strictly to that plugin's own API.
 
 
 

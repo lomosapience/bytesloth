@@ -1340,6 +1340,14 @@ textarea:focus {
   white-space: nowrap;
 }
 
+.plugin-custom-iframe {
+  width: 100%;
+  border: none;
+  border-radius: 12px;
+  background: transparent;
+  display: block;
+}
+
 .tracker-banner {
   margin-top: 10px;
   padding: 10px 12px;

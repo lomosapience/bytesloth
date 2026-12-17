@@ -1875,6 +1875,120 @@
     `;
   }
 
+  function renderCustomPluginPage(pluginId, data) {
+    const panelEl = document.getElementById(`tab-plugin-${pluginId}`);
+    if (!panelEl || !data) return;
+    const spec = data.ui_panel || {};
+    const version = String(data.version || "1");
+    const rawEntry = String(spec.entry || "ui/index.html").replace(/^\/+/, "");
+    const entryRel = rawEntry.startsWith("ui/") ? rawEntry.slice(3) : rawEntry;
+    const targetSrc = `/api/plugins/${encodeURIComponent(pluginId)}/ui/${entryRel}?v=${encodeURIComponent(version)}`;
+
+    let iframe = panelEl.querySelector("iframe.plugin-custom-iframe");
+    if (iframe && iframe.dataset.version === version && iframe.dataset.entry === entryRel) {
+      try {
+        iframe.contentWindow?.postMessage({ type: "bytesloth:view", data }, "*");
+      } catch (_) {
+        // Ignore cross-origin frame startup race
+      }
+      return;
+    }
+
+    const defaultHeight = Math.max(260, Math.min(3000, Number(spec.height || 720)));
+    panelEl.innerHTML = "";
+    iframe = document.createElement("iframe");
+    iframe.className = "plugin-custom-iframe";
+    iframe.dataset.pluginId = pluginId;
+    iframe.dataset.version = version;
+    iframe.dataset.entry = entryRel;
+    iframe.setAttribute("sandbox", "allow-scripts allow-forms");
+    iframe.setAttribute("title", `${spec.tab_label || data.name || pluginId} Panel`);
+    iframe.style.height = `${defaultHeight}px`;
+    iframe.src = targetSrc;
+    iframe.addEventListener("load", () => {
+      try {
+        iframe.contentWindow?.postMessage({ type: "bytesloth:view", data }, "*");
+      } catch (_) {}
+    });
+    panelEl.appendChild(iframe);
+  }
+
+  // Scoped postMessage bridge: each sandboxed custom_page iframe can ONLY access its own plugin API
+  window.addEventListener("message", async (event) => {
+    const msg = event.data;
+    if (!msg || typeof msg !== "object" || typeof msg.type !== "string" || !msg.type.startsWith("bytesloth:")) {
+      return;
+    }
+    const iframes = dynamicPluginPanels
+      ? Array.from(dynamicPluginPanels.querySelectorAll("iframe.plugin-custom-iframe"))
+      : [];
+    const iframe = iframes.find((el) => el.contentWindow === event.source);
+    if (!iframe) return;
+
+    const pluginId = iframe.dataset.pluginId;
+    if (!pluginId) return;
+
+    const reply = (payload) => {
+      try {
+        event.source?.postMessage(payload, "*");
+      } catch (_) {}
+    };
+
+    if (msg.type === "bytesloth:resize") {
+      const h = Number(msg.height);
+      if (Number.isFinite(h)) {
+        const clamped = Math.max(260, Math.min(3000, Math.ceil(h)));
+        iframe.style.height = `${clamped}px`;
+      }
+      return;
+    }
+
+    if (msg.type === "bytesloth:toast") {
+      if (msg.message) showToast(String(msg.message).slice(0, 120));
+      return;
+    }
+
+    if (msg.type === "bytesloth:getView") {
+      try {
+        const data = await apiJson(`/api/plugins/${encodeURIComponent(pluginId)}/view`);
+        const badgeEl = document.getElementById(`tab-badge-plugin-${pluginId}`);
+        if (badgeEl && data.view && data.view.badge !== undefined && data.view.badge !== null) {
+          badgeEl.textContent = String(data.view.badge);
+        }
+        reply({ type: "bytesloth:response", reqId: msg.reqId, ok: true, data });
+      } catch (err) {
+        reply({ type: "bytesloth:response", reqId: msg.reqId, ok: false, error: err.message });
+      }
+      return;
+    }
+
+    if (msg.type === "bytesloth:action") {
+      const actionName = String(msg.action || "").trim();
+      if (!actionName) {
+        reply({ type: "bytesloth:response", reqId: msg.reqId, ok: false, error: "Missing action name" });
+        return;
+      }
+      try {
+        const res = await apiJson(
+          `/api/plugins/${encodeURIComponent(pluginId)}/action/${encodeURIComponent(actionName)}`,
+          {
+            method: "POST",
+            body: JSON.stringify({ payload: msg.payload || {} }),
+          }
+        );
+        const badgeEl = document.getElementById(`tab-badge-plugin-${pluginId}`);
+        if (badgeEl && res.view && res.view.badge !== undefined && res.view.badge !== null) {
+          badgeEl.textContent = String(res.view.badge);
+        }
+        if (res.message) showToast(res.message);
+        reply({ type: "bytesloth:response", reqId: msg.reqId, ok: true, data: res });
+      } catch (err) {
+        showToast(`Error: ${err.message}`);
+        reply({ type: "bytesloth:response", reqId: msg.reqId, ok: false, error: err.message });
+      }
+    }
+  });
+
   function renderDynamicPluginPanel(pluginId, data, { forceDomRefresh = false } = {}) {
     const panelEl = document.getElementById(`tab-plugin-${pluginId}`);
     const badgeEl = document.getElementById(`tab-badge-plugin-${pluginId}`);
@@ -1884,6 +1998,11 @@
     const view = data.view || {};
     if (badgeEl && view.badge !== undefined && view.badge !== null) {
       badgeEl.textContent = String(view.badge);
+    }
+
+    if (spec.type === "custom_page") {
+      renderCustomPluginPage(pluginId, data);
+      return;
     }
 
     const sig = JSON.stringify({

@@ -494,7 +494,41 @@ def create_app(
             offline_minutes=body.offline_minutes,
         )
 
-    # ---- Generic Plugin Declarative UI & Action Bridge ----
+    # ---- Generic Plugin Declarative UI, Custom Pages & Action Bridge ----
+
+    _ALLOWED_PLUGIN_UI_EXTS = frozenset(
+        {".html", ".css", ".js", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".json", ".txt"}
+    )
+
+    @app.get("/api/plugins/{plugin_id}/ui/{asset_path:path}")
+    async def get_plugin_ui_asset(plugin_id: str, asset_path: str) -> FileResponse:
+        svc: ByteSlothService = app.state.service
+        lp = svc.plugin_manager.get_plugin(plugin_id)
+        if lp is None:
+            raise HTTPException(status_code=404, detail=f"Unknown plugin: {plugin_id}")
+
+        ui_root = (lp.plugin_dir / "ui").resolve()
+        if not ui_root.is_dir():
+            raise HTTPException(status_code=404, detail=f"Plugin '{plugin_id}' has no ui/ directory")
+
+        clean_rel = (asset_path or "index.html").strip().lstrip("/")
+        if not clean_rel or "\x00" in clean_rel or ".." in Path(clean_rel).parts:
+            raise HTTPException(status_code=400, detail="Invalid UI asset path")
+
+        target = (ui_root / clean_rel).resolve()
+        if not target.is_relative_to(ui_root) or not target.is_file():
+            raise HTTPException(status_code=404, detail="UI asset not found")
+
+        if target.suffix.lower() not in _ALLOWED_PLUGIN_UI_EXTS:
+            raise HTTPException(status_code=403, detail="Disallowed UI asset file type")
+
+        return FileResponse(
+            target,
+            headers={
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     @app.get("/api/plugins/{plugin_id}/view")
     async def get_plugin_ui_view(plugin_id: str) -> dict[str, Any]:
