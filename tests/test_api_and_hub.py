@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import shutil
+import zipfile
 from io import BytesIO
 from pathlib import Path
 
@@ -17,16 +19,68 @@ from app.main import create_app
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
+def _make_hub_zip(plugin_id: str, name: str, scenario_id: str, emotion: str, setting_key: str) -> bytes:
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            f"{plugin_id}/plugin.yaml",
+            f"id: {plugin_id}\n"
+            f"name: {name}\n"
+            "version: \"1.0.0\"\n"
+            "priority: 85\n"
+            "sprites:\n"
+            f"  {emotion}: Test sprite.\n"
+            "settings:\n"
+            f"  - key: {setting_key}\n"
+            "    label: Test Setting\n"
+            "    type: string\n"
+            "    default: \"\"\n",
+        )
+        zf.writestr(
+            f"{plugin_id}/provider.py",
+            "from app.core.plugin_base import BasePlugin, PluginContext, Scenario\n"
+            "class Plugin(BasePlugin):\n"
+            "    async def fetch_context(self, now, settings):\n"
+            "        return None\n"
+            "    def get_preview_scenarios(self):\n"
+            "        return [Scenario(\n"
+            f"            id='{scenario_id}',\n"
+            "            label='Test Scenario',\n"
+            "            plugin_id=self.manifest.id,\n"
+            f"            context=PluginContext(badge='TEST', summary='Simulated', preferred_emotion='{emotion}', fallback_captions=['Test OK']),\n"
+            "        )]\n",
+        )
+    return buf.getvalue()
+
+
 def test_api_dashboard_and_plugin_hub_install(tmp_path: Path) -> None:
     plugins_dir = tmp_path / "plugins"
     shutil.copytree(PROJECT_ROOT / "plugins", plugins_dir)
+
+    hub_dir = tmp_path / "hub_registry"
+    hub_dir.mkdir()
+    docker_zip = _make_hub_zip("docker_health_monitor", "Docker & HTTP Health Monitor", "docker_service_down", "alert_down", "endpoints")
+    sl_zip = _make_hub_zip("stockholm_transit_alert", "Stockholm SL Transit Alert", "sl_delay", "alert", "line_filter")
+    (hub_dir / "docker_health_monitor.zip").write_bytes(docker_zip)
+    (hub_dir / "stockholm_transit_alert.zip").write_bytes(sl_zip)
+    (hub_dir / "catalog.json").write_text(
+        json.dumps(
+            {
+                "plugins": [
+                    {"id": "docker_health_monitor", "name": "Docker & HTTP Health Monitor", "version": "1.0.0", "priority": 90, "package": "docker_health_monitor.zip", "description": "Test docker monitor"},
+                    {"id": "stockholm_transit_alert", "name": "Stockholm SL Transit Alert", "version": "1.0.0", "priority": 82, "package": "stockholm_transit_alert.zip", "description": "Test transit"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
 
     settings = Settings(
         display_backend="mock",
         gemini_api_key="",
         plugins_dir=str(plugins_dir),
         data_dir=str(tmp_path / "data"),
-        hub_registry_dir=str(PROJECT_ROOT / "hub_registry"),
+        hub_registry_dir=str(hub_dir),
         full_refresh_every=3,
     )
     pm = PluginManager(settings)
@@ -86,7 +140,7 @@ def test_api_dashboard_and_plugin_hub_install(tmp_path: Path) -> None:
         assert r_sim.json()["frame"]["emotion"] == "alert_down"
 
         # 5. Upload .zip directly via /api/hub/upload
-        sl_zip_bytes = (PROJECT_ROOT / "hub_registry" / "stockholm_transit_alert.zip").read_bytes()
+        sl_zip_bytes = (hub_dir / "stockholm_transit_alert.zip").read_bytes()
         r_upload = client.post(
             "/api/hub/upload",
             files={"file": ("stockholm_transit_alert.zip", sl_zip_bytes, "application/zip")},

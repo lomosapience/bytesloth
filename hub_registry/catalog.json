@@ -1,20 +1,3 @@
 {
-  "plugins": [
-    {
-      "id": "docker_health_monitor",
-      "name": "Docker & HTTP Health Monitor",
-      "version": "1.0.0",
-      "priority": 90,
-      "package": "docker_health_monitor.zip",
-      "description": "Monitors local/homelab HTTP health endpoints and alerts ByteSloth when a service goes down."
-    },
-    {
-      "id": "stockholm_transit_alert",
-      "name": "Stockholm SL Transit Alert",
-      "version": "1.0.0",
-      "priority": 82,
-      "package": "stockholm_transit_alert.zip",
-      "description": "Watches keyless Stockholm SL disruption feeds for your Tunnelbana or Pendeltag line."
-    }
-  ]
+  "plugins": []
 }

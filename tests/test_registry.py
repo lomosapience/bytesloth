@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import shutil
+import zipfile
 from pathlib import Path
 
 import httpx
@@ -33,12 +35,37 @@ def test_github_raw_to_contents_api_conversion() -> None:
     assert github_raw_to_contents_api("https://example.com/registry.json") is None
 
 
+def _make_sample_plugin_zip(plugin_id: str, name: str, version: str = "1.2.0") -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            f"{plugin_id}/plugin.yaml",
+            f"id: {plugin_id}\n"
+            f"name: {name}\n"
+            f"version: \"{version}\"\n"
+            "priority: 75\n"
+            "sprites:\n"
+            "  healthy: Calm sloth.\n"
+            "  alert_down: Alert sloth.\n",
+        )
+        zf.writestr(
+            f"{plugin_id}/provider.py",
+            "from app.core.plugin_base import BasePlugin, PluginContext, Scenario\n"
+            "class Plugin(BasePlugin):\n"
+            "    async def fetch_context(self, now, settings):\n"
+            "        return None\n"
+            "    def get_preview_scenarios(self):\n"
+            "        return []\n",
+        )
+    return buf.getvalue()
+
+
 def test_registry_seeding_auth_header_sha256_and_install(tmp_path: Path) -> None:
     plugins_dir = tmp_path / "plugins"
     shutil.copytree(PROJECT_ROOT / "plugins", plugins_dir)
     data_dir = tmp_path / "data"
 
-    zip_bytes = (PROJECT_ROOT / "hub_registry" / "docker_health_monitor.zip").read_bytes()
+    zip_bytes = _make_sample_plugin_zip("docker_health_monitor", "Docker Health Monitor", "1.2.0")
     valid_sha = hashlib.sha256(zip_bytes).hexdigest()
 
     seen_auth_headers: list[str] = []
