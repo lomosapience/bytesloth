@@ -29,6 +29,52 @@ OFFLINE_DECK_REFRESH_HOURS = 6
 RECONNECTION_THRESHOLD_MINUTES = 30
 MAX_CORE_MEMORIES = 40
 MAX_EPISODIC_ENTRIES = 250
+MAX_CAPTIONS_PER_BUCKET = 12
+LOCAL_BRAIN_MAX_CABIN_FEVER = 30
+
+COZY_MORALE_PLUGINS: frozenset[str] = frozenset(
+    {"swedish_fika", "tarantino_fan", "weekend_dj", "daily_hobbies", "iss_overhead", "solar_flare"}
+)
+
+EXTENDED_OFFLINE_DECK: dict[str, list[str]] = {
+    "local_brain": [
+        "Cloud LLM sleeping. Local sloth brain handling desk duty.",
+        "Zero-token mode active. Saving cloud credits for big thoughts.",
+        "Running purely on Pi Zero silicon and cached sarcasm.",
+        "API resting, Wi-Fi alive. Autonomous Soul at the helm.",
+        "No external model needed. My local neurons still compile.",
+        "Frugal cyber-sloth mode: 0 tokens spent, 100% desk vibes.",
+    ],
+    "morning": [
+        "Morning boot sequence. Coffee cache warming up slowly.",
+        "Fresh day on the desk. Scanning inbox with one open eye.",
+        "Early local thought: caffeine first, architecture second.",
+        "Sunrise in Stockholm. Still buffering morning motivation.",
+        "Good morning, localhost. Ready for slow, steady progress.",
+    ],
+    "afternoon": [
+        "Midday rhythm on the desk. Fika radar quietly pinging.",
+        "Afternoon focus check. One commit at a time, no rush.",
+        "Local clock says afternoon. Energy steady, sarcasm armed.",
+        "Cruising through the afternoon on 1-bit monochrome calm.",
+    ],
+    "evening": [
+        "Evening desk glow. Winding down threads and sipping warm tea.",
+        "Golden hour over Stockholm. Time to close stray tabs.",
+        "Evening mode: swapping Jira thoughts for cinema and music.",
+        "Long day logged. E-ink pixels looking crisp tonight.",
+    ],
+    "rainy": [
+        "Rainy outside, cozy inside. Peak weather for localhost life.",
+        "Stockholm drizzle detected. Staying dry behind 1-bit glass.",
+        "Wet clouds overhead. Great excuse for hot coffee and indoor code.",
+    ],
+    "cold": [
+        "Freezing outside. Good thing this tiny Pi runs warm and cozy.",
+        "Chilly Nordic air out there. Extra hoodie layer engaged.",
+        "Crisp cold day in Stockholm. Keeping the desk morale warm.",
+    ],
+}
 
 MOOD_BUCKETS: tuple[str, ...] = (
     "idle",
@@ -464,9 +510,10 @@ class SoulEngine:
         *,
         step_minutes: int = 15,
         force_step: bool = False,
+        network_online: bool = False,
         now_utc: datetime | None = None,
     ) -> SoulIdentity:
-        """Increment offline_minutes and gradually raise cabin_fever (0 -> 100)."""
+        """Increment offline_minutes and raise cabin_fever (capped gently when only LLM is down)."""
         now = now_utc or datetime.now(timezone.utc)
         if not self.identity.offline_since_iso:
             self.identity.offline_since_iso = now.isoformat(timespec="seconds")
@@ -488,13 +535,107 @@ class SoulEngine:
             else:
                 self.identity.offline_minutes = max(self.identity.offline_minutes, wall_mins)
 
-        # Smooth curve: ~24 at 30m, ~43 at 60m (>40 mild), ~75 at 110m (deep), 100 at ~150m
-        computed_cf = min(100, int(self.identity.offline_minutes * 0.65) + 4)
-        self.identity.cabin_fever = clamp_trait(max(self.identity.cabin_fever, computed_cf))
-        if self.identity.cabin_fever >= 40:
-            self.identity.morale = clamp_trait(max(15, self.identity.morale - 2))
+        if network_online:
+            # Wi-Fi/internet is up; only external LLM is unreachable/quota-limited.
+            # Stay in cheerful Local Brain Mode without false solitary-confinement panic.
+            computed_cf = min(
+                LOCAL_BRAIN_MAX_CABIN_FEVER,
+                int(self.identity.offline_minutes * 0.25) + 4,
+            )
+            self.identity.cabin_fever = clamp_trait(
+                min(LOCAL_BRAIN_MAX_CABIN_FEVER, max(self.identity.cabin_fever, computed_cf))
+            )
+            if self.identity.morale > 55:
+                self.identity.morale = clamp_trait(self.identity.morale - 1)
+        else:
+            # True network isolation: ~24 at 30m, ~43 at 60m (>40 mild), ~75 at 110m (deep), 100 at ~150m
+            computed_cf = min(100, int(self.identity.offline_minutes * 0.65) + 4)
+            self.identity.cabin_fever = clamp_trait(max(self.identity.cabin_fever, computed_cf))
+            if self.identity.cabin_fever >= 40:
+                self.identity.morale = clamp_trait(max(15, self.identity.morale - 2))
         self._save_identity()
         return self.identity
+
+    def tick_local_autonomy(
+        self,
+        *,
+        plugin_id: str,
+        emotion: str,
+        hour: int,
+        ambient_data: dict[str, Any] | None = None,
+    ) -> list[CoreMemory]:
+        """Deterministic zero-LLM trait drift & milestone distillation so Soul keeps evolving offline."""
+        amb = ambient_data or {}
+        changed = False
+        new_milestones: list[CoreMemory] = []
+
+        # Natural circadian caffeine_need curve
+        if plugin_id == "swedish_fika" or emotion in {"coffee", "fika_cozy", "fika_eating", "idle_coffee"}:
+            new_caf = clamp_trait(self.identity.caffeine_need - 8)
+            if new_caf != self.identity.caffeine_need:
+                self.identity.caffeine_need = new_caf
+                changed = True
+        elif 8 <= hour <= 11 or 13 <= hour <= 15:
+            new_caf = clamp_trait(self.identity.caffeine_need + 2)
+            if new_caf != self.identity.caffeine_need:
+                self.identity.caffeine_need = new_caf
+                changed = True
+
+        # Cozy/fun local plugins lift morale & curiosity even without cloud LLM
+        if plugin_id in COZY_MORALE_PLUGINS:
+            new_morale = clamp_trait(self.identity.morale + 3)
+            new_curiosity = clamp_trait(self.identity.curiosity + 1)
+            if new_morale != self.identity.morale or new_curiosity != self.identity.curiosity:
+                self.identity.morale = new_morale
+                self.identity.curiosity = new_curiosity
+                changed = True
+
+        # Automatic zero-LLM milestones
+        days = self.sync_days_alive()
+        existing_lower = {m.text.lower() for m in self.memories}
+        for mark in (7, 30, 100, 365):
+            if days >= mark:
+                txt = f"Reached {mark} days alive on the desk e-ink screen."
+                if txt.lower() not in existing_lower:
+                    new_milestones.append(
+                        self.add_memory(
+                            txt,
+                            category="milestone",
+                            source="milestone",
+                            provider_imprint="On-Device Autonomous Soul",
+                        )
+                    )
+                    existing_lower.add(txt.lower())
+
+        temp_c = amb.get("temp_c")
+        if isinstance(temp_c, (int, float)) and temp_c <= -5:
+            txt = f"Endured a freezing {int(round(temp_c))}C Nordic winter day in Stockholm."
+            if txt.lower() not in existing_lower:
+                new_milestones.append(
+                    self.add_memory(
+                        txt,
+                        category="weather",
+                        source="milestone",
+                        provider_imprint="On-Device Autonomous Soul",
+                    )
+                )
+
+        cpu_temp = amb.get("cpu_temp_c")
+        if isinstance(cpu_temp, (int, float)) and cpu_temp >= 72:
+            txt = f"Kept calm on the desk when Pi CPU spiked to {int(round(cpu_temp))}C."
+            if txt.lower() not in existing_lower:
+                new_milestones.append(
+                    self.add_memory(
+                        txt,
+                        category="routine",
+                        source="milestone",
+                        provider_imprint="On-Device Autonomous Soul",
+                    )
+                )
+
+        if changed:
+            self._save_identity()
+        return new_milestones
 
     def simulate_isolation(
         self,
@@ -602,7 +743,196 @@ class SoulEngine:
                 return clean
         return sanitize_caption(pool[len(recent_captions) % len(pool)])
 
-    def needs_deck_refresh(self, now_utc: datetime | None = None) -> bool:
+    def get_plugin_replay_captions(self, plugin_id: str, limit: int = 12) -> list[str]:
+        """Harvest past successful LLM captions for `plugin_id` from episodic memory."""
+        seen: set[str] = set()
+        out: list[str] = []
+        for e in self._episodic:
+            if not e.used_llm or e.plugin_id != plugin_id:
+                continue
+            clean = sanitize_caption(e.caption)
+            if clean and clean.lower() not in seen:
+                seen.add(clean.lower())
+                out.append(clean)
+                if len(out) >= limit:
+                    break
+        return out
+
+    def choose_offline_emotion(
+        self,
+        *,
+        plugin_id: str,
+        valid_emotions: list[str],
+        preferred_emotion: str | None = None,
+        previous_emotion: str | None = None,
+        hour: int = 12,
+        ambient_data: dict[str, Any] | None = None,
+    ) -> str:
+        """Pick a trait- & context-aware offline sprite with anti-repeat rotation for idle plugins."""
+        if not valid_emotions:
+            return preferred_emotion or "smug"
+
+        # Costumed / role-specific plugins keep their explicit preferred sprite
+        if plugin_id != "core_hoodie":
+            if preferred_emotion and preferred_emotion in valid_emotions:
+                return preferred_emotion
+            return valid_emotions[0]
+
+        amb = ambient_data or {}
+        candidates: list[str] = []
+
+        if self.identity.cabin_fever >= 40 or self.identity.morale <= 40:
+            candidates.extend(["bored", "facepalm", "shocked"])
+        if self.identity.caffeine_need >= 70 or 7 <= hour <= 10:
+            candidates.extend(["coffee", "bored", "coding"])
+        if 10 <= hour <= 16:
+            candidates.extend(["coding", "idea", "smug", "thumbs_up"])
+        elif 17 <= hour <= 21:
+            candidates.extend(["vibing", "smug", "thumbs_up", "coffee"])
+        else:
+            candidates.extend(["bored", "smug", "vibing"])
+
+        if isinstance(amb.get("cpu_temp_c"), (int, float)) and amb["cpu_temp_c"] >= 65:
+            candidates.insert(0, "shocked")
+        if preferred_emotion and preferred_emotion in valid_emotions:
+            candidates.append(preferred_emotion)
+
+        # Deduplicate preserving priority order and filtering to valid sprites (excluding sleep)
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for em in candidates + list(valid_emotions):
+            if em in valid_emotions and em != "sleep" and em not in seen:
+                seen.add(em)
+                ordered.append(em)
+
+        if not ordered:
+            return valid_emotions[0]
+
+        # Rotate away from previous_emotion so ByteSloth never freezes in one pose offline
+        if previous_emotion and len(ordered) > 1:
+            for em in ordered:
+                if em != previous_emotion:
+                    return em
+        return ordered[0]
+
+    def compose_offline_caption(
+        self,
+        *,
+        plugin_id: str,
+        hour: int,
+        day_of_week: str,
+        recent_captions: list[str],
+        ambient_data: dict[str, Any] | None = None,
+        plugin_fallbacks: list[str] | None = None,
+    ) -> str:
+        """Build a fresh, context-aware offline caption from telemetry, memories, replay bank, and deck."""
+        amb = ambient_data or {}
+        recent_lower = {c.lower() for c in recent_captions}
+        stage = self.cabin_fever_stage()
+
+        # True isolation cabin fever takes priority for core idle/fika voice
+        if stage in {"mild", "deep"} and plugin_id in {"core_hoodie", "swedish_fika"}:
+            return self.pick_offline_caption(
+                "cabin_fever_deep" if stage == "deep" else "cabin_fever_mild",
+                recent_captions,
+            )
+
+        candidates: list[str] = []
+        network_online = amb.get("online") is not False
+
+        # 1. Dynamic live telemetry lines (weather, Pi vitals, days alive, core memories)
+        temp_c = amb.get("temp_c")
+        weather_desc = str(amb.get("weather") or amb.get("condition") or "").strip().lower()
+        cpu_temp = amb.get("cpu_temp_c")
+        ram_pct = amb.get("ram_pct")
+        days = self.sync_days_alive()
+
+        if isinstance(temp_c, (int, float)):
+            t_int = int(round(temp_c))
+            if any(w in weather_desc for w in ("rain", "drizzle", "shower")):
+                candidates.append(f"{t_int}C and rainy in Stockholm. Cozy day inside localhost.")
+            elif any(w in weather_desc for w in ("snow", "sleet")):
+                candidates.append(f"{t_int}C snow outside. Keeping 1-bit desk vibes warm.")
+            elif t_int <= 2:
+                candidates.append(f"{t_int}C in Stockholm. Extra hoodie layer and warm coffee.")
+            elif t_int >= 18:
+                candidates.append(f"{t_int}C outside. Even a cyber-sloth respects sunshine.")
+            else:
+                candidates.append(f"{t_int}C in Stockholm. Local brain running crisp and free.")
+
+        if isinstance(cpu_temp, (int, float)):
+            cpu_i = int(round(cpu_temp))
+            if isinstance(ram_pct, (int, float)):
+                candidates.append(f"Pi CPU {cpu_i}C, RAM {int(round(ram_pct))}%. Local soul steady.")
+            else:
+                candidates.append(f"Pi silicon at {cpu_i}C. Zero cloud tokens spent today.")
+
+        if days >= 1:
+            candidates.append(
+                f"Day {days} on this desk. Morale {self.identity.morale}%, sarcasm armed."
+            )
+
+        if self.identity.caffeine_need >= 70:
+            candidates.append(
+                f"Caffeine need at {self.identity.caffeine_need}%. Local brain requests fika."
+            )
+
+        # Surface distilled core memories naturally
+        for mem in self.memories[:4]:
+            snippet = sanitize_caption(mem.text, max_length=48).rstrip(".")
+            if len(snippet) >= 12:
+                candidates.append(f"Memory flash: {snippet}.")
+
+        # 2. Personal per-plugin past LLM quip replay bank (keeps your sloth's learned voice!)
+        candidates.extend(self.get_plugin_replay_captions(plugin_id, limit=6))
+
+        # 3. Plugin-provided fallback captions
+        if plugin_fallbacks:
+            candidates.extend(plugin_fallbacks)
+
+        # 4. Extended situational & cached mood buckets
+        if network_online and self.identity.offline_minutes > 0:
+            candidates.extend(EXTENDED_OFFLINE_DECK["local_brain"])
+        if any(w in weather_desc for w in ("rain", "drizzle", "shower")):
+            candidates.extend(EXTENDED_OFFLINE_DECK["rainy"])
+        if isinstance(temp_c, (int, float)) and temp_c <= 2:
+            candidates.extend(EXTENDED_OFFLINE_DECK["cold"])
+        if 6 <= hour < 12:
+            candidates.extend(EXTENDED_OFFLINE_DECK["morning"])
+        elif 12 <= hour < 17:
+            candidates.extend(EXTENDED_OFFLINE_DECK["afternoon"])
+        elif 17 <= hour < 22:
+            candidates.extend(EXTENDED_OFFLINE_DECK["evening"])
+
+        mood = self.select_offline_mood(hour=hour, day_of_week=day_of_week)
+        candidates.extend(self.deck.captions.get(mood) or DEFAULT_OFFLINE_DECK[mood])
+        candidates.extend(self.deck.captions.get("idle") or DEFAULT_OFFLINE_DECK["idle"])
+
+        # Pick first unseen candidate (rotate deterministically by total_thoughts so order varies across cycles)
+        cleaned_pool: list[str] = []
+        seen_pool: set[str] = set()
+        for raw in candidates:
+            c = sanitize_caption(str(raw))
+            if c and c.lower() not in seen_pool:
+                seen_pool.add(c.lower())
+                cleaned_pool.append(c)
+
+        if not cleaned_pool:
+            return self.pick_offline_caption(mood, recent_captions)
+
+        offset = self.identity.total_thoughts % len(cleaned_pool)
+        rotated = cleaned_pool[offset:] + cleaned_pool[:offset]
+        for c in rotated:
+            if c.lower() not in recent_lower:
+                return c
+        return rotated[0]
+
+    def needs_deck_refresh(
+        self,
+        now_utc: datetime | None = None,
+        *,
+        refresh_hours: int = OFFLINE_DECK_REFRESH_HOURS,
+    ) -> bool:
         now = now_utc or datetime.now(timezone.utc)
         if (
             self._last_deck_attempt_utc is not None
@@ -615,23 +945,28 @@ class SoulEngine:
             updated_dt = datetime.fromisoformat(self.deck.updated_at)
             if updated_dt.tzinfo is None:
                 updated_dt = updated_dt.replace(tzinfo=timezone.utc)
-            return (now - updated_dt) >= timedelta(hours=OFFLINE_DECK_REFRESH_HOURS)
+            return (now - updated_dt) >= timedelta(hours=max(1, int(refresh_hours)))
         except ValueError:
             return True
 
     async def refresh_offline_deck(
-        self, router: ModelRouter, *, recent_context: str = ""
+        self,
+        router: ModelRouter,
+        *,
+        recent_context: str = "",
+        items_per_bucket: int = 5,
     ) -> bool:
-        """Pre-generate 25 fresh mood-tagged captions via the active LLM and cache to offline_deck.json."""
+        """Pre-generate fresh mood-tagged captions via the active LLM and merge into rolling reservoir."""
         self._last_deck_attempt_utc = datetime.now(timezone.utc)
         if not router.has_enabled_providers():
             return False
 
-        soul_ctx = self.format_soul_context_for_prompt(memory_limit=6)
+        per_bucket = max(5, min(MAX_CAPTIONS_PER_BUCKET, int(items_per_bucket)))
+        soul_ctx = self.format_soul_context_for_prompt(memory_limit=8)
         prompt = (
             f"Soul State:\n{json.dumps(soul_ctx, ensure_ascii=True, indent=2)}\n\n"
             f"Recent Context: {recent_context or 'Regular developer desk day in Stockholm.'}\n\n"
-            f"Generate 5 witty, non-repetitive English captions (<= 70 ASCII chars each, no emojis) "
+            f"Generate {per_bucket} witty, non-repetitive English captions (<= 70 ASCII chars each, no emojis) "
             f"for EACH bucket: `idle`, `night`, `weekend`, `cabin_fever_mild`, `cabin_fever_deep`."
         )
         res = await router.generate_structured(
@@ -639,7 +974,7 @@ class SoulEngine:
             system_instruction=DECK_SYSTEM_PROMPT,
             user_prompt=prompt,
             temperature=0.9,
-            max_output_tokens=900,
+            max_output_tokens=max(900, per_bucket * 160),
         )
         if res is None:
             return False
@@ -649,16 +984,24 @@ class SoulEngine:
         total_added = 0
         for bucket in MOOD_BUCKETS:
             raw_list = getattr(out, bucket, []) or []
-            cleaned = []
+            existing_list = (
+                list(self.deck.captions.get(bucket) or [])
+                if self.deck.generated_by != "builtin-seed"
+                else []
+            )
+            merged: list[str] = []
             seen: set[str] = set()
-            for line in raw_list:
+            # New LLM captions go first, followed by prior cached captions up to rolling cap
+            for line in list(raw_list) + existing_list:
                 c = sanitize_caption(str(line))
                 if c and c.lower() not in seen:
                     seen.add(c.lower())
-                    cleaned.append(c)
-            if len(cleaned) >= 2:
-                updated_buckets[bucket] = cleaned[:8]
-                total_added += len(cleaned[:8])
+                    merged.append(c)
+                if len(merged) >= MAX_CAPTIONS_PER_BUCKET:
+                    break
+            if len(merged) >= 2:
+                updated_buckets[bucket] = merged
+                total_added += len(merged)
             else:
                 updated_buckets[bucket] = list(self.deck.captions.get(bucket) or DEFAULT_OFFLINE_DECK[bucket])
 
@@ -672,17 +1015,33 @@ class SoulEngine:
         )
         self._save_deck()
         logger.info(
-            "Pre-cached %d offline survival captions via %s [%s]",
+            "Pre-cached %d offline survival captions (rolling reservoir) via %s [%s]",
             total_added,
             res.provider_name,
             res.model,
         )
         return True
 
-    # ---- Autonomous Reflection Loop (every 6 LLM cycles) ----
+    # ---- Autonomous Reflection Loop (dynamic cadence by Brain Power) ----
 
-    def should_reflect(self) -> bool:
-        return self.identity.llm_cycles_since_reflection >= REFLECTION_CYCLE_INTERVAL
+    def should_reflect(self, reflection_interval: int = REFLECTION_CYCLE_INTERVAL) -> bool:
+        return self.identity.llm_cycles_since_reflection >= max(1, int(reflection_interval))
+
+    def get_autonomous_health_summary(self) -> dict[str, Any]:
+        """Compact Autonomous Soul readiness summary for Evolution Engine & Admin Dashboard."""
+        deck_counts = {k: len(v) for k, v in self.deck.captions.items()}
+        replay_count = len({e.caption.lower() for e in self._episodic if e.used_llm and e.caption})
+        return {
+            "offline_deck_total": sum(deck_counts.values()),
+            "offline_deck_by_bucket": deck_counts,
+            "offline_deck_generated_by": self.deck.generated_by,
+            "offline_deck_updated_at": self.deck.updated_at,
+            "plugin_replay_bank_size": replay_count,
+            "core_memory_count": len(self.memories),
+            "offline_minutes": self.identity.offline_minutes,
+            "cabin_fever": self.identity.cabin_fever,
+            "cabin_fever_stage": self.cabin_fever_stage(),
+        }
 
     async def run_reflection(self, router: ModelRouter) -> dict[str, Any]:
         """Distill recent episodic logs into core_memories.json and subtly drift personality traits."""

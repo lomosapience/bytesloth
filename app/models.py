@@ -221,6 +221,9 @@ class EventMappingOutput(BaseModel):
 # ---- v2.0 Priority Model Router & Autonomous Soul Schemas ----
 
 
+BrainPowerLevel = Literal["eco", "balanced", "turbo"]
+
+
 class ModelProviderConfig(BaseModel):
     """Single LLM provider entry persisted in `./data/models_chain.json`."""
 
@@ -233,6 +236,7 @@ class ModelProviderConfig(BaseModel):
     timeout_sec: float = Field(default=10.0, ge=1.0, le=120.0)
     enabled: bool = True
     priority: int = Field(default=1, ge=1)
+    brain_power: BrainPowerLevel = "eco"
 
 
 class ModelProviderCreateRequest(BaseModel):
@@ -244,6 +248,7 @@ class ModelProviderCreateRequest(BaseModel):
     timeout_sec: float = Field(default=10.0, ge=1.0, le=120.0)
     enabled: bool = True
     priority: int | None = Field(default=None, ge=1)
+    brain_power: BrainPowerLevel = "eco"
 
 
 class ModelProviderUpdateRequest(BaseModel):
@@ -256,6 +261,7 @@ class ModelProviderUpdateRequest(BaseModel):
     timeout_sec: float | None = Field(default=None, ge=1.0, le=120.0)
     enabled: bool | None = None
     priority: int | None = Field(default=None, ge=1)
+    brain_power: BrainPowerLevel | None = None
 
 
 class ModelMoveRequest(BaseModel):

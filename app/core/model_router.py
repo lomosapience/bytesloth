@@ -30,15 +30,145 @@ TModel = TypeVar("TModel", bound=BaseModel)
 
 GEMINI_OPENAI_COMPAT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 GEMINI_NATIVE_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
-DEFAULT_COOLDOWN_SECONDS = 300.0  # 5-minute circuit-breaker backoff
+DEFAULT_COOLDOWN_SECONDS = 300.0  # 5-minute default circuit-breaker backoff
+TRANSIENT_COOLDOWN_STEPS = (60.0, 120.0, 300.0)
+QUOTA_COOLDOWN_STEPS = (900.0, 1800.0, 3600.0)  # 15m -> 30m -> 60m for 429/quota exhaustion
 FAST_PROBE_TIMEOUT_SECONDS = 1.5
 PROBE_CACHE_TTL_SECONDS = 25.0
+
+
+@dataclass(frozen=True)
+class BrainPowerProfile:
+    """Resource/cadence profile controlling how deeply & frequently ByteSloth thinks and evolves."""
+
+    level: str  # "eco" | "balanced" | "turbo"
+    label: str
+    refresh_interval_minutes: int | None  # None = use Settings.refresh_interval_minutes
+    memory_limit: int
+    recent_log_limit: int
+    brain_max_output_tokens: int
+    reflection_interval: int
+    deck_refresh_hours: int
+    deck_items_per_bucket: int
+    evolution_interval_hours: int
+    evolution_max_output_tokens: int
+
+    def effective_refresh_minutes(self, configured_default: int = 15) -> int:
+        if self.refresh_interval_minutes is None:
+            return max(1, int(configured_default))
+        return max(1, int(self.refresh_interval_minutes))
+
+    def to_dict(self, configured_default: int = 15) -> dict[str, Any]:
+        return {
+            "level": self.level,
+            "label": self.label,
+            "refresh_interval_minutes": self.effective_refresh_minutes(configured_default),
+            "memory_limit": self.memory_limit,
+            "recent_log_limit": self.recent_log_limit,
+            "brain_max_output_tokens": self.brain_max_output_tokens,
+            "reflection_interval": self.reflection_interval,
+            "deck_refresh_hours": self.deck_refresh_hours,
+            "deck_items_per_bucket": self.deck_items_per_bucket,
+            "evolution_interval_hours": self.evolution_interval_hours,
+            "evolution_max_output_tokens": self.evolution_max_output_tokens,
+        }
+
+
+BRAIN_POWER_PROFILES: dict[str, BrainPowerProfile] = {
+    "eco": BrainPowerProfile(
+        level="eco",
+        label="Eco (Minimal Tokens)",
+        refresh_interval_minutes=None,
+        memory_limit=6,
+        recent_log_limit=8,
+        brain_max_output_tokens=260,
+        reflection_interval=6,
+        deck_refresh_hours=6,
+        deck_items_per_bucket=5,
+        evolution_interval_hours=24,
+        evolution_max_output_tokens=800,
+    ),
+    "balanced": BrainPowerProfile(
+        level="balanced",
+        label="Balanced",
+        refresh_interval_minutes=10,
+        memory_limit=12,
+        recent_log_limit=14,
+        brain_max_output_tokens=360,
+        reflection_interval=4,
+        deck_refresh_hours=3,
+        deck_items_per_bucket=8,
+        evolution_interval_hours=12,
+        evolution_max_output_tokens=1000,
+    ),
+    "turbo": BrainPowerProfile(
+        level="turbo",
+        label="Turbo (Local / Unlimited)",
+        refresh_interval_minutes=5,
+        memory_limit=20,
+        recent_log_limit=20,
+        brain_max_output_tokens=512,
+        reflection_interval=2,
+        deck_refresh_hours=1,
+        deck_items_per_bucket=12,
+        evolution_interval_hours=6,
+        evolution_max_output_tokens=1200,
+    ),
+}
+
+
+def get_brain_power_profile(level: str | None) -> BrainPowerProfile:
+    return BRAIN_POWER_PROFILES.get(str(level or "eco").strip().lower(), BRAIN_POWER_PROFILES["eco"])
+
+
+def classify_failure_cooldown(
+    error: str,
+    consecutive_failures: int,
+    default_cooldown: float = DEFAULT_COOLDOWN_SECONDS,
+) -> float:
+    """Choose error-aware circuit-breaker backoff: fast retry for blips, long backoff for 429 quotas."""
+    # Respect custom explicit test/config cooldown overrides
+    if abs(float(default_cooldown) - DEFAULT_COOLDOWN_SECONDS) > 0.01:
+        return float(default_cooldown)
+    low = (error or "").lower()
+    idx = min(max(0, consecutive_failures - 1), 2)
+    if any(
+        tok in low
+        for tok in (
+            "429",
+            "resource_exhausted",
+            "quota",
+            "rate limit",
+            "rate_limit",
+            "too many requests",
+            "insufficient_quota",
+        )
+    ):
+        return QUOTA_COOLDOWN_STEPS[idx]
+    if any(
+        tok in low
+        for tok in (
+            "timeout",
+            "timed out",
+            "connect",
+            "network",
+            "unreachable",
+            "remoteprotocol",
+            "readerror",
+            "reset by peer",
+            "name or service not known",
+            "nodename nor servname",
+        )
+    ):
+        return TRANSIENT_COOLDOWN_STEPS[idx]
+    return float(default_cooldown)
 
 
 @dataclass
 class _ProviderHealth:
     status: str = "idle"  # "online" | "cooldown" | "offline" | "disabled" | "idle"
     cooldown_until: float = 0.0
+    consecutive_failures: int = 0
     last_latency_ms: int | None = None
     last_error: str | None = None
     last_checked_iso: str | None = None
@@ -309,6 +439,7 @@ class ModelRouter:
             timeout_sec=float(req.timeout_sec),
             enabled=bool(req.enabled),
             priority=max(1, target_prio),
+            brain_power=req.brain_power,
         )
         insert_idx = min(len(self._providers), max(0, provider.priority - 1))
         self._providers.insert(insert_idx, provider)
@@ -338,6 +469,8 @@ class ModelRouter:
             prov.timeout_sec = float(req.timeout_sec)
         if req.enabled is not None:
             prov.enabled = bool(req.enabled)
+        if req.brain_power is not None:
+            prov.brain_power = req.brain_power
 
         if prov.provider_type == "openai_compat" and not prov.base_url:
             raise ValueError("Base URL is required for OpenAI-compatible providers.")
@@ -425,6 +558,7 @@ class ModelRouter:
         h = self._health.setdefault(provider.id, _ProviderHealth())
         h.status = "online"
         h.cooldown_until = 0.0
+        h.consecutive_failures = 0
         h.last_latency_ms = latency_ms
         h.last_error = None
         h.last_checked_iso = now_iso
@@ -437,8 +571,14 @@ class ModelRouter:
     def _mark_failure(self, provider: ModelProviderConfig, error: str, *, cooldown: bool = True) -> None:
         now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
         h = self._health.setdefault(provider.id, _ProviderHealth())
+        h.consecutive_failures += 1
+        eff_cooldown = (
+            classify_failure_cooldown(error, h.consecutive_failures, self.cooldown_seconds)
+            if cooldown
+            else 0.0
+        )
         h.status = "cooldown" if cooldown else "offline"
-        h.cooldown_until = (time.monotonic() + self.cooldown_seconds) if cooldown else 0.0
+        h.cooldown_until = (time.monotonic() + eff_cooldown) if cooldown else 0.0
         h.last_error = error[:220]
         h.last_checked_iso = now_iso
         h.last_probe_ok_mono = 0.0
@@ -453,22 +593,51 @@ class ModelRouter:
         for p in self._providers:
             h = self._health.setdefault(p.id, _ProviderHealth())
             h.cooldown_until = 0.0
+            h.consecutive_failures = 0
             h.status = "idle" if p.enabled else "disabled"
 
+    def get_active_provider(self) -> ModelProviderConfig | None:
+        """Return currently active provider, or the highest-priority enabled non-cooldown provider."""
+        if not self._using_fallback and self._active_provider_id:
+            for p in self._providers:
+                if p.id == self._active_provider_id and p.enabled:
+                    return p
+        ordered = sorted(
+            (p for p in self._providers if p.enabled and not self.is_in_cooldown(p.id)),
+            key=lambda p: (p.priority, p.id),
+        )
+        return ordered[0] if ordered else None
+
+    def get_active_brain_power(self) -> BrainPowerProfile:
+        """Resolve the active BrainPowerProfile from the active (or next ready) provider."""
+        prov = self.get_active_provider()
+        if prov is None:
+            return BRAIN_POWER_PROFILES["eco"]
+        return get_brain_power_profile(prov.brain_power)
+
     def get_active_brain_info(self) -> dict[str, Any]:
+        profile = self.get_active_brain_power()
         if not self._using_fallback and self._active_provider_name:
             return {
                 "mode": "llm",
                 "provider_id": self._active_provider_id,
                 "provider_name": self._active_provider_name,
                 "model": self._active_model,
-                "banner": f"Active Brain: {self._active_provider_name} [{self._active_model}]",
+                "brain_power": profile.level,
+                "brain_power_label": profile.label,
+                "brain_power_profile": profile.to_dict(self.settings.refresh_interval_minutes),
+                "banner": f"Active Brain: {self._active_provider_name} [{self._active_model}] ({profile.level.upper()})",
             }
         return {
             "mode": "fallback",
             "provider_id": None,
             "provider_name": "On-Device Autonomous Soul",
             "model": self._active_model or "autonomous-soul",
+            "brain_power": "eco",
+            "brain_power_label": "On-Device Autonomous Soul",
+            "brain_power_profile": BRAIN_POWER_PROFILES["eco"].to_dict(
+                self.settings.refresh_interval_minutes
+            ),
             "banner": "Fallback: On-Device Autonomous Soul",
         }
 
@@ -493,6 +662,8 @@ class ModelRouter:
             "timeout_sec": provider.timeout_sec,
             "enabled": provider.enabled,
             "priority": provider.priority,
+            "brain_power": provider.brain_power,
+            "brain_power_label": get_brain_power_profile(provider.brain_power).label,
             "status": effective_status,
             "cooldown_remaining_sec": rem,
             "last_latency_ms": h.last_latency_ms,
@@ -505,6 +676,10 @@ class ModelRouter:
         return {
             "active_brain": self.get_active_brain_info(),
             "cooldown_seconds": int(self.cooldown_seconds),
+            "brain_power_profiles": {
+                k: v.to_dict(self.settings.refresh_interval_minutes)
+                for k, v in BRAIN_POWER_PROFILES.items()
+            },
             "providers": [self.serialize_provider(p) for p in self._providers],
             "fallback_tier": {
                 "name": "On-Device Autonomous Soul",

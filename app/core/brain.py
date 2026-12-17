@@ -212,7 +212,8 @@ class SlothBrain:
             "ambient": resolved.ambient_data,
             "secondary_contexts": resolved.secondary_summaries,
         }
-        soul_obj = self.soul.format_soul_context_for_prompt(memory_limit=6)
+        power = self.router.get_active_brain_power()
+        soul_obj = self.soul.format_soul_context_for_prompt(memory_limit=power.memory_limit)
         directive_block = f"\nSpecial Directive: {extra_directive}\n" if extra_directive else ""
 
         return (
@@ -238,37 +239,64 @@ class SlothBrain:
         forced_emotion: str | None = None,
         forced_caption: str | None = None,
         prefer_soul_deck: bool = False,
+        previous_state: ActiveFrameState | None = None,
     ) -> BrainResult:
         summary = self.summarize_context(resolved)
         valid_emotions = list(active_lp.manifest.sprites.keys())
 
         if forced_emotion and forced_emotion in valid_emotions:
             emotion = forced_emotion
-        elif resolved.active_context.preferred_emotion in valid_emotions:
-            emotion = str(resolved.active_context.preferred_emotion)
+        elif resolved.is_sleep_time and "sleep" in valid_emotions:
+            emotion = "sleep"
         else:
-            emotion = valid_emotions[0]
+            emotion = self.soul.choose_offline_emotion(
+                plugin_id=active_lp.manifest.id,
+                valid_emotions=valid_emotions,
+                preferred_emotion=resolved.active_context.preferred_emotion,
+                previous_emotion=(
+                    previous_state.emotion
+                    if previous_state and previous_state.plugin_id == active_lp.manifest.id
+                    else None
+                ),
+                hour=resolved.hour,
+                ambient_data=resolved.ambient_data,
+            )
 
         if forced_caption:
             chosen_caption = sanitize_caption(forced_caption)
         elif prefer_soul_deck:
-            mood = self.soul.select_offline_mood(
-                hour=resolved.hour, day_of_week=resolved.day_of_week
+            chosen_caption = self.soul.compose_offline_caption(
+                plugin_id=active_lp.manifest.id,
+                hour=resolved.hour,
+                day_of_week=resolved.day_of_week,
+                recent_captions=recent_captions,
+                ambient_data=resolved.ambient_data,
+                plugin_fallbacks=list(resolved.active_context.fallback_captions),
             )
-            chosen_caption = self.soul.pick_offline_caption(mood, recent_captions)
         else:
             pool = list(resolved.active_context.fallback_captions)
             if not pool:
-                mood = self.soul.select_offline_mood(
-                    hour=resolved.hour, day_of_week=resolved.day_of_week
+                chosen_caption = self.soul.compose_offline_caption(
+                    plugin_id=active_lp.manifest.id,
+                    hour=resolved.hour,
+                    day_of_week=resolved.day_of_week,
+                    recent_captions=recent_captions,
+                    ambient_data=resolved.ambient_data,
                 )
-                chosen_caption = self.soul.pick_offline_caption(mood, recent_captions)
             else:
                 recent_lower = {c.lower() for c in recent_captions}
-                chosen_caption = next(
-                    (c for c in pool if sanitize_caption(c).lower() not in recent_lower),
-                    pool[len(recent_captions) % len(pool)],
-                )
+                unseen = [c for c in pool if sanitize_caption(c).lower() not in recent_lower]
+                if unseen:
+                    chosen_caption = unseen[0]
+                else:
+                    # Mix in past learned quips for this plugin if static fallback captions are exhausted
+                    replay = self.soul.get_plugin_replay_captions(active_lp.manifest.id, limit=6)
+                    unseen_replay = [c for c in replay if c.lower() not in recent_lower]
+                    chosen_caption = (
+                        unseen_replay[0]
+                        if unseen_replay
+                        else pool[len(recent_captions) % len(pool)]
+                    )
 
         reason = sanitize_caption(
             f"{reason_prefix}: {resolved.active_context.summary}",
@@ -363,8 +391,10 @@ class SlothBrain:
                 forced_emotion=forced_emotion,
                 forced_caption=forced_caption,
                 prefer_soul_deck=prefer_soul_deck,
+                previous_state=previous_state,
             )
 
+        power = self.router.get_active_brain_power()
         prompt = self._build_prompt(
             resolved,
             active_lp,
@@ -380,7 +410,7 @@ class SlothBrain:
             system_instruction=SYSTEM_INSTRUCTION,
             user_prompt=prompt,
             temperature=0.9,
-            max_output_tokens=260,
+            max_output_tokens=power.brain_max_output_tokens,
             timeout_override=6.0 if is_autonomous else None,
         )
 
@@ -438,6 +468,7 @@ class SlothBrain:
             provider_name="Autonomous Guard" if is_autonomous else "On-Device Autonomous Soul",
             forced_emotion=forced_emotion,
             forced_caption=forced_caption,
+            previous_state=previous_state,
             prefer_soul_deck=(
                 prefer_soul_deck
                 or (

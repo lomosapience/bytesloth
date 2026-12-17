@@ -148,10 +148,11 @@ class ByteSlothService:
         task.add_done_callback(self._bg_tasks.discard)
 
     def _schedule_soul_maintenance(self, *, context_summary: str) -> None:
-        """Schedule autonomous 6-cycle reflection or offline caption deck caching in background."""
+        """Schedule autonomous reflection or offline caption deck caching using active Brain Power."""
         if not self._bg_maintenance_enabled or not self.model_router.has_enabled_providers():
             return
-        if self.soul.should_reflect():
+        power = self.model_router.get_active_brain_power()
+        if self.soul.should_reflect(reflection_interval=power.reflection_interval):
             async def _run_reflect() -> None:
                 try:
                     await self.soul.run_reflection(self.model_router)
@@ -159,11 +160,13 @@ class ByteSlothService:
                     logger.warning("Background soul reflection failed: %s", exc)
 
             self._spawn_bg(_run_reflect(), name="bytesloth-soul-reflection")
-        elif self.soul.needs_deck_refresh():
+        elif self.soul.needs_deck_refresh(refresh_hours=power.deck_refresh_hours):
             async def _run_deck() -> None:
                 try:
                     await self.soul.refresh_offline_deck(
-                        self.model_router, recent_context=context_summary
+                        self.model_router,
+                        recent_context=context_summary,
+                        items_per_bucket=power.deck_items_per_bucket,
                     )
                 except Exception as exc:
                     logger.warning("Background offline deck refresh failed: %s", exc)
@@ -367,11 +370,15 @@ class ByteSlothService:
         payload["soul"] = self.soul.get_soul_payload()
         return payload
 
-    # ---- Loop 1: Slow AI Brain Loop (default every 15 min) ----
+    # ---- Loop 1: Slow AI Brain Loop (scales dynamically with active Brain Power) ----
+
+    def _effective_refresh_minutes(self) -> int:
+        power = self.model_router.get_active_brain_power()
+        return power.effective_refresh_minutes(self.settings.refresh_interval_minutes)
 
     async def _brain_loop(self) -> None:
-        interval = timedelta(minutes=self.settings.refresh_interval_minutes)
         while True:
+            interval = timedelta(minutes=self._effective_refresh_minutes())
             self._next_refresh_at = datetime.now(timezone.utc) + interval
             try:
                 await asyncio.sleep(interval.total_seconds())
@@ -383,22 +390,43 @@ class ByteSlothService:
                 logger.exception("Scheduled AI brain cycle failed: %s", exc)
 
     async def _maybe_run_daily_evolution(self) -> None:
-        """Run once per day at `EVOLUTION_HOUR` (e.g. 23:00) using a single multimodal call."""
+        """Run daily at `EVOLUTION_HOUR` in eco mode, or every 6h/12h when local turbo/balanced LLM is active."""
         if not self.settings.evolution_enabled:
             return
         now_local = datetime.now(self.plugin_manager._tz)
         day_key = now_local.date().isoformat()
-        if now_local.hour < self.settings.evolution_hour:
-            return
-        if self.runtime_store.state.last_evolution_date == day_key:
-            return
+        power = self.model_router.get_active_brain_power()
+
+        if power.evolution_interval_hours >= 24:
+            if now_local.hour < self.settings.evolution_hour:
+                return
+            if self.runtime_store.state.last_evolution_date == day_key:
+                return
+        else:
+            # Skip quiet sleep hours for faster turbo/balanced evolution cycles
+            if self._current_frame and self._current_frame.is_sleep:
+                return
+            last_iso = self.runtime_store.state.last_evolution_at_iso
+            if last_iso:
+                try:
+                    last_dt = datetime.fromisoformat(last_iso)
+                    if last_dt.tzinfo is None:
+                        last_dt = last_dt.replace(tzinfo=timezone.utc)
+                    elapsed_h = (datetime.now(timezone.utc) - last_dt.astimezone(timezone.utc)).total_seconds() / 3600.0
+                    if elapsed_h < float(power.evolution_interval_hours):
+                        return
+                except ValueError:
+                    pass
+            elif self.runtime_store.state.last_evolution_date == day_key and now_local.hour < self.settings.evolution_hour:
+                return
+
         try:
             await self.generate_evolution_proposal(now_local=now_local)
         except Exception as exc:
             logger.warning("Daily evolution proposal skipped: %s", exc)
 
     async def generate_evolution_proposal(self, now_local: datetime | None = None) -> dict[str, Any]:
-        """Generate a daily `agy` CLI change proposal from behavior logs + stitched screenshots."""
+        """Generate an experience-driven `agy` CLI change proposal from behavior logs + screenshots."""
         now_dt = now_local or datetime.now(self.plugin_manager._tz)
         active_pid = self._current_frame.plugin_id if self._current_frame else None
         plugins_info = [
@@ -410,6 +438,7 @@ class ByteSlothService:
             now_local=now_dt,
         )
         self.runtime_store.state.last_evolution_date = now_dt.date().isoformat()
+        self.runtime_store.state.last_evolution_at_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
         self.runtime_store.save()
         return proposal.model_dump()
 
@@ -424,10 +453,14 @@ class ByteSlothService:
         ]
         metrics = compute_daily_metrics(entries, day_key, installed_plugins=plugins_info)
         snapshots = self.evolution.sampler.list_day_snapshots(day_key)
+        power = self.model_router.get_active_brain_power()
         return {
             "enabled": self.settings.evolution_enabled,
             "scheduled_hour": self.settings.evolution_hour,
             "last_evolution_date": self.runtime_store.state.last_evolution_date,
+            "last_evolution_at_iso": self.runtime_store.state.last_evolution_at_iso,
+            "brain_power": power.level,
+            "evolution_interval_hours": power.evolution_interval_hours,
             "today_metrics": metrics,
             "memories_fed": len(self.soul.memories),
             "snapshots_today": len(snapshots),
@@ -860,8 +893,9 @@ class ByteSlothService:
                     return reconn_payload
 
             active_lp = self.plugin_manager.get_plugin(resolved.active_plugin_id)
-            recent_captions = self.history.get_recent_captions(limit=10)
-            recent_log_json = self.history.format_recent_for_llm(limit=8)
+            power = self.model_router.get_active_brain_power()
+            recent_captions = self.history.get_recent_captions(limit=12)
+            recent_log_json = self.history.format_recent_for_llm(limit=power.recent_log_limit)
             result: BrainResult = await self.brain.decide(
                 resolved,
                 active_lp,
@@ -875,17 +909,23 @@ class ByteSlothService:
                 if self.soul.identity.offline_minutes > 0 or self.soul.identity.cabin_fever > 0:
                     self.soul.clear_short_offline_streak()
             elif not result.frame_state.is_sleep:
+                # Only treat as cheerful Local Brain Mode when connectivity was explicitly confirmed online
+                network_online = resolved.ambient_data.get("online") is True
                 # Offline survival tracking when configured providers are unreachable or network is down
-                if (
-                    self.model_router.has_enabled_providers()
-                    or resolved.ambient_data.get("online") is False
-                ):
+                if self.model_router.has_enabled_providers() or not network_online:
                     self.soul.record_offline_cycle(
-                        step_minutes=self.settings.refresh_interval_minutes,
+                        step_minutes=self._effective_refresh_minutes(),
                         force_step=(source == "scheduled"),
+                        network_online=network_online,
                     )
                     resolved.ambient_data["cabin_fever"] = self.soul.identity.cabin_fever
                     resolved.ambient_data["offline_minutes"] = self.soul.identity.offline_minutes
+                self.soul.tick_local_autonomy(
+                    plugin_id=result.frame_state.plugin_id,
+                    emotion=result.frame_state.emotion,
+                    hour=resolved.hour,
+                    ambient_data=resolved.ambient_data,
+                )
                 resolved, result = self._apply_cabin_fever_to_offline_result(
                     resolved, result, recent_captions
                 )

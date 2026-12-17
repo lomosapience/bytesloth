@@ -34,6 +34,7 @@
   const mpApiKeyInput = document.getElementById("mp-api-key");
   const mpModelInput = document.getElementById("mp-model");
   const mpTimeoutInput = document.getElementById("mp-timeout");
+  const mpBrainPowerSelect = document.getElementById("mp-brain-power");
   const btnFetchModels = document.getElementById("btn-fetch-models");
   const mpFetchedSelect = document.getElementById("mp-fetched-select");
 
@@ -1254,6 +1255,7 @@
     mpApiKeyInput.value = "";
     mpModelInput.value = "";
     mpTimeoutInput.value = "10";
+    if (mpBrainPowerSelect) mpBrainPowerSelect.value = "eco";
     mpFetchedSelect.style.display = "none";
     mpFetchedSelect.innerHTML = "";
     modelFormTitle.textContent = "Add New Model Provider";
@@ -1274,6 +1276,7 @@
       : "Optional for local Ollama";
     mpModelInput.value = p.model || "";
     mpTimeoutInput.value = String(p.timeout_sec ?? 10);
+    if (mpBrainPowerSelect) mpBrainPowerSelect.value = p.brain_power || "eco";
     mpFetchedSelect.style.display = "none";
     modelFormTitle.textContent = `Edit Provider: ${p.name}`;
     btnSaveModel.textContent = "Save Provider Changes";
@@ -1306,6 +1309,13 @@
           .filter(Boolean)
           .join(" ");
         const typeLabel = p.provider_type === "gemini_native" ? "Gemini Native" : "OpenAI-Compat";
+        const powerLevel = (p.brain_power || "eco").toLowerCase();
+        const powerBadge =
+          powerLevel === "turbo"
+            ? '<span class="tag tag-active">TURBO</span>'
+            : powerLevel === "balanced"
+              ? '<span class="tag tag-llm">BALANCED</span>'
+              : '<span class="tag">ECO</span>';
         const activeTag = p.is_active ? '<span class="tag tag-active">ACTIVE BRAIN</span>' : "";
         const keyInfo = p.has_api_key ? `Key: ${escapeHtml(p.api_key_masked)}` : "No API Key";
         const errLine = p.last_error
@@ -1321,6 +1331,7 @@
                   <h3>${escapeHtml(p.name)}</h3>
                   <span class="tag">${escapeHtml(typeLabel)}</span>
                   <span class="tag tag-frame">${escapeHtml(p.model)}</span>
+                  ${powerBadge}
                   ${formatProviderStatusBadge(p)}
                   ${activeTag}
                 </div>
@@ -2511,6 +2522,23 @@
     });
   }
 
+  if (mpBaseUrlInput && mpBrainPowerSelect) {
+    mpBaseUrlInput.addEventListener("blur", () => {
+      if (mpIdInput.value.trim()) return;
+      const u = mpBaseUrlInput.value.trim().toLowerCase();
+      if (
+        u &&
+        (u.includes("localhost") ||
+          u.includes("127.0.0.1") ||
+          u.includes("host.docker.internal") ||
+          u.includes(".local") ||
+          /\/\/(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(u))
+      ) {
+        mpBrainPowerSelect.value = "turbo";
+      }
+    });
+  }
+
   if (mpFetchedSelect) {
     mpFetchedSelect.addEventListener("change", () => {
       if (mpFetchedSelect.value) {
@@ -2529,6 +2557,7 @@
         base_url: mpBaseUrlInput.value.trim(),
         model: mpModelInput.value.trim(),
         timeout_sec: Number(mpTimeoutInput.value || 10),
+        brain_power: mpBrainPowerSelect ? mpBrainPowerSelect.value : "eco",
       };
       const rawKey = mpApiKeyInput.value.trim();
       if (rawKey || !editId) {

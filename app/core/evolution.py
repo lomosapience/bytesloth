@@ -40,14 +40,15 @@ Your primary goal: evolve ByteSloth's **behavioral variability** based on his ac
 
 Rules:
 1. Strictly English.
-2. Prioritize living character & behavioral variety (`new_behavior`, `new_sprites`, `new_plugin`, `persona_evolution`) over generic UI tweaks (`renderer_ui` / `code_improvement`), especially when monotony/streaks or rich memories are present. Do NOT repeat the same category as the most recent proposal unless clearly urgent.
-3. Ground your proposal explicitly in the provided experience data and list 1-3 concrete triggers in `inspired_by` (e.g., a specific core memory, a repeated transition loop like `fika -> low_battery`, a dominant mood streak, or an underused time-of-day window).
-4. Choose `target_scope` thoughtfully:
+2. Prioritize living character & behavioral variety (`new_behavior`, `new_sprites`, `new_plugin`, `persona_evolution`, `autonomous_soul`) over generic UI tweaks (`renderer_ui` / `code_improvement`), especially when monotony/streaks, offline fallback repetition, or rich memories are present. Do NOT repeat the same category as the most recent proposal unless clearly urgent.
+3. Also evaluate **On-Device Autonomous Soul** health (`autonomous_soul_health`, `fallback_ratio`, `offline_caption_diversity`, `offline_deck_total`, `plugin_replay_bank_size`). Whenever ByteSloth relied heavily on offline fallback, repeated offline captions, or could gain richer local zero-LLM behavior (better telemetry composition, local mood/sprite transitions, personal memory recall, or offline milestone rules in `app/core/soul.py` / `app/core/brain.py`), propose a concrete `autonomous_soul` upgrade!
+4. Ground your proposal explicitly in the provided experience data and list 1-3 concrete triggers in `inspired_by` (e.g., a specific core memory, a repeated transition loop like `fika -> low_battery`, high offline fallback repetition, a dominant mood streak, or an underused time-of-day window).
+5. Choose `target_scope` thoughtfully:
    - `"local"`: Personal to this specific Sloth's home, owner, pets, inside jokes, or private memories (lives only on this device).
-   - `"registry"`: Reusable general-purpose plugin, sprite expansion, or behavior useful for any ByteSloth owner (`lomosapience/bytesloth-plugins`).
-5. Write `agy_prompt` as a crystal-clear, self-contained engineering prompt ready to paste directly into the `agy` CLI coding agent. Follow repository architecture strictly:
-   - Prefer zero-core-change plugin additions/updates in `./plugins/<id>/` (`plugin.yaml` with concise `setup_guide` and optional declarative `ui_panel`, `provider.py`, 4-frame `100x102` 1-bit sprites).
-   - Reference `.agent/skills/slice-character-sprites/SKILL.md` and `.agent/skills/create-bytesloth-plugin/SKILL.md`.
+   - `"registry"`: Reusable general-purpose plugin, sprite expansion, autonomous soul improvement, or behavior useful for any ByteSloth owner (`lomosapience/bytesloth-plugins` or core).
+6. Write `agy_prompt` as a crystal-clear, self-contained engineering prompt ready to paste directly into the `agy` CLI coding agent. Follow repository architecture strictly:
+   - Prefer zero-core-change plugin additions/updates in `./plugins/<id>/` (`plugin.yaml` with concise `setup_guide` and optional declarative `ui_panel`, `provider.py`, 4-frame `100x102` 1-bit sprites), or targeted zero-RAM upgrades in `app/core/soul.py` / `app/core/brain.py` when `category == "autonomous_soul"`.
+   - Reference `.agent/skills/slice-character-sprites/SKILL.md` and `.agent/skills/create-bytesloth-plugin/SKILL.md` when touching sprites or plugins.
    - Keep Raspberry Pi Zero 2 W RAM under 150 MB and captions <= 70 plain ASCII chars (no emojis).
 """
 
@@ -60,6 +61,7 @@ class EvolutionProposalOutput(BaseModel):
         "new_sprites",
         "new_plugin",
         "persona_evolution",
+        "autonomous_soul",
         "system_prompt",
         "code_improvement",
         "renderer_ui",
@@ -241,6 +243,17 @@ def compute_daily_metrics(
     diversity_ratio = round(unique_captions / len(captions), 2) if captions else 1.0
     avg_cap_len = round(sum(len(c) for c in captions) / len(captions), 1) if captions else 0.0
     llm_count = sum(1 for e in target if e.used_llm)
+    offline_fallback_entries = [
+        e for e in target if not e.used_llm and e.emotion != "sleep"
+    ]
+    offline_fallback_count = len(offline_fallback_entries)
+    offline_unique_caps = len({e.caption.lower() for e in offline_fallback_entries if e.caption})
+    offline_caption_diversity = (
+        round(offline_unique_caps / offline_fallback_count, 2)
+        if offline_fallback_count
+        else 1.0
+    )
+    fallback_ratio = round(offline_fallback_count / len(target), 2) if target else 0.0
     manual_overrides = sum(
         1 for e in target if e.trigger.startswith(("manual_", "custom_", "scenario:"))
     )
@@ -319,6 +332,10 @@ def compute_daily_metrics(
         "history_window_entries": len(entries),
         "llm_decisions": llm_count,
         "fallback_or_sleep_decisions": total - llm_count,
+        "offline_fallback_decisions": offline_fallback_count,
+        "fallback_ratio": fallback_ratio,
+        "offline_unique_captions": offline_unique_caps,
+        "offline_caption_diversity": offline_caption_diversity,
         "manual_overrides": manual_overrides,
         "unique_captions": unique_captions,
         "caption_diversity_ratio": diversity_ratio,
@@ -451,6 +468,12 @@ class EvolutionEngine:
             },
             "core_memories": memories,
             "recent_memory_notes": recent_notes,
+            "autonomous_soul_health": self.soul.get_autonomous_health_summary(),
+            "brain_power": (
+                self.model_router.get_active_brain_power().level
+                if self.model_router is not None
+                else "eco"
+            ),
         }
 
     def _fallback_proposal(
@@ -475,6 +498,34 @@ class EvolutionEngine:
             inspired.append(f"Memory: {memories[0]['text']}")
         if not inspired:
             inspired.append(f"Daily review on {day_key} ({metrics.get('total_transitions', 0)} transitions)")
+
+        fallback_ratio = float(metrics.get("fallback_ratio", 0.0) or 0.0)
+        offline_decisions = int(metrics.get("offline_fallback_decisions", 0) or 0)
+        offline_div = float(metrics.get("offline_caption_diversity", 1.0) or 1.0)
+        if offline_decisions >= 4 and fallback_ratio >= 0.5 and offline_div < 0.7:
+            inspired.insert(
+                0,
+                f"Autonomous Soul handled {int(round(fallback_ratio * 100))}% of cycles with {int(round(offline_div * 100))}% offline caption diversity",
+            )
+            return EvolutionProposalOutput(
+                category="autonomous_soul",
+                target_scope="registry",
+                title="Enrich On-Device Autonomous Soul offline variety & memory recall",
+                inspired_by=inspired[:3],
+                observations=[
+                    f"On-Device Autonomous Soul handled {offline_decisions}/{metrics.get('total_transitions', 0)} non-sleep cycles on {day_key}.",
+                    f"Offline caption diversity dropped to {offline_div:.2f} (boredom score {metrics.get('boredom_score', 0)}/100).",
+                    f"Generated locally ({reason}) without burning external tokens.",
+                ],
+                expected_impact="Makes ByteSloth feel far more alive and context-aware during LLM outages or local-only runs without extra RAM.",
+                agy_prompt=(
+                    "Upgrade ByteSloth's On-Device Autonomous Soul in `app/core/soul.py` and `app/core/brain.py`:\n"
+                    f"1. Add fresh local telemetry-aware caption templates around `{top_plugin}` and recent core memories.\n"
+                    "2. Expand `choose_offline_emotion()` and `compose_offline_caption()` so repeated offline cycles rotate naturally across moods.\n"
+                    "3. Keep all captions <= 70 plain ASCII chars (no emojis) and Pi Zero 2 W RAM under 150 MB.\n"
+                    "4. Verify with `pytest`."
+                ),
+            )
 
         return EvolutionProposalOutput(
             category="new_behavior",
@@ -564,12 +615,13 @@ class EvolutionEngine:
         parsed: EvolutionProposalOutput | None = None
 
         if self.model_router is not None and self.model_router.has_enabled_providers():
+            power = self.model_router.get_active_brain_power()
             res = await self.model_router.generate_structured(
                 EvolutionProposalOutput,
                 system_instruction=EVOLUTION_SYSTEM_PROMPT,
                 user_prompt=prompt_text,
                 temperature=0.88,
-                max_output_tokens=800,
+                max_output_tokens=power.evolution_max_output_tokens,
                 image_bytes=sheet_png,
                 image_mime="image/png",
             )

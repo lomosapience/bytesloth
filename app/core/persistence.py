@@ -87,6 +87,7 @@ class RuntimeState(BaseModel):
     cadence_mode: str | None = None
     last_event_signature: str = ""
     last_evolution_date: str = ""
+    last_evolution_at_iso: str = ""
 
 
 class RuntimeStateStore:

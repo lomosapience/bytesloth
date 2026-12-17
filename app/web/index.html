@@ -193,7 +193,7 @@
       <div class="card">
         <div class="card-header">
           <div>
-            <h2>Priority Model Chain <span class="muted">(persisted in ./data/models_chain.json &middot; 5-min circuit breaker)</span></h2>
+            <h2>Priority Model Chain <span class="muted">(persisted in ./data/models_chain.json &middot; error-aware circuit breaker)</span></h2>
           </div>
           <span class="tag tag-llm" id="models-active-pill">Active: --</span>
         </div>
@@ -208,8 +208,9 @@
             <span class="tag">0 ms &middot; Local</span>
           </div>
           <p class="plugin-desc">
-            Built-in final failover tier. Uses local clock/holiday plugins, cached <code>offline_deck.json</code> captions,
-            and Cabin Fever survival logic whenever all configured network/cloud models are unreachable or disabled.
+            Built-in final failover tier. Uses live Stockholm weather/Pi vitals composition, distilled core memories,
+            past-quip replay bank, rolling <code>offline_deck.json</code> reservoir, trait-driven sprite rotation,
+            and network-aware Cabin Fever survival whenever external models are unreachable.
           </p>
         </div>
       </div>
@@ -254,6 +255,15 @@
               <label for="mp-timeout">Timeout (seconds)</label>
               <input type="number" id="mp-timeout" min="1" max="120" step="1" value="10" required />
               <span class="setting-help">Fast <code>GET /models</code> probe fails sleeping hosts in 1.5s.</span>
+            </div>
+            <div class="form-row">
+              <label for="mp-brain-power">Brain Power Profile</label>
+              <select id="mp-brain-power">
+                <option value="eco">Eco (Minimal Tokens &middot; 15m refresh, 1x/day evolution)</option>
+                <option value="balanced">Balanced (10m refresh, 4-cycle reflection, 2x/day evolution)</option>
+                <option value="turbo">Turbo (Local / Unlimited &middot; 5m refresh, 2-cycle reflection, 4x/day evolution)</option>
+              </select>
+              <span class="setting-help">Use <strong>Turbo</strong> for your local Ollama / Pi 5 so ByteSloth learns &amp; evolves faster at zero cloud cost.</span>
             </div>
           </div>
           <div class="btn-row">
