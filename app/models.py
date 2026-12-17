@@ -159,6 +159,12 @@ class CustomMessageRequest(BaseModel):
     emotion: str | None = None
 
 
+class DirectChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=1200)
+    source: str = Field(default="web_admin", max_length=32)
+    sender_id: str = Field(default="admin", max_length=64)
+
+
 class PluginUpdateRequest(BaseModel):
     enabled: bool | None = None
     settings: dict[str, Any] | None = None

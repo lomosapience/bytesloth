@@ -30,8 +30,8 @@ def test_all_builtin_plugin_sprites_are_1bit_100x102_4frame(tmp_path: Path) -> N
                     assert img.size == (100, 102), f"Sprite {p} must be 100x102, got {img.size}"
                 total_frames += 1
             total_emotions += 1
-    assert total_emotions == 44
-    assert total_frames == 176
+    assert total_emotions == 48
+    assert total_frames == 192
 
 
 def test_sanitize_caption_plain_ascii_limit() -> None:

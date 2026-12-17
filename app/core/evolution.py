@@ -31,6 +31,7 @@ from app.core.model_router import ModelRouter
 from app.core.persistence import atomic_write_text
 from app.core.soul import SoulEngine
 from app.models import HistoryEntry
+from plugins.direct_chat.chat_service import DirectChatStore
 
 logger = logging.getLogger(__name__)
 
@@ -375,6 +376,7 @@ class EvolutionEngine:
         self.soul = soul
         self.proposals_dir = settings.data_path / "proposals"
         self.proposals_file = self.proposals_dir / "proposals.jsonl"
+        self.chat_store = DirectChatStore(settings.data_path)
         self.sampler = SnapshotSampler(settings.data_path / "snapshots")
         self.proposals_dir.mkdir(parents=True, exist_ok=True)
         self._proposals: list[EvolutionProposal] = self._load()
@@ -496,6 +498,12 @@ class EvolutionEngine:
         memories = (soul_snapshot or {}).get("core_memories") or []
         if memories:
             inspired.append(f"Memory: {memories[0]['text']}")
+        chat_signals = self.chat_store.get_recent_evolution_signals(limit=4)
+        for sig in chat_signals:
+            fb = sig.get("feedback_signal") or sig.get("user_message")
+            if fb:
+                inspired.insert(0, f"Direct Chat: {fb[:110]}")
+                break
         if not inspired:
             inspired.append(f"Daily review on {day_key} ({metrics.get('total_transitions', 0)} transitions)")
 
@@ -596,10 +604,18 @@ class EvolutionEngine:
             {"title": p.title, "category": p.category, "status": p.status}
             for p in self._proposals[:8]
         ]
+        chat_signals = self.chat_store.get_recent_evolution_signals(limit=10)
+        chat_block = (
+            f"Direct Chat User Feedback & Dialog Signals (HIGH PRIORITY — honor owner requests):\n"
+            f"{json.dumps(chat_signals, ensure_ascii=True, indent=2)}\n\n"
+            if chat_signals
+            else ""
+        )
 
         prompt_text = (
             f"Date: {day_key} ({now_local.strftime('%A %H:%M')})\n\n"
             f"ByteSloth Living Soul & Lived Memories:\n{json.dumps(soul_snapshot, ensure_ascii=True, indent=2)}\n\n"
+            f"{chat_block}"
             f"Installed Plugins:\n{json.dumps(plugin_summary, ensure_ascii=True)}\n\n"
             f"Behavior Variability, Streaks & Transition Metrics:\n{json.dumps(metrics, ensure_ascii=True, indent=2)}\n\n"
             f"Recent Behavior Transitions (JSONL summary):\n{recent_log}\n\n"

@@ -20,6 +20,14 @@ from app.core.soul import SoulEngine, format_isolation_duration
 from app.display import create_display_driver
 from app.display.base import DisplayDriver
 from app.models import ActiveFrameState, sanitize_caption
+from plugins.direct_chat.channels import (
+    IncomingMessage,
+    OutgoingReply,
+    TelegramChannel,
+    WebAdminChannel,
+    resolve_channel_config,
+)
+from plugins.direct_chat.chat_service import DirectChatService
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +75,10 @@ class ByteSlothService:
         self.evolution = EvolutionEngine(
             settings, self.history, model_router=self.model_router, soul=self.soul
         )
+        self.direct_chat = DirectChatService(settings.data_path)
+        self.web_chat_channel = WebAdminChannel()
+        self.telegram_chat_channel = TelegramChannel()
+        self._bind_direct_chat_plugin_data_dir()
 
         self._lock = asyncio.Lock()
         self._frame_cond = asyncio.Condition()
@@ -117,8 +129,10 @@ class ByteSlothService:
             self._animation_task = asyncio.create_task(
                 self._animation_ticker_loop(), name="bytesloth-anim-ticker"
             )
+            await self._sync_telegram_channel()
 
     async def stop(self) -> None:
+        await self.telegram_chat_channel.stop()
         tasks: list[asyncio.Task[Any]] = [
             t
             for t in (self._animation_task, self._live_watcher_task, self._brain_task)
@@ -1471,10 +1485,177 @@ class ByteSlothService:
             "plugin": self.plugin_manager.serialize_plugin(updated_lp, active_plugin_id=active_pid),
         }
 
+    # ---- Direct Chat (Channel-Agnostic Web Admin + Outbound Telegram) ----
+
+    def _bind_direct_chat_plugin_data_dir(self) -> None:
+        try:
+            lp = self.plugin_manager.get_plugin("direct_chat")
+            if hasattr(lp.plugin, "set_data_dir"):
+                lp.plugin.set_data_dir(self.settings.data_path)
+        except KeyError:
+            pass
+
+    async def sync_telegram_channel(self) -> None:
+        await self._sync_telegram_channel()
+
+    async def _sync_telegram_channel(self) -> None:
+        """Start or stop outbound Telegram long-polling based on `direct_chat` plugin settings."""
+        try:
+            lp = self.plugin_manager.get_plugin("direct_chat")
+        except KeyError:
+            await self.telegram_chat_channel.stop()
+            return
+
+        settings = dict(lp.settings)
+        if lp.enabled and self.telegram_chat_channel.is_enabled(settings):
+            async def _on_tg_message(incoming: IncomingMessage) -> OutgoingReply:
+                res = await self.handle_direct_chat(
+                    message=incoming.message,
+                    source=incoming.source,
+                    sender_id=incoming.sender_id,
+                    chat_id=incoming.chat_id,
+                )
+                return OutgoingReply(
+                    id=res["id"],
+                    reply=res["reply"],
+                    eink_reply=res["eink_reply"],
+                    mood=res["mood"],
+                    memory_note=res["memory_note"],
+                    feedback_signal=res.get("feedback_signal", ""),
+                    offline_queued=res["offline_queued"],
+                    used_llm=res["used_llm"],
+                    provider_name=res["provider_name"],
+                    model=res["model"],
+                    source=res["source"],
+                    timestamp=res["timestamp"],
+                )
+
+            await self.telegram_chat_channel.start(_on_tg_message, settings)
+        else:
+            await self.telegram_chat_channel.stop()
+
+    def get_direct_chat_history(self, limit: int = 20) -> dict[str, Any]:
+        self._bind_direct_chat_plugin_data_dir()
+        turns = [t.model_dump() for t in self.direct_chat.store.list_turns(limit=limit)]
+        overlay = self.direct_chat.store.load_active_overlay()
+        return {
+            "messages": turns,
+            "count": len(turns),
+            "active_overlay": overlay,
+        }
+
+    async def handle_direct_chat(
+        self,
+        *,
+        message: str,
+        source: str = "web_admin",
+        sender_id: str = "admin",
+        chat_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Process a direct chat message from any channel, update e-ink immediately, and persist signals."""
+        clean_msg = (message or "").strip()
+        if not clean_msg:
+            raise ValueError("Chat message cannot be empty.")
+
+        self._bind_direct_chat_plugin_data_dir()
+        lp = self.plugin_manager.get_plugin("direct_chat")
+        if not lp.enabled:
+            raise ValueError("Direct Chat plugin is currently disabled.")
+        settings = dict(lp.settings)
+        ch_cfg = resolve_channel_config(settings)
+        if source == "web_admin" and not ch_cfg["web_admin"]["enabled"]:
+            raise ValueError("Web Admin chat channel is disabled in direct_chat settings.")
+
+        async with self._lock:
+            live_state: dict[str, Any] = {}
+            if self._current_frame is not None:
+                live_state = {
+                    "plugin_id": self._current_frame.plugin_id,
+                    "plugin_name": self._current_frame.plugin_name,
+                    "emotion": self._current_frame.emotion,
+                    "caption": self._current_frame.caption,
+                    "badge": self._current_frame.badge,
+                }
+            if self._current_context is not None:
+                live_state["ambient"] = dict(self._current_context.ambient_data)
+
+            active_plugins = [p.manifest.id for p in self.plugin_manager.list_plugins() if p.enabled]
+            incoming = IncomingMessage(
+                message=clean_msg,
+                source=source,
+                sender_id=sender_id,
+                chat_id=chat_id,
+            )
+            reply = await self.direct_chat.handle_message(
+                incoming,
+                settings,
+                model_router=self.model_router,
+                soul=self.soul,
+                live_state=live_state,
+                active_plugins=active_plugins,
+            )
+
+            # Invalidate direct_chat cache and render reply immediately onto the 250x122 e-ink screen
+            lp.cached_at = None
+            lp.cached_context = None
+            now_local = datetime.now(self.plugin_manager._tz)
+            base_ctx = self._current_context or await self.plugin_manager.poll_and_resolve(force=False)
+            badge = "TG CHAT" if source == "telegram" else "CHAT"
+            info_line = sanitize_caption(
+                f"{'TG' if source == 'telegram' else 'YOU'}: {clean_msg}",
+                max_length=22,
+            )
+            chat_ctx = base_ctx.model_copy(
+                update={
+                    "active_plugin_id": lp.manifest.id,
+                    "active_plugin_name": lp.manifest.name,
+                    "is_sleep_time": False,
+                    "simulated_scenario": None,
+                    "active_context": PluginContext(
+                        badge=badge,
+                        summary=f"Direct Chat ({source}): {clean_msg[:80]}",
+                        details=f"Owner message: {clean_msg[:180]}",
+                        preferred_emotion=reply.mood,
+                        info_line=info_line,
+                        fallback_captions=[reply.eink_reply],
+                        triggers_costume=True,
+                        event_signature=f"direct_chat:{reply.id}",
+                        autonomous=True,
+                    ),
+                }
+            )
+            frame_state = ActiveFrameState(
+                plugin_id=lp.manifest.id,
+                plugin_name=lp.manifest.name,
+                emotion=reply.mood if reply.mood in lp.manifest.sprites else "chatting",
+                caption=reply.eink_reply,
+                is_sleep=False,
+                badge=badge,
+            )
+            render_payload = await self._apply_and_record(
+                resolved=chat_ctx,
+                frame_state=frame_state,
+                source=f"direct_chat:{source}",
+                reason=f"Direct chat reply via {source} ({reply.provider_name}).",
+                used_llm=reply.used_llm,
+                model=reply.model,
+                provider_id=None,
+                provider_name=reply.provider_name,
+                memory_note=reply.memory_note,
+                context_summary=f"Direct chat from {source} at {now_local.strftime('%H:%M')}: {clean_msg[:80]}",
+                prompt_preview=clean_msg[:400],
+                force_full=False,
+            )
+
+            out = reply.model_dump()
+            out["frame"] = render_payload.get("frame")
+            return out
+
     # ---- Generic Plugin Declarative UI & Action Bridge ----
 
     def get_plugin_ui_view(self, plugin_id: str) -> dict[str, Any]:
         """Return declarative JSON view state for any plugin declaring `ui_panel`."""
+        self._bind_direct_chat_plugin_data_dir()
         lp = self.plugin_manager.get_plugin(plugin_id)
         now_local = datetime.now(self.plugin_manager._tz)
         view = lp.plugin.get_ui_state(now_local, dict(lp.settings))
@@ -1495,6 +1676,19 @@ class ByteSlothService:
         payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Dispatch a generic UI action to a plugin, invalidate its cache, and return fresh view state."""
+        self._bind_direct_chat_plugin_data_dir()
+        if plugin_id == "direct_chat" and action == "send_message":
+            data = dict(payload or {})
+            chat_res = await self.handle_direct_chat(
+                message=str(data.get("message") or ""),
+                source=str(data.get("source") or "web_admin"),
+                sender_id=str(data.get("sender_id") or "admin"),
+            )
+            view_wrap = self.get_plugin_ui_view("direct_chat")
+            view_wrap["chat"] = chat_res
+            view_wrap["message"] = "Replied on e-ink!"
+            return view_wrap
+
         lp = self.plugin_manager.get_plugin(plugin_id)
         async with self._lock:
             now_local = datetime.now(self.plugin_manager._tz)

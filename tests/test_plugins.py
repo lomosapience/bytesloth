@@ -48,6 +48,7 @@ def test_loads_all_ten_builtin_plugins_and_persists_state(tmp_path: Path) -> Non
         "swedish_fika",
         "homelab_ops",
         "weekend_dj",
+        "direct_chat",
     }
 
     # Toggle and update settings -> persisted in data/plugins_state.json

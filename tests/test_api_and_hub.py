@@ -100,7 +100,7 @@ def test_api_dashboard_and_plugin_hub_install(tmp_path: Path) -> None:
 
         r_health = client.get("/health")
         assert r_health.status_code == 200
-        assert r_health.json()["plugins_loaded"] == 10
+        assert r_health.json()["plugins_loaded"] == 11
 
         # 2. Live 250x122 1-bit PNG
         r_png = client.get("/api/frame.png")
