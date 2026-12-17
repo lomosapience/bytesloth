@@ -2,6 +2,14 @@
 
 All code, comments, documentation, UI copy, plugin metadata, and generated character captions in this repository MUST be strictly in **English**.
 
+## Git & Pull Request Workflow (Mandatory)
+
+Both `lomosapience/bytesloth` and `lomosapience/bytesloth-plugins` enforce branch protection on `main` (direct pushes, force-pushes, and branch deletion are blocked, including for admins).
+
+- **NEVER** commit or push directly to `main`.
+- Always start from an up-to-date `main`, create a descriptive feature branch (`feat/...`, `fix/...`, `docs/...`, `chore/...`), run `pytest` (and `scripts/build_registry.py` for plugin registry changes), push the branch to `origin`, and open a Pull Request with `gh pr create`.
+- Leave merging to the user unless they explicitly ask to merge the PR.
+
 ## Project Skills (Mandatory Reference)
 
 Before slicing raw sprite sheets or creating/editing ByteSloth plugins, ALWAYS read and follow the project's local skills in `.agent/skills/`:
