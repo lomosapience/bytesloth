@@ -1151,12 +1151,29 @@
       .join("");
 
     remoteRegistryList.querySelectorAll(".btn-install-remote").forEach((btn) => {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", async () => {
         const pid = btn.dataset.pluginId;
-        runAction(
-          () => apiJson(`/api/registry/install/${encodeURIComponent(pid)}`, { method: "POST" }),
-          `Installed ${pid} from GitHub Registry & hot-reloaded!`
-        );
+        const origLabel = btn.textContent.trim();
+        const busyLabel = origLabel.toLowerCase().startsWith("update")
+          ? "Updating..."
+          : origLabel.toLowerCase().startsWith("reinstall")
+            ? "Reinstalling..."
+            : "Installing...";
+        btn.disabled = true;
+        btn.classList.add("btn-loading");
+        btn.textContent = busyLabel;
+        try {
+          await runAction(
+            () => apiJson(`/api/registry/install/${encodeURIComponent(pid)}`, { method: "POST" }),
+            `Installed ${pid} from GitHub Registry & hot-reloaded!`
+          );
+        } finally {
+          if (btn.isConnected) {
+            btn.classList.remove("btn-loading");
+            btn.textContent = origLabel;
+            btn.disabled = false;
+          }
+        }
       });
     });
   }
@@ -1190,12 +1207,24 @@
       .join("");
 
     hubRegistryList.querySelectorAll(".btn-install-hub").forEach((btn) => {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", async () => {
         const pid = btn.dataset.pluginId;
-        runAction(
-          () => apiJson(`/api/hub/install/${encodeURIComponent(pid)}`, { method: "POST" }),
-          `Installed & hot-reloaded ${pid}!`
-        );
+        const origLabel = btn.textContent.trim();
+        btn.disabled = true;
+        btn.classList.add("btn-loading");
+        btn.textContent = "Installing...";
+        try {
+          await runAction(
+            () => apiJson(`/api/hub/install/${encodeURIComponent(pid)}`, { method: "POST" }),
+            `Installed & hot-reloaded ${pid}!`
+          );
+        } finally {
+          if (btn.isConnected) {
+            btn.classList.remove("btn-loading");
+            btn.textContent = origLabel;
+            btn.disabled = false;
+          }
+        }
       });
     });
   }
@@ -2304,6 +2333,9 @@
 
   if (btnCheckRegistry) {
     btnCheckRegistry.addEventListener("click", async () => {
+      const origLabel = btnCheckRegistry.textContent.trim();
+      btnCheckRegistry.classList.add("btn-loading");
+      btnCheckRegistry.textContent = "Checking...";
       setBusy(true);
       try {
         const reg = await apiJson("/api/registry/check", { method: "POST" });
@@ -2318,6 +2350,8 @@
       } catch (err) {
         showToast(`Registry check failed: ${err.message}`);
       } finally {
+        btnCheckRegistry.classList.remove("btn-loading");
+        btnCheckRegistry.textContent = origLabel;
         setBusy(false);
       }
     });
