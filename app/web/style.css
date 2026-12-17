@@ -1302,6 +1302,13 @@ textarea:focus {
   align-items: center;
 }
 
+.tracker-action-row:not(:has(.tracker-inline-input)) > .btn {
+  flex: 1 1 130px;
+  min-height: 30px;
+  text-align: center;
+  white-space: nowrap;
+}
+
 .tracker-inline-input {
   flex: 1 1 130px;
   min-width: 110px;
@@ -1324,6 +1331,13 @@ textarea:focus {
   justify-content: space-between;
   gap: 6px;
   font-size: 0.78rem;
+}
+
+.tracker-sub-row .btn {
+  min-width: 108px;
+  min-height: 28px;
+  text-align: center;
+  white-space: nowrap;
 }
 
 .tracker-banner {
