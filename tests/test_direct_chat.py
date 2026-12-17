@@ -24,7 +24,12 @@ from plugins.direct_chat.channels import (
     WebAdminChannel,
     resolve_channel_config,
 )
-from plugins.direct_chat.chat_service import ChatTurnRecord, DirectChatService, DirectChatStore
+from plugins.direct_chat.chat_service import (
+    ChatTurnRecord,
+    DirectChatService,
+    DirectChatStore,
+    capture_state_snapshot,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -168,6 +173,8 @@ def test_direct_chat_web_api_live_eink_offline_fallback_and_evolution(tmp_path: 
 
     llm_state = {"online": True}
 
+    captured_prompts: list[str] = []
+
     def llm_handler(request: httpx.Request) -> httpx.Response:
         if not llm_state["online"]:
             return httpx.Response(503, json={"error": "Pi 5 sleeping"})
@@ -176,6 +183,7 @@ def test_direct_chat_web_api_live_eink_offline_fallback_and_evolution(tmp_path: 
         if request.method == "POST" and request.url.path.endswith("/chat/completions"):
             body = json.loads(request.content.decode("utf-8"))
             prompt = str(body.get("messages", [{}])[-1].get("content", ""))
+            captured_prompts.append(prompt)
             if "ChatReplyOutput" in prompt:
                 reply_obj = {
                     "reply": "Glad you dig the new sprites! I will keep rotating outfits all week.",
@@ -221,7 +229,11 @@ def test_direct_chat_web_api_live_eink_offline_fallback_and_evolution(tmp_path: 
     app = create_app(settings, service=service, run_scheduler=False)
 
     with TestClient(app) as client:
-        # 1. POST /api/chat with live LLM -> immediate e-ink update + Soul memory + Evolution signal
+        # 1. POST /api/chat with live LLM -> immediate e-ink update + Soul memory + immutable state_before/state_after
+        pre_plugin = service._current_frame.plugin_id
+        pre_emotion = service._current_frame.emotion
+        pre_caption = service._current_frame.caption
+
         r_chat = client.post(
             "/api/chat",
             json={"message": "Awesome Tarantino sprites today!", "source": "web_admin"},
@@ -236,10 +248,31 @@ def test_direct_chat_web_api_live_eink_offline_fallback_and_evolution(tmp_path: 
         assert data["frame"]["emotion"] == "grateful"
         assert data["frame"]["caption"] == data["eink_reply"]
 
+        # Verify state_before & state_after captured accurately and injected into LLM prompt
+        sb = data["state_before"]
+        sa = data["state_after"]
+        assert sb["active_plugin"] == pre_plugin
+        assert sb["mood"] == pre_emotion
+        assert sb["outfit_or_sprite"] == f"{pre_plugin}/{pre_emotion}"
+        assert sb["display_text_on_screen"] == pre_caption
+        assert sb["time_of_day"] in {"morning", "afternoon", "evening", "night"}
+        assert sb["day_of_week"]
+        assert sb["evolution_stage"].startswith("stage_")
+        assert {"plugin", "type", "header", "summary", "emitted_at"} <= set(sb["last_event"].keys())
+        assert {"llm_host_online", "network_mode"} <= set(sb["system_state"].keys())
+        assert isinstance(sb["recent_plugins_active"], list) and pre_plugin in sb["recent_plugins_active"]
+        assert sa["mood"] == "grateful"
+        assert sa["eink_reply"] == data["eink_reply"]
+        assert sa["outfit_or_sprite"] == "direct_chat/grateful"
+
+        chat_prompts = [p for p in captured_prompts if "ChatReplyOutput" in p]
+        assert chat_prompts and f"{pre_plugin}/{pre_emotion}" in chat_prompts[-1]
+        assert pre_caption in chat_prompts[-1]
+
         # Memory distilled into Living Soul
         assert any("Tarantino" in m.text for m in service.soul.memories)
 
-        # 2. LLM goes offline -> graceful fallback with offline_queued=True
+        # 2. LLM goes offline -> graceful fallback with offline_queued=True AND full state_before/state_after persisted
         llm_state["online"] = False
         r_off = client.post(
             "/api/chat",
@@ -252,14 +285,21 @@ def test_direct_chat_web_api_live_eink_offline_fallback_and_evolution(tmp_path: 
         assert off_data["mood"] == "thinking"
         assert len(off_data["eink_reply"]) <= 70
         assert off_data["frame"]["emotion"] == "thinking"
+        assert off_data["state_before"]["outfit_or_sprite"] == "direct_chat/grateful"
+        assert off_data["state_after"]["mood"] == "thinking"
+        assert off_data["state_after"]["outfit_or_sprite"] == "direct_chat/thinking"
+        assert off_data["state_after"]["eink_reply"] == off_data["eink_reply"]
 
-        # 3. GET /api/chat/history?limit=20 returns both turns newest-first
+        # 3. GET /api/chat/history?limit=20 returns both turns newest-first with state_before & state_after
         r_hist = client.get("/api/chat/history?limit=20")
         assert r_hist.status_code == 200
         hist = r_hist.json()
         assert hist["count"] == 2
         assert hist["messages"][0]["offline_queued"] is True
+        assert hist["messages"][0]["state_before"]["outfit_or_sprite"] == "direct_chat/grateful"
+        assert hist["messages"][0]["state_after"]["outfit_or_sprite"] == "direct_chat/thinking"
         assert hist["messages"][1]["mood"] == "grateful"
+        assert hist["messages"][1]["state_before"]["outfit_or_sprite"] == f"{pre_plugin}/{pre_emotion}"
 
         # 4. Embedded Direct Chat UI page & action bridge work end-to-end
         r_ui = client.get("/api/plugins/direct_chat/ui/index.html")
@@ -277,6 +317,92 @@ def test_direct_chat_web_api_live_eink_offline_fallback_and_evolution(tmp_path: 
         assert r_clr.status_code == 200
         assert r_clr.json()["view"]["active_overlay"] is None
 
-        # 5. Evolution engine incorporates Direct Chat user feedback signals!
+        # 5. Evolution signals include state_snapshot, state_before, state_after & support `since` filtering
+        all_sigs = service.direct_chat.store.get_recent_evolution_signals(limit=10)
+        assert len(all_sigs) == 3
+        for sig in all_sigs:
+            assert sig["state_snapshot"] == sig["state_before"]
+            assert "outfit_or_sprite" in sig["state_before"]
+            assert "outfit_or_sprite" in sig["state_after"]
+        future_sigs = service.direct_chat.store.get_recent_evolution_signals(
+            limit=10,
+            since=datetime.now(timezone.utc) + timedelta(hours=1),
+        )
+        assert future_sigs == []
+
         prop = asyncio.run(service.generate_evolution_proposal())
         assert any("Direct Chat:" in sig for sig in prop["inspired_by"])
+
+
+def test_capture_state_snapshot_immutability_and_since_filtering(tmp_path: Path) -> None:
+    mutable_live = {
+        "plugin_id": "tarantino_fan",
+        "emotion": "pulp_fiction",
+        "caption": "Royale with Cheese.",
+        "badge": "QT QUOTE",
+        "ambient": {"online": True},
+    }
+    mutable_event = {
+        "plugin": "tarantino_fan",
+        "type": "scheduled",
+        "header": "QT QUOTE",
+        "summary": "Daily Tarantino drop",
+        "emitted_at": "2026-12-17T18:00:00+01:00",
+    }
+    snap = capture_state_snapshot(
+        live_state=mutable_live,
+        recent_plugins_active=["tarantino_fan", "core_hoodie"],
+        last_event=mutable_event,
+        now_local=datetime(2026, 12, 17, 18, 5, tzinfo=timezone.utc),
+    )
+
+    # Mutate original inputs -> snapshot must stay strictly immutable!
+    mutable_live["emotion"] = "changed"
+    mutable_event["header"] = "MUTATED"
+
+    assert snap["day_of_week"] == "Thursday"
+    assert snap["time_of_day"] == "evening"
+    assert snap["mood"] == "pulp_fiction"
+    assert snap["outfit_or_sprite"] == "tarantino_fan/pulp_fiction"
+    assert snap["active_plugin"] == "tarantino_fan"
+    assert snap["display_text_on_screen"] == "Royale with Cheese."
+    assert snap["last_event"]["header"] == "QT QUOTE"
+    assert snap["system_state"] == {"llm_host_online": False, "network_mode": "local_only"}
+
+    # `since` filters strictly older turns while keeping newer ones with full snapshots
+    store = DirectChatStore(tmp_path / "data")
+    store.append_turn(
+        ChatTurnRecord(
+            id="old_turn",
+            timestamp="2026-12-17T10:00:00+00:00",
+            source="web_admin",
+            user_message="Old message",
+            reply="Old reply",
+            eink_reply="Old reply",
+            mood="listening",
+            state_before=snap,
+            state_after={"mood": "listening", "eink_reply": "Old reply", "outfit_or_sprite": "direct_chat/listening"},
+        )
+    )
+    store.append_turn(
+        ChatTurnRecord(
+            id="new_turn",
+            timestamp="2026-12-17T19:00:00+00:00",
+            source="web_admin",
+            user_message="New message",
+            reply="New reply",
+            eink_reply="New reply",
+            mood="grateful",
+            offline_queued=True,
+            state_before=snap,
+            state_after={"mood": "grateful", "eink_reply": "New reply", "outfit_or_sprite": "direct_chat/grateful"},
+        )
+    )
+    filtered = store.get_recent_evolution_signals(
+        limit=10,
+        since="2026-12-17T15:00:00+00:00",
+    )
+    assert [s["id"] for s in filtered] == ["new_turn"]
+    assert filtered[0]["state_snapshot"]["outfit_or_sprite"] == "tarantino_fan/pulp_fiction"
+    assert filtered[0]["state_before"]["display_text_on_screen"] == "Royale with Cheese."
+    assert filtered[0]["state_after"]["outfit_or_sprite"] == "direct_chat/grateful"

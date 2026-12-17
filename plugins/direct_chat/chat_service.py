@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import uuid
@@ -67,6 +68,132 @@ class ChatTurnRecord(BaseModel):
     model: str = ""
     context_plugin: str = ""
     context_emotion: str = ""
+    state_before: dict[str, Any] = {}
+    state_after: dict[str, Any] = {}
+
+
+def _time_of_day_bucket(hour: int) -> str:
+    if 6 <= hour < 12:
+        return "morning"
+    if 12 <= hour < 17:
+        return "afternoon"
+    if 17 <= hour < 22:
+        return "evening"
+    return "night"
+
+
+def _compute_evolution_stage(soul: Any = None, applied_proposals: int = 0) -> str:
+    """Derive a compact human-readable evolution stage label purely from in-memory Soul state."""
+    if soul is None or not hasattr(soul, "identity"):
+        return "stage_1_hatchling"
+    ident = soul.identity
+    days = int(getattr(ident, "days_alive", 0) or 0)
+    thoughts = int(getattr(ident, "total_thoughts", 0) or 0)
+    score = days + (thoughts // 20) + (int(applied_proposals) * 5)
+    if score >= 60:
+        return "stage_4_cyber_sage"
+    if score >= 25:
+        return "stage_3_seasoned_sloth"
+    if score >= 7:
+        return "stage_2_curious_companion"
+    return "stage_1_hatchling"
+
+
+def capture_state_snapshot(
+    *,
+    live_state: dict[str, Any] | None = None,
+    soul: Any = None,
+    model_router: Any = None,
+    recent_plugins_active: list[str] | None = None,
+    last_event: dict[str, Any] | None = None,
+    applied_proposals: int = 0,
+    now_local: datetime | None = None,
+) -> dict[str, Any]:
+    """Capture an immutable point-in-time snapshot purely from in-memory state (zero I/O / network)."""
+    now = now_local or datetime.now(timezone.utc)
+    state = live_state or {}
+    ambient = state.get("ambient") if isinstance(state.get("ambient"), dict) else {}
+
+    active_plugin = str(state.get("plugin_id") or "core_hoodie")
+    mood = str(state.get("emotion") or "idle")
+    display_text = str(state.get("caption") or "")
+    badge = str(state.get("badge") or "")
+
+    # Pure in-memory LLM host & network mode check (never triggers network calls)
+    llm_online = False
+    if model_router is not None:
+        try:
+            active_prov = model_router.get_active_provider()
+            llm_online = active_prov is not None and not model_router.is_in_cooldown(active_prov.id)
+        except Exception:
+            llm_online = False
+
+    amb_online = ambient.get("online")
+    if amb_online is False:
+        network_mode = "offline"
+    elif llm_online:
+        network_mode = "online"
+    else:
+        network_mode = "local_only" if amb_online is True else "offline"
+
+    ev_src = last_event or {}
+    last_event_snap = {
+        "plugin": str(ev_src.get("plugin") or active_plugin),
+        "type": str(ev_src.get("type") or state.get("last_trigger") or "scheduled"),
+        "header": str(ev_src.get("header") or badge or state.get("info_line") or ""),
+        "summary": str(ev_src.get("summary") or state.get("summary") or ""),
+        "emitted_at": str(ev_src.get("emitted_at") or state.get("emitted_at") or now.isoformat(timespec="seconds")),
+    }
+
+    recent_list: list[str] = []
+    seen_p: set[str] = set()
+    for pid in (recent_plugins_active or [active_plugin]):
+        clean_p = str(pid or "").strip()
+        if clean_p and clean_p not in seen_p:
+            seen_p.add(clean_p)
+            recent_list.append(clean_p)
+        if len(recent_list) >= 8:
+            break
+
+    snapshot: dict[str, Any] = {
+        "timestamp": now.isoformat(timespec="seconds"),
+        "day_of_week": now.strftime("%A"),
+        "time_of_day": _time_of_day_bucket(now.hour),
+        "evolution_stage": _compute_evolution_stage(soul, applied_proposals=applied_proposals),
+        "mood": mood,
+        "outfit_or_sprite": f"{active_plugin}/{mood}",
+        "active_plugin": active_plugin,
+        "last_event": last_event_snap,
+        "display_text_on_screen": display_text,
+        "recent_plugins_active": recent_list,
+        "system_state": {
+            "llm_host_online": bool(llm_online),
+            "network_mode": network_mode,
+        },
+    }
+    return copy.deepcopy(snapshot)
+
+
+def format_state_before_for_prompt(state_before: dict[str, Any]) -> str:
+    """Format a compact, high-signal summary of `state_before` for the LLM chat prompt."""
+    ev = state_before.get("last_event") if isinstance(state_before.get("last_event"), dict) else {}
+    sys_st = state_before.get("system_state") if isinstance(state_before.get("system_state"), dict) else {}
+    compact = {
+        "when": f"{state_before.get('day_of_week', '')} {state_before.get('time_of_day', '')} ({state_before.get('timestamp', '')})",
+        "evolution_stage": state_before.get("evolution_stage", ""),
+        "active_plugin": state_before.get("active_plugin", ""),
+        "outfit_or_sprite": state_before.get("outfit_or_sprite", ""),
+        "mood": state_before.get("mood", ""),
+        "display_text_on_screen": state_before.get("display_text_on_screen", ""),
+        "last_event": {
+            "plugin": ev.get("plugin", ""),
+            "header": ev.get("header", ""),
+            "summary": ev.get("summary", ""),
+        },
+        "recent_plugins_active": state_before.get("recent_plugins_active", []),
+        "system_state": sys_st,
+    }
+    return json.dumps(compact, ensure_ascii=True)
 
 
 def _parse_iso(ts: str | None) -> datetime | None:
@@ -198,17 +325,38 @@ class DirectChatStore:
             return None
         return raw
 
-    def get_recent_evolution_signals(self, limit: int = 12) -> list[dict[str, Any]]:
-        """Extract recent user dialogs & feedback signals to directly guide Evolution proposals."""
-        turns = self.list_turns(limit=max(limit * 2, 20))
+    def get_recent_evolution_signals(
+        self,
+        limit: int = 12,
+        *,
+        since: datetime | str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Extract recent user dialogs & feedback signals with full state_before / state_after context."""
+        since_dt: datetime | None = None
+        if isinstance(since, datetime):
+            since_dt = since.astimezone(timezone.utc) if since.tzinfo else since.replace(tzinfo=timezone.utc)
+        elif isinstance(since, str) and since.strip():
+            since_dt = _parse_iso(since)
+
+        turns = self.list_turns(limit=max(limit * 3, 50))
         signals: list[dict[str, Any]] = []
         for t in turns:
+            if since_dt is not None:
+                t_dt = _parse_iso(t.timestamp)
+                if t_dt is None or t_dt < since_dt:
+                    continue
+            state_before_copy = copy.deepcopy(t.state_before) if t.state_before else {}
+            state_after_copy = copy.deepcopy(t.state_after) if t.state_after else {}
             entry: dict[str, Any] = {
+                "id": t.id,
                 "timestamp": t.timestamp,
                 "source": t.source,
                 "user_message": t.user_message[:160],
                 "mood": t.mood,
                 "context": f"{t.context_plugin}/{t.context_emotion}".strip("/"),
+                "state_snapshot": copy.deepcopy(state_before_copy),
+                "state_before": state_before_copy,
+                "state_after": state_after_copy,
             }
             if t.feedback_signal:
                 entry["feedback_signal"] = t.feedback_signal
@@ -235,11 +383,31 @@ class DirectChatService:
         soul: Any = None,
         live_state: dict[str, Any] | None = None,
         active_plugins: list[str] | None = None,
+        state_before: dict[str, Any] | None = None,
+        recent_plugins_active: list[str] | None = None,
+        last_event: dict[str, Any] | None = None,
+        applied_proposals: int = 0,
         now_utc: datetime | None = None,
+        now_local: datetime | None = None,
     ) -> OutgoingReply:
         now = now_utc or datetime.now(timezone.utc)
         if now.tzinfo is None:
             now = now.replace(tzinfo=timezone.utc)
+
+        # Capture immutable state_before snapshot BEFORE invoking any LLM
+        captured_before = (
+            copy.deepcopy(state_before)
+            if state_before is not None
+            else capture_state_snapshot(
+                live_state=live_state,
+                soul=soul,
+                model_router=model_router,
+                recent_plugins_active=recent_plugins_active,
+                last_event=last_event,
+                applied_proposals=applied_proposals,
+                now_local=now_local or now,
+            )
+        )
 
         max_hist = max(1, min(20, int(settings.get("max_history_context", 6))))
         max_stored = max(20, int(settings.get("max_stored_messages", 500)))
@@ -258,7 +426,11 @@ class DirectChatService:
             }
             for t in recent_turns
         ]
-        state_obj = live_state or {}
+        state_obj = live_state or {
+            "plugin_id": captured_before.get("active_plugin", "core_hoodie"),
+            "emotion": captured_before.get("mood", "idle"),
+            "caption": captured_before.get("display_text_on_screen", ""),
+        }
 
         used_llm = False
         offline_queued = False
@@ -272,8 +444,9 @@ class DirectChatService:
 
         if use_llm and model_router is not None and model_router.has_enabled_providers():
             soul_ctx = soul.format_soul_context_for_prompt(memory_limit=6) if soul is not None else {}
+            state_before_summary = format_state_before_for_prompt(captured_before)
             prompt = (
-                f"Current ByteSloth Live State:\n{json.dumps(state_obj, ensure_ascii=True)}\n"
+                f"State Right Before User Message (what user sees on e-ink right now):\n{state_before_summary}\n"
                 f"Enabled Plugins: {json.dumps((active_plugins or [])[:16], ensure_ascii=True)}\n"
                 f"Living Soul Snapshot:\n{json.dumps(soul_ctx, ensure_ascii=True)}\n"
                 f"Recent Direct Chat History (oldest to newest):\n{json.dumps(history_ctx, ensure_ascii=True)}\n\n"
@@ -320,6 +493,15 @@ class DirectChatService:
         turn_id = f"chat_{uuid.uuid4().hex[:10]}"
         ts_iso = now.isoformat(timespec="seconds")
 
+        state_after = {
+            "mood": mood,
+            "eink_reply": eink_reply,
+            "outfit_or_sprite": f"direct_chat/{mood}",
+            "active_plugin": "direct_chat",
+            "display_text_on_screen": eink_reply,
+            "timestamp": ts_iso,
+        }
+
         turn = ChatTurnRecord(
             id=turn_id,
             timestamp=ts_iso,
@@ -335,8 +517,10 @@ class DirectChatService:
             used_llm=used_llm,
             provider_name=provider_name,
             model=model_name,
-            context_plugin=str(state_obj.get("plugin_id") or ""),
-            context_emotion=str(state_obj.get("emotion") or ""),
+            context_plugin=str(captured_before.get("active_plugin") or ""),
+            context_emotion=str(captured_before.get("mood") or ""),
+            state_before=copy.deepcopy(captured_before),
+            state_after=copy.deepcopy(state_after),
         )
         self.store.append_turn(turn, max_stored_messages=max_stored)
 
@@ -395,4 +579,6 @@ class DirectChatService:
             model=model_name,
             source=incoming.source,
             timestamp=ts_iso,
+            state_before=copy.deepcopy(captured_before),
+            state_after=copy.deepcopy(state_after),
         )

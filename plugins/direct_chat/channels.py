@@ -54,6 +54,8 @@ class OutgoingReply(BaseModel):
     timestamp: str = Field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat(timespec="seconds")
     )
+    state_before: dict[str, Any] = Field(default_factory=dict)
+    state_after: dict[str, Any] = Field(default_factory=dict)
 
 
 def resolve_channel_config(settings: dict[str, Any]) -> dict[str, dict[str, Any]]:

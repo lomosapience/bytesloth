@@ -27,7 +27,7 @@ from plugins.direct_chat.channels import (
     WebAdminChannel,
     resolve_channel_config,
 )
-from plugins.direct_chat.chat_service import DirectChatService
+from plugins.direct_chat.chat_service import DirectChatService, capture_state_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -1567,6 +1567,7 @@ class ByteSlothService:
             raise ValueError("Web Admin chat channel is disabled in direct_chat settings.")
 
         async with self._lock:
+            now_local = datetime.now(self.plugin_manager._tz)
             live_state: dict[str, Any] = {}
             if self._current_frame is not None:
                 live_state = {
@@ -1578,6 +1579,51 @@ class ByteSlothService:
                 }
             if self._current_context is not None:
                 live_state["ambient"] = dict(self._current_context.ambient_data)
+                live_state["summary"] = self._current_context.active_context.summary
+                live_state["info_line"] = self._current_context.active_context.info_line
+
+            # Read recent in-memory behavior history (zero disk/network I/O)
+            recent_hist = self.history.get_recent_entries(limit=12)
+            recent_plugins_active: list[str] = []
+            for h_entry in recent_hist:
+                if h_entry.plugin_id and h_entry.plugin_id not in recent_plugins_active:
+                    recent_plugins_active.append(h_entry.plugin_id)
+                if len(recent_plugins_active) >= 8:
+                    break
+            if live_state.get("plugin_id") and live_state["plugin_id"] not in recent_plugins_active:
+                recent_plugins_active.insert(0, str(live_state["plugin_id"]))
+
+            last_hist = recent_hist[0] if recent_hist else None
+            last_event = {
+                "plugin": (
+                    last_hist.plugin_id
+                    if last_hist is not None
+                    else str(live_state.get("plugin_id") or "core_hoodie")
+                ),
+                "type": last_hist.trigger if last_hist is not None else "scheduled",
+                "header": str(live_state.get("badge") or live_state.get("info_line") or ""),
+                "summary": str(
+                    live_state.get("summary")
+                    or (last_hist.context_summary if last_hist is not None else "")
+                ),
+                "emitted_at": (
+                    last_hist.timestamp
+                    if last_hist is not None
+                    else now_local.isoformat(timespec="seconds")
+                ),
+            }
+            applied_count = sum(
+                1 for p in self.evolution.list_proposals(limit=50) if p.status == "applied"
+            )
+            state_before = capture_state_snapshot(
+                live_state=live_state,
+                soul=self.soul,
+                model_router=self.model_router,
+                recent_plugins_active=recent_plugins_active,
+                last_event=last_event,
+                applied_proposals=applied_count,
+                now_local=now_local,
+            )
 
             active_plugins = [p.manifest.id for p in self.plugin_manager.list_plugins() if p.enabled]
             incoming = IncomingMessage(
@@ -1593,12 +1639,13 @@ class ByteSlothService:
                 soul=self.soul,
                 live_state=live_state,
                 active_plugins=active_plugins,
+                state_before=state_before,
+                now_local=now_local,
             )
 
             # Invalidate direct_chat cache and render reply immediately onto the 250x122 e-ink screen
             lp.cached_at = None
             lp.cached_context = None
-            now_local = datetime.now(self.plugin_manager._tz)
             base_ctx = self._current_context or await self.plugin_manager.poll_and_resolve(force=False)
             badge = "TG CHAT" if source == "telegram" else "CHAT"
             info_line = sanitize_caption(
