@@ -1,84 +1,81 @@
 # ByteSloth — Current Progress & Roadmap
 
-**Last Saved:** 2026-12-13  
-**Current Version:** `v1.3+` (10 built-in plugins · 44 emotions · 176 animated `100x102` 1-bit frames · `16/16` tests passing)  
+**Last Saved:** 2026-12-17  
+**Current Version:** `v2.0` (`37/37` core tests passing · `18/18` plugin registry tests passing · 13 remote registry plugins in `lomosapience/bytesloth-plugins`)  
+**Hardware Status:** Live on Raspberry Pi Zero 2 W (`crazysloth`, 64-bit Bookworm) + Waveshare 2.13" V4 E-Ink Display (`250x122`, 1-bit monochrome)  
 **Sloth Birth Date:** `2026-12-13` (persisted in `./data/runtime_state.json`)
 
 ---
 
 ## 1. Completed & Verified
 
-### Core Runtime & Architecture
+### Core Runtime & Architecture (`lomosapience/bytesloth`)
+- **Priority Model Router & Circuit Breaker (`app/core/model_router.py`, `./data/models_chain.json`):**
+  - Ordered failover (`1 -> N`) across local OpenAI-compatible servers (Ollama, llama.cpp), Gemini Cloud (`google-genai`), and OpenRouter, with `1.5s` health probe, 5-minute cooldown backoff, and seamless fallback to the **On-Device Autonomous Soul Engine**.
+- **On-Device Living Soul & Memory Engine (`app/core/soul.py`, `./data/soul/`):**
+  - Persistent `identity.json` (traits, `days_alive`, `cabin_fever` `0..100`), `core_memories.json`, `episodic_log.jsonl`, and pre-cached `offline_deck.json`.
+  - Autonomous background reflection every 6 LLM cycles, offline Cabin Fever escalation (`CF %`), and one-time `RECONNECTED_AFTER_ISOLATION` euphoria.
 - **Triple-Loop Decoupled Service (`app/core/service.py`):**
-  1. **Slow AI Brain Loop (`15 min`):** Polls enabled plugins concurrently, resolves priority + ambient context, consults Gemini (`google-genai` Structured Outputs with `gemini-3.5-flash-lite`), and logs every change.
-  2. **Real-Time Event Watcher (`15s–45s`):** Immediately refreshes on deterministic `event_signature` transitions (match kickoff/goals/HT/FT, biathlon race start/live/finish, homelab outages, critical system vitals) without redundant LLM calls.
-  3. **Fast Animation Ticker (`0.33s` on `mock` Web UI / `3.5s` on `waveshare_v4`):** Cycles 4-frame `100x102` 1-bit animations with anti-ghosting full refreshes every `60` partial updates or on state changes.
-- **AI-First Behavior & AI-Native Logging (`app/core/brain.py`):**
-  - Every emotion/speech decision consults Gemini first (`BrainOutput(emotion, caption, reason)`), except zero-token sleep mode (`00:30–07:30`) and autonomous offline/low-memory critical survival guards.
-  - Append-only AI-readable JSONL transition log (`./data/behavior_log.jsonl`, served at `GET /api/behavior-log`).
-  - Persistent `sloth_birth_date` and live age calculation (`format_sloth_age`) injected into every AI context so ByteSloth always knows his exact age (`Day 0` born today, `N days old`, etc.).
-- **Crash-Safe SD Card Persistence (`app/core/persistence.py`):**
-  - Atomic `tempfile + fsync + os.replace` writes for `./data/plugins_state.json`, `./data/runtime_state.json`, and `./data/proposals/`.
-- **Clean 1-Bit E-Ink Renderer (`app/core/renderer.py`):**
-  - `250x122` `mode="1"` canvas: minimalist top status bar (blinking dot, time, date, right-aligned temperature — top-right plugin pill removed), `100x102` close-up portrait panel (left), `142x102` speech bubble (right), dark-mode sleep inversion.
-- **Daily Character Progression / Evolution Engine (`app/core/evolution.py`):**
-  - Samples up to 4 diverse `250x122` screenshots/day (`./data/snapshots/YYYY-MM-DD/`), stitches them into 1 `512x256` 2x2 contact sheet, computes pure-Python daily metrics, and makes **1 multimodal Gemini call/day** to emit ready-to-run `agy` CLI change proposals (`./data/proposals/proposals.jsonl` + `<id>.md`).
-- **Web Admin Dashboard & Local Plugin Hub (`app/web/`, port `8080`):**
-  - Cross-browser `<canvas>` live MJPEG viewer (`/api/screen/stream`), animation speed/cadence controls, dynamic plugin simulator buttons, AI behavior log viewer, Plugin Hub with hot-reload & `.zip` upload (`./hub_registry/`), generic `date_events` AI-assisted event editor, and Evolution tab with `Copy agy Prompt`.
+  - Slow AI Brain Loop (`15 min`), Real-Time Event Watcher (`15s–60s` with immediate live-event yield and live `info_line` minute sync), and Fast Animation Ticker (`0.33s` on Web preview / `3.5s` on Waveshare V4 with anti-ghosting full refreshes).
+- **1-Bit E-Ink Renderer (`app/core/renderer.py`):**
+  - `250x122` `mode="1"` canvas with 14px top status bar (pixel Wi-Fi glyph, dynamic battery/USB power indicator, crisp `3x3` hollow degree ring `°`, live `HH:MM` clock), `100x102` 4-frame animated close-up portrait (left), `142x102` speech bubble + bottom contextual info/vitals strip (right), and dark-mode sleep inversion (`00:30–07:30`).
+- **Experience-Driven Evolution Engine v2 (`app/core/evolution.py`):**
+  - Feeds `SoulEngine` identity, core memories, episodic memory notes, and multi-day boredom/streak/transition-loop metrics alongside a daily `2x2` visual contact sheet to propose `local` vs. `registry` improvements (`inspired_by` chips, pending-only badge count, collapsed resolved proposals).
+- **Generic Zero-Core-Change Plugin UI Platform (`app/core/plugin_base.py`, `app/main.py`, `app/web/`):**
+  - Supports both declarative `ui_panel: two_column_tracker` and **sandboxed embedded `ui_panel: custom_page`** (`plugins/<id>/ui/index.html`) served strictly jailed at `GET /api/plugins/{id}/ui/{asset_path}` (`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`) inside `<iframe sandbox="allow-scripts allow-forms">` with a scoped `window.postMessage` bridge (`bytesloth:getView`, `bytesloth:action`, `bytesloth:resize`, `bytesloth:toast`).
+  - Remote GitHub Registry client (`app/core/registry.py`) with SHA-256 verification, SemVer update checks, cache invalidation on zip upgrade, inline loading spinners on Hub buttons, and `Cache-Control: no-cache` on `/` and `/static/*`.
+- **Crash-Safe Persistence & Clean Docs:**
+  - Atomic `tempfile + fsync + os.replace` writes (`app/core/persistence.py`), cleaned legacy zips from `./hub_registry/`, and rewritten user-focused `README.md` (hardware build, install, and dashboard management).
 
-### Built-In Plugins (10 Total — All 4-Frame `100x102` 1-Bit Close-Up Portraits)
-1. `system_vitals` (priority `100`): Zero-dep local telemetry (CPU temp, RAM %, CPU %, Disk %, Pi `get_throttled` under-voltage/thermal, TCP connectivity). Runs **autonomously offline** (`autonomous=True`, `override_sleep=True` for severe hardware alerts) with 4 custom portraits (`overheat`, `low_memory`, `cpu_overload`, `offline`).
-2. `celebrations` (priority `98`): Generic, reusable `Birthdays & Special Dates` plugin using `type: date_events` (`POST /api/plugins/{id}/events`). Preserves `full_date` + `origin_year` for exact Day-0 / age calculations; AI picks the best existing face (`birthday_party`, `birthday_cake`, `wife_birthday`, `new_year_santa`) or opens an `agy` Evolution Proposal for missing costumes.
-3. `jewish_holidays` (priority `92`): Live keyless **Hebcal API** (6h cache) for exact astronomical Stockholm Friday candle lighting, Saturday Havdalah, Hanukkah candle nights `1–8` at sunset, and Passover dynamically for any year + offline fallback.
-4. `fc_barcelona` (priority `85`): Live keyless **ESPN API** fixtures & real-time match tracking (pre-match, kickoff, goals with scorer, half-time, full-time).
-5. `homelab_ops` (priority `85`): Configurable HTTP/TCP endpoint health monitoring (`monitoring`, `alert`, `fixing`, `resolved`).
-6. `biathlon` (priority `80`): Live keyless **IBU Biathlon World Cup `.ics` feed** (pure-Python RFC 5545 parser, 6h cache) with real-time Pre-Race, Race Start, Live Race, and Race Finish transitions + verified 2026/2027 offline stage fallback.
-7. `weather_outfits` (priority `70`): Live keyless **Open-Meteo** weather (ambient temp + rain/summer costumes).
-8. `weekend_dj` (priority `50`): Friday evening (`17:00+`) and weekend DJ vibes (`vibing`, `dj_scratch`, `tgif_party`, `weekend_chill`).
-9. `swedish_fika` (priority `45`): Stockholm fika windows (`10:00–10:30`, `15:00–15:30`) and Nordic winter blues (`fika_cozy`, `fika_eating`, `winter_blues`, `low_battery`).
-10. `core_hoodie` (priority `10`): Everyday baseline with 8 matching close-up portraits (`coding`, `coffee`, `idea`, `smug`, `shocked`, `panic`, `facepalm`, `sleep`) + Programmer's Day (Day 256).
-
-### Packaging, Skills & Tests
-- **Docker Image:** `bytesloth:arm64` (`python:3.12-slim-bookworm`, `linux/arm64`, builds `liblgpio v0.2.2` + `gpiozero` + `spidev`, ~44 MB live RAM).
-- **Self-Updating Skills:** `.agent/skills/slice-character-sprites/SKILL.md` (6 learned edge cases) and `.agent/skills/create-bytesloth-plugin/SKILL.md` (5 learned edge cases).
-- **Test Suite:** `16/16` passing (`.venv/bin/pytest -v`).
+### Built-In Core Plugins & Remote Registry (`lomosapience/bytesloth-plugins`, 13 Packaged Plugins)
+- **Built-in Core Baseline (`./plugins/`):** `core_hoodie` (8 portraits), `system_vitals` (`priority: 100`, autonomous offline + Pi battery/throttled telemetry), `celebrations` (`priority: 98`, recurring `date_events`), `weather_outfits` (`priority: 60`, Open-Meteo).
+- **Remote GitHub Registry (`registry.json` — 13 Plugins, All 4-Frame `100x102` 1-Bit Sprites):**
+  1. `calendar_events` `v1.0.1` (`priority: 95`): One-time dated/timed appointments with staged reminders, start-time expiry, and AI sprite proposals.
+  2. `lan_radar` `v1.3.0` (`priority: 94`, embedded `custom_page` UI): Least-privilege `sloth-radar` host probe (`ip -4 neigh show` `REACHABLE`-only, `/var/lib/bytesloth-radar:/app/radar:ro`), newcomer alerts, multi-device friend tracking, inline friend renaming, and 1-click `Skip Nmap` exclusions synced to `data/guard_control/policy.json`.
+  3. `jewish_holidays` `v1.0.0` (`priority: 92`): Keyless Hebcal API for exact Stockholm Shabbat candle-lighting/Havdalah, Hanukkah, and Passover.
+  4. `perimeter_defender` `v1.1.0` (`priority: 90`, embedded `custom_page` UI): Isolated daily `03:30` `sloth-guard` host audit (`nmap -sT -sV` + passive NSE, RFC1918-only, `/var/lib/bytesloth-guard:/app/guard:ro`), safe-by-default Admin Dashboard **Kill Switch**, Home Radar MAC+IP exclusions, Grade `A–F` scoring, and allowlist management.
+  5. `stockholm_transit` `v1.4.0` (`priority: 88`, embedded `custom_page` UI + CLI setup): Keyless Trafiklab SL Transport v1 API, address-first nearby stop discovery with walking minutes & live routes, native time pickers & clickable `Mon–Sun` day pills, 1-click presets, and 8 animated sprites (`bus_driver`, `ferry_pirate`, `captain_wheel`, `metro_conductor`, `ferry_commute`, `bus_metro_wait`, `hurry_catch`, `transit_chill`).
+  6. `fc_barcelona` `v1.3.2` (`priority: 85`): Live ESPN fixtures, 6h pre-match rituals, live minute `info_line`, timed `45s` GOAL celebrations, and `90s` Full-Time wrap-up.
+  7. `homelab_ops` `v1.0.0` (`priority: 85`): Configurable HTTP & TCP endpoint health monitoring with outage/recovery alerts.
+  8. `solar_flare` `v1.0.0` (`priority: 82`): Keyless NOAA SWPC planetary Kp index (Stockholm aurora hints) & M/X-class solar flare alerts with persistent deduplication (`aurora_watch`, `tinfoil_hat`, `radiation_alert`, `solar_calm`).
+  9. `biathlon` `v1.0.0` (`priority: 80`): Keyless IBU Biathlon World Cup `.ics` live race tracking.
+  10. `iss_overhead` `v1.0.0` (`priority: 78`): Keyless ISS proximity tracker (Haversine distance + pure-Python solar twilight check, cooldown persistence, `stargazing`, `iss_flyby`, `space_helmet`, `day_pass`).
+  11. `weekend_dj` `v1.0.0` (`priority: 50`): Friday evening & weekend DJ vibes.
+  12. `swedish_fika` `v1.1.0` (`priority: 45`): 8 animated Nordic/fika sprites (`fika_cozy`, `fika_eating`, `winter_blues`, `low_battery`, `candle_hygge`, `glogg_mug`, `semla_feast`, `snow_walk`) + daily bun counter.
+  13. `daily_hobbies` `v1.0.0` (`priority: 30`): Post-fika workouts, yoga, console gaming, and guitar jams (`workout_gym`, `yoga_stretch`, `console_gaming`, `guitar_jam`).
 
 ---
 
 ## 2. Next Iterations Roadmap
 
-### Iteration A — Full Device & Container Security Hardening *(Planned — After Core Capabilities Verified)*
+### Iteration A — Full Device & Container Security Hardening *(Next Priority)*
 Lock down the Raspberry Pi host, container boundary, and Admin Dashboard using defense-in-depth (preventing container escape and unauthorized LAN/remote access):
 1. **Host OS & SSH Hardening:**
-   - Disable password SSH logins completely (`PasswordAuthentication no`, SSH key-only access) + host firewall (`ufw` default deny incoming).
-   - Keep any optional host probes (such as `lan_radar`'s `sloth-lan-probe.timer`) running under dedicated unprivileged system users (`sloth-radar`, `/usr/sbin/nologin`) with empty `CapabilityBoundingSet=`, `ProtectSystem=strict`, `ProtectHome=yes`, and one-way `:ro` bind mounts into Docker.
-2. **Peer-to-Peer / Mutual-TLS Admin Access (Primary):**
-   - Restrict Admin Dashboard (`8080`) access exclusively to authorized devices via **mutual TLS (mTLS) client certificates** (reverse proxy such as Caddy/Nginx requiring a client cert installed on your phone/laptop), **Bluetooth PAN tethering** (peer-to-peer local link), or **WireGuard / Tailscale** (`127.0.0.1:8080` behind encrypted tunnel) so untrusted LAN devices cannot reach the Admin UI at all.
+   - Disable password SSH logins (`PasswordAuthentication no`, SSH key-only access) + host firewall (`ufw` default deny incoming).
+   - Audit dedicated unprivileged host probes (`sloth-radar`, `sloth-guard`) with empty `CapabilityBoundingSet=`, `ProtectSystem=strict`, `ProtectHome=tmpfs/yes`, and strict one-way `:ro` drop-box mounts.
+2. **Restricted Admin Dashboard Access:**
+   - Limit port `8080` exclusively to authorized devices via **mutual TLS (mTLS) client certificates** (Caddy/Nginx reverse proxy requiring a client cert on phone/laptop), **WireGuard / Tailscale** (`127.0.0.1:8080` behind encrypted tunnel), or **Bluetooth PAN tethering** so untrusted LAN devices cannot reach the Admin UI.
 3. **Container Anti-Escape Hardening:**
-   - Keep strict Docker bridge networking (never `network_mode: host`, never `--privileged`, never `NET_ADMIN`/`NET_RAW`).
+   - Keep strict Docker bridge networking (zero `network_mode: host`, zero `--privileged`, zero `cap_add`).
    - Apply `cap_drop: [ALL]`, `security_opt: ["no-new-privileges:true"]`, dedicated non-root container UID mapped only to `spi`/`gpio` groups, and read-only root filesystem where possible.
 4. **Application & Plugin Supply-Chain Hardening:**
-   - Add optional `ADMIN_TOKEN` / `ADMIN_PASSWORD_HASH` middleware protecting mutating `/api/*` endpoints via signed HTTP-only session cookie + CSRF check.
-   - Gate `/api/hub/upload` behind admin auth + SHA-256 verification / feature toggle (`ALLOW_ZIP_UPLOAD=false` in hardened production mode).
+   - Add optional `ADMIN_TOKEN` / `ADMIN_PASSWORD_HASH` middleware protecting mutating `/api/*` endpoints via signed HTTP-only session cookie + CSRF protection.
+   - Gate `/api/hub/upload` behind admin auth + SHA-256 verification / feature toggle (`ALLOW_ZIP_UPLOAD=false` in hardened mode).
 
-### Iteration B — Raspberry Pi Zero 2 W Hardware Bring-Up
-- Follow [`docs/PI_DEPLOYMENT_GUIDE.md`](PI_DEPLOYMENT_GUIDE.md):
-  - Flash 64-bit Raspberry Pi OS Lite, enable SPI, install Docker, push `bytesloth:arm64` via SSH (`docker save | gzip | ssh ... docker load`) + `rsync` config/plugins/data.
-  - Verify physical Waveshare 2.13" V4 partial/full refresh quality, ghosting resistance, real Pi CPU temp & `get_throttled` readings, `<150 MB` RAM, and reboot persistence.
+### Iteration B — Evolution Automation & Local-vs-Registry Plugin Workflow
+- **Mac-to-Pi `agy` Evolution Sync (`scripts/sync_evolution.py`):**
+  - Keep the 512 MB Pi Zero 2 W lightweight (no `agy` on the Pi).
+  - Pull pending proposals from the Pi, run local `agy` on Mac to generate sprites/plugins/code + run `pytest`, sync & hot-reload plugins on the Pi, and mark proposals `applied`.
+- **Local-Only Plugins & Promotion Pipeline:**
+  - Support device-local plugins (living only on the Pi, excluded from the public registry) with a clean path to promote polished plugins into `lomosapience/bytesloth-plugins`.
+  - Optional approval & notification workflow (Admin Dashboard / Telegram bot / n8n automation).
 
-### Iteration C — Mac-to-Pi `agy` Subscription Evolution Sync *(Separate Iteration)*
-- Keep the 512 MB Pi Zero 2 W ultra-lightweight (no `agy` installed on the Pi).
-- Add a Mac-side CLI helper script (e.g., `scripts/sync_evolution.py`) that:
-  1. Fetches pending proposals from the Pi over VPN (`GET http://<pi-vpn-ip>:8080/api/evolution`).
-  2. Lets you pick a proposal and runs local `agy` on your Mac (using your Google/Antigravity subscription) to generate sprites/plugins/code and run `pytest`.
-  3. Syncs updated `./plugins/` to the Pi via `rsync` and calls `POST http://<pi-vpn-ip>:8080/api/plugins/reload` for zero-downtime hot-reload (or triggers SSH image rebuild if core `app/` changed).
-  4. Marks the proposal `applied` on the Pi.
+### Iteration C — Decoupled Core Updates & Prebuilt ARM64 Images
+- **Core Version & Update Checker:**
+  - Track `CORE_VERSION` in `app/config.py` / `app/main.py` and check `lomosapience/bytesloth` GitHub Releases from the Admin Dashboard (with `"Core Update Available"` banner, changelog, and copyable Pi update command).
+  - Enforce `min_core_version` compatibility hints in the Plugin Hub when a new plugin requires a newer core.
+- **Optional `ghcr.io` ARM64 CI Builds:**
+  - Publish prebuilt `linux/arm64` Docker images via GitHub Actions so Raspberry Pi core upgrades become a fast `docker compose pull && docker compose up -d`.
 
-### Iteration D — Decoupled Core Updates & Generic Plugin Platform *(Planned)*
-Keep ByteSloth core minimal and decoupled from individual plugins so core releases are rare, clean, and independent of plugin churn:
-- **Generic Declarative Plugin UI Bridge *(Completed in v2.0)*:** Any plugin can declare `ui_panel` (`two_column_tracker`) and `setup_guide` in `plugin.yaml` and implement `get_ui_state()` + `handle_action()` in `provider.py`, served via `GET /api/plugins/{id}/view` and `POST /api/plugins/{id}/action/{action}` with zero plugin-specific routes or frontend code in core.
-- **Core Version & Update Checker *(Future Core Feature)*:**
-  - Track `CORE_VERSION` in `app/config.py` / `app/main.py` and check `lomosapience/bytesloth` GitHub Releases / tags from the Admin Dashboard (similar to the Plugin Hub update checker).
-  - Show a clean `"Core Update Available"` banner with release changelog and copyable Pi update commands (or optional webhook/watchtower container image pull if publishing to GHCR).
-  - Enforce `min_core_version` compatibility hints in the Plugin Hub whenever a new registry plugin requires a newer ByteSloth core release.
-- **Optional Container Registry (`ghcr.io`):** Optionally build & publish `linux/arm64` images via GitHub Actions so Raspberry Pi upgrades become a single `docker compose pull && docker compose up -d` instead of building on-device.
+### Iteration D — Improved Friend Presence Detection for `lan_radar`
+- Design a sleeping-iPhone-resilient presence detection mechanism for `lan_radar` (replacing the removed raw webhook approach with a cleaner local mechanism such as BLE beacon/RSSI scanning, mDNS/Bonjour probing, or router presence integration).
