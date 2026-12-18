@@ -210,3 +210,112 @@ class Plugin(BasePlugin):
         r_tag = client.get("/api/sprites?tag=briefcase")
         assert r_tag.status_code == 200
         assert [s["qualified_id"] for s in r_tag.json()["sprites"]] == ["tarantino:pulp_fiction"]
+
+
+def test_sloth_brain_chooses_cross_plugin_sprite_from_shared_pool(tmp_path: Path) -> None:
+    import asyncio
+    import httpx
+    from app.core.brain import SlothBrain
+    from app.core.model_router import ModelRouter
+
+    plugins_dir = tmp_path / "plugins"
+    shutil.copytree(PROJECT_ROOT / "plugins", plugins_dir)
+
+    qt_dir = tmp_path / "assets" / "sprites" / "tarantino"
+    _write_1bit_png(qt_dir / "pulp_fiction.png")
+    (qt_dir / "sprites.yaml").write_text(
+        """
+pulp_fiction:
+  file: "pulp_fiction.png"
+  moods: ["cool", "cinema"]
+  tags: ["tarantino", "briefcase"]
+  description: "Vincent Vega sloth with dark shades."
+""",
+        encoding="utf-8",
+    )
+
+    captured_prompts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"data": [{"id": "qwen2.5:7b"}]})
+        body = json.loads(request.content.decode("utf-8"))
+        prompt = str(body.get("messages", [{}])[-1].get("content", ""))
+        captured_prompts.append(prompt)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": json.dumps(
+                                {
+                                    "emotion": "tarantino:pulp_fiction",
+                                    "caption": "Channeling Vincent Vega energy on the desk today.",
+                                    "memory_note": "",
+                                    "reason": "Borrowed Pulp Fiction sprite from shared pool.",
+                                }
+                            ),
+                        }
+                    }
+                ]
+            },
+        )
+
+    settings = Settings(
+        display_backend="mock",
+        gemini_api_key="",
+        llm_base_url="http://pi5.local/v1",
+        llm_model="qwen2.5:7b",
+        plugins_dir=str(plugins_dir),
+        data_dir=str(tmp_path / "data"),
+        hub_registry_dir=str(PROJECT_ROOT / "hub_registry"),
+    )
+    pm = PluginManager(settings)
+    router = ModelRouter(settings, http_transport=httpx.MockTransport(handler))
+    brain = SlothBrain(settings, model_router=router, sprite_registry=pm.sprite_registry)
+
+    core_lp = pm.get_plugin("core_hoodie")
+    ctx_idle = ResolvedContext(
+        timestamp_iso="2026-12-18T18:00:00+01:00",
+        local_time_str="18:00",
+        local_date_str="2026-12-18",
+        day_of_week="Friday",
+        hour=18,
+        active_plugin_id="core_hoodie",
+        active_plugin_name="Core Hoodie",
+        active_context=PluginContext(badge="DESK", summary="Evening chill"),
+    )
+
+    res = asyncio.run(brain.decide(ctx_idle, core_lp, recent_captions=[]))
+    assert res.used_llm is True
+    assert res.frame_state.emotion == "tarantino:pulp_fiction"
+    assert captured_prompts
+    assert "Optional Shared Sprite Pool" in captured_prompts[0]
+    assert "tarantino:pulp_fiction" in captured_prompts[0]
+    assert "system_vitals:overheat" not in captured_prompts[0]
+
+    # Renderer renders the borrowed cross-plugin sprite seamlessly
+    rendered = FrameRenderer(pm).render(res.frame_state, ctx_idle)
+    assert rendered.size == (250, 122)
+    assert rendered.mode == "1"
+
+    # Role-locked context (`MUST choose emotion='coffee'`) ignores cross-plugin override
+    ctx_locked = ResolvedContext(
+        timestamp_iso="2026-12-18T09:00:00+01:00",
+        local_time_str="09:00",
+        local_date_str="2026-12-18",
+        day_of_week="Friday",
+        hour=9,
+        active_plugin_id="core_hoodie",
+        active_plugin_name="Core Hoodie",
+        active_context=PluginContext(
+            badge="COFFEE",
+            summary="Morning espresso",
+            details="MUST choose emotion='coffee'.",
+            preferred_emotion="coffee",
+        ),
+    )
+    res_locked = asyncio.run(brain.decide(ctx_locked, core_lp, recent_captions=[]))
+    assert res_locked.frame_state.emotion == "coffee"

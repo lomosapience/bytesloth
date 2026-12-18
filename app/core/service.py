@@ -60,7 +60,10 @@ class ByteSlothService:
             )
         )
         self.brain = brain or SlothBrain(
-            settings, model_router=self.model_router, soul=self.soul
+            settings,
+            model_router=self.model_router,
+            soul=self.soul,
+            sprite_registry=self.plugin_manager.sprite_registry,
         )
         self.renderer = FrameRenderer(self.plugin_manager, custom_font_path=settings.font_path)
         self.display = display or create_display_driver(settings)
