@@ -87,6 +87,7 @@ class PluginManager:
         self.settings = settings
         self.plugins_dir = settings.plugins_path
         self.data_dir = settings.data_path
+        self.user_plugins_dir = self.data_dir / "plugins"
         self.hub_dir = settings.hub_registry_path
         self.assets_sprites_dir = self.plugins_dir.parent / "assets" / "sprites"
         self.state_file = self.data_dir / "plugins_state.json"
@@ -175,32 +176,42 @@ class PluginManager:
         )
 
     def reload_plugins(self) -> list[str]:
-        """Discover and (re)load all plugins from `./plugins/`."""
+        """Discover and (re)load plugins from built-in `./plugins/` plus `./data/plugins/` overrides."""
         self.plugins_dir.mkdir(parents=True, exist_ok=True)
+        self.user_plugins_dir.mkdir(parents=True, exist_ok=True)
         prev_cache = {
             pid: (lp.cached_context, lp.cached_at) for pid, lp in self._plugins.items()
         }
         loaded: dict[str, LoadedPlugin] = {}
 
-        for child in sorted(self.plugins_dir.iterdir()):
-            if not child.is_dir() or child.name.startswith((".", "_")):
-                continue
-            try:
-                lp = self._load_plugin_from_dir(child)
-                if lp is not None:
-                    if lp.manifest.id in prev_cache:
-                        lp.cached_context, lp.cached_at = prev_cache[lp.manifest.id]
-                    loaded[lp.manifest.id] = lp
-                    logger.info(
-                        "Loaded plugin '%s' v%s (priority=%d, enabled=%s, sprites=%d)",
-                        lp.manifest.id,
-                        lp.manifest.version,
-                        lp.manifest.priority,
-                        lp.enabled,
-                        len(lp.manifest.sprites),
-                    )
-            except Exception as exc:
-                logger.error("Failed to load plugin in %s: %s", child, exc)
+        # Load built-in ./plugins/ first, then git-ignored ./data/plugins/ overrides on top so
+        # Plugin Hub installs & updates never dirty git-tracked built-in plugin files.
+        search_roots = [self.plugins_dir]
+        if self.user_plugins_dir.resolve() != self.plugins_dir.resolve():
+            search_roots.append(self.user_plugins_dir)
+
+        for root in search_roots:
+            for child in sorted(root.iterdir()):
+                if not child.is_dir() or child.name.startswith((".", "_")):
+                    continue
+                try:
+                    lp = self._load_plugin_from_dir(child)
+                    if lp is not None:
+                        if lp.manifest.id in prev_cache:
+                            lp.cached_context, lp.cached_at = prev_cache[lp.manifest.id]
+                        is_override = lp.manifest.id in loaded
+                        loaded[lp.manifest.id] = lp
+                        logger.info(
+                            "Loaded plugin '%s' v%s (%s, priority=%d, enabled=%s, sprites=%d)",
+                            lp.manifest.id,
+                            lp.manifest.version,
+                            "overlay" if is_override else ("user" if root == self.user_plugins_dir else "builtin"),
+                            lp.manifest.priority,
+                            lp.enabled,
+                            len(lp.manifest.sprites),
+                        )
+                except Exception as exc:
+                    logger.error("Failed to load plugin in %s: %s", child, exc)
 
         self._plugins = loaded
         self.sprite_registry.rebuild(
@@ -550,7 +561,8 @@ class PluginManager:
         return self.install_from_zip_bytes(zip_path.read_bytes())
 
     def install_from_zip_bytes(self, zip_bytes: bytes) -> LoadedPlugin:
-        """Safely validate, extract a `.zip` plugin into `./plugins/<id>/`, and hot-reload."""
+        """Safely validate, extract a `.zip` plugin into `./data/plugins/<id>/`, and hot-reload."""
+        self.user_plugins_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="bytesloth_pkg_") as tmp:
             tmp_root = Path(tmp)
             try:
@@ -579,7 +591,7 @@ class PluginManager:
             if not manifest.id.replace("_", "").isalnum():
                 raise ValueError(f"Invalid plugin id: {manifest.id!r}")
 
-            target_dir = self.plugins_dir / manifest.id
+            target_dir = self.user_plugins_dir / manifest.id
             if target_dir.exists():
                 shutil.rmtree(target_dir)
             shutil.copytree(source_dir, target_dir)
@@ -597,6 +609,11 @@ class PluginManager:
             "id": lp.manifest.id,
             "name": lp.manifest.name,
             "version": lp.manifest.version,
+            "source": (
+                "user_overlay"
+                if lp.plugin_dir.parent.resolve() == self.user_plugins_dir.resolve()
+                else "builtin"
+            ),
             "description": lp.manifest.description,
             "setup_guide": lp.manifest.setup_guide.strip(),
             "ui_panel": lp.manifest.ui_panel.model_dump() if lp.manifest.ui_panel else None,

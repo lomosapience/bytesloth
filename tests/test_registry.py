@@ -155,11 +155,12 @@ def test_registry_seeding_auth_header_sha256_and_install(tmp_path: Path) -> None
         assert r_bad.status_code == 400
         assert "SHA-256 mismatch" in r_bad.json()["detail"]
 
-        # 3. Valid archive installs cleanly and hot-reloads
+        # 3. Valid archive installs cleanly into ./data/plugins/ overlay and hot-reloads
         r_ok = client.post("/api/registry/install/docker_health_monitor")
         assert r_ok.status_code == 200
         assert r_ok.json()["installed"] == "docker_health_monitor"
-        assert (plugins_dir / "docker_health_monitor" / "plugin.yaml").exists()
+        assert (data_dir / "plugins" / "docker_health_monitor" / "plugin.yaml").exists()
+        assert not (plugins_dir / "docker_health_monitor").exists()
 
 
 def test_calendar_events_timed_appointment_and_sprite_proposal(tmp_path: Path) -> None:
@@ -345,6 +346,10 @@ def test_registry_update_all_plugins_endpoint(tmp_path: Path) -> None:
         assert body["failed"][0]["id"] == "beta_plug"
         # Uninstalled plugin was NOT installed; already-up-to-date was untouched
         assert not (plugins_dir / "gamma_plug").exists()
+        assert not (data_dir / "plugins" / "gamma_plug").exists()
         assert pm.get_plugin("alpha_plug").manifest.version == "1.1.0"
+        assert pm.get_plugin("alpha_plug").plugin_dir == data_dir / "plugins" / "alpha_plug"
+        # Built-in plugins/alpha_plug stays untouched at v1.0.0 (zero git-pull conflicts!)
+        assert "1.0.0" in (plugins_dir / "alpha_plug" / "plugin.yaml").read_text(encoding="utf-8")
         assert pm.get_plugin("uptodate_plug").manifest.version == "1.2.0"
         assert body["registry"]["updates_available"] == 1
