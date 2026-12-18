@@ -250,9 +250,17 @@ class PluginRegistryClient:
         inst_v = parse_semver(installed_version) if installed_version else None
         min_core_v = parse_semver(entry.min_core_version)
         compatible = parse_semver(CORE_VERSION) >= min_core_v
-        update_available = bool(installed_lp is not None and inst_v is not None and remote_v > inst_v)
+        local_override = self.plugin_manager.has_local_override(entry.id)
+        update_available = bool(
+            installed_lp is not None
+            and inst_v is not None
+            and remote_v > inst_v
+            and not local_override
+        )
 
-        if installed_lp is None:
+        if local_override:
+            status = "local_override"
+        elif installed_lp is None:
             status = "available"
         elif update_available:
             status = "update_available"
@@ -264,6 +272,7 @@ class PluginRegistryClient:
             "installed": installed_lp is not None,
             "installed_version": installed_version,
             "update_available": update_available,
+            "local_override": local_override,
             "compatible": compatible,
             "status": status,
         }
@@ -271,6 +280,7 @@ class PluginRegistryClient:
     def get_registry_payload(self) -> dict[str, Any]:
         serialized = [self._serialize_entry(e) for e in self._cached_entries]
         updates_count = sum(1 for item in serialized if item["update_available"])
+        local_overrides_count = sum(1 for item in serialized if item.get("local_override"))
         return {
             "core_version": CORE_VERSION,
             "repository": self._repository,
@@ -279,6 +289,7 @@ class PluginRegistryClient:
             "last_checked_at": self._last_checked_at,
             "last_error": self._last_error,
             "updates_available": updates_count,
+            "local_overrides_count": local_overrides_count,
             "plugins": serialized,
         }
 
@@ -329,10 +340,12 @@ class PluginRegistryClient:
         if not self._cached_entries:
             await self.check_for_updates()
 
+        serialized = [self._serialize_entry(e) for e in self._cached_entries]
+        skipped_local = [str(item["id"]) for item in serialized if item.get("local_override")]
         candidates = [
             item
-            for item in (self._serialize_entry(e) for e in self._cached_entries)
-            if item["update_available"] and item["compatible"]
+            for item in serialized
+            if item["update_available"] and item["compatible"] and not item.get("local_override")
         ]
 
         updated: list[dict[str, str]] = []
@@ -358,6 +371,7 @@ class PluginRegistryClient:
         return {
             "updated": updated,
             "failed": failed,
+            "skipped_local": skipped_local,
             "updated_count": len(updated),
             "failed_count": len(failed),
             "registry": self.get_registry_payload(),

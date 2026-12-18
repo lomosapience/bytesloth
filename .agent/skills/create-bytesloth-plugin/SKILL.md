@@ -9,7 +9,12 @@ Use this skill whenever adding a new modular behavior, data source, holiday pack
 
 ## Standard Plugin Directory Layout
 
-Every plugin lives in its own self-contained folder under `./plugins/<plugin_id>/`:
+ByteSloth loads plugins in **3 conflict-free precedence layers** (lowest -> highest):
+1. `./plugins/<plugin_id>/` — git-tracked built-in core plugins (managed via `git pull` / PRs).
+2. `./data/plugins/<plugin_id>/` — git-ignored Plugin Hub / remote registry installs & updates (`Update All`).
+3. `./data/local_plugins/<plugin_id>/` — git-ignored **local evolved** plugins (`target_scope: "local"`), protected from both `git pull` and Hub `Update All` (and personal local sprites go in `./data/local_sprites/<pack>/`).
+
+Every plugin lives in its own self-contained folder:
 
 ```text
 plugins/<plugin_id>/

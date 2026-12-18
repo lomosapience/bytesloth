@@ -87,6 +87,9 @@ class PluginManager:
         self.settings = settings
         self.plugins_dir = settings.plugins_path
         self.data_dir = settings.data_path
+        self.user_plugins_dir = self.data_dir / "plugins"
+        self.local_plugins_dir = self.data_dir / "local_plugins"
+        self.local_sprites_dir = self.data_dir / "local_sprites"
         self.hub_dir = settings.hub_registry_path
         self.assets_sprites_dir = self.plugins_dir.parent / "assets" / "sprites"
         self.state_file = self.data_dir / "plugins_state.json"
@@ -97,7 +100,10 @@ class PluginManager:
 
         self._plugins: dict[str, LoadedPlugin] = {}
         self._state: dict[str, dict[str, Any]] = {}
-        self.sprite_registry = SpriteRegistry(assets_sprites_dir=self.assets_sprites_dir)
+        self.sprite_registry = SpriteRegistry(
+            assets_sprites_dir=self.assets_sprites_dir,
+            local_sprites_dir=self.local_sprites_dir,
+        )
         self._load_state()
         self.reload_plugins()
 
@@ -174,37 +180,63 @@ class PluginManager:
             settings=self._effective_settings(manifest),
         )
 
+    def has_local_override(self, plugin_id: str) -> bool:
+        """Return True when `plugin_id` has a protected local evolution in `./data/local_plugins/`."""
+        candidate = self.local_plugins_dir / Path(plugin_id).name
+        return (candidate / "plugin.yaml").is_file() and (candidate / "provider.py").is_file()
+
     def reload_plugins(self) -> list[str]:
-        """Discover and (re)load all plugins from `./plugins/`."""
+        """Discover and (re)load plugins across 3 layers: built-in -> Hub overlay -> local evolved."""
         self.plugins_dir.mkdir(parents=True, exist_ok=True)
+        self.user_plugins_dir.mkdir(parents=True, exist_ok=True)
+        self.local_plugins_dir.mkdir(parents=True, exist_ok=True)
         prev_cache = {
             pid: (lp.cached_context, lp.cached_at) for pid, lp in self._plugins.items()
         }
         loaded: dict[str, LoadedPlugin] = {}
 
-        for child in sorted(self.plugins_dir.iterdir()):
-            if not child.is_dir() or child.name.startswith((".", "_")):
-                continue
-            try:
-                lp = self._load_plugin_from_dir(child)
-                if lp is not None:
-                    if lp.manifest.id in prev_cache:
-                        lp.cached_context, lp.cached_at = prev_cache[lp.manifest.id]
-                    loaded[lp.manifest.id] = lp
-                    logger.info(
-                        "Loaded plugin '%s' v%s (priority=%d, enabled=%s, sprites=%d)",
-                        lp.manifest.id,
-                        lp.manifest.version,
-                        lp.manifest.priority,
-                        lp.enabled,
-                        len(lp.manifest.sprites),
-                    )
-            except Exception as exc:
-                logger.error("Failed to load plugin in %s: %s", child, exc)
+        # 3-layer precedence:
+        # 1. ./plugins/            (git-tracked built-ins; never modified by Hub or local evolutions)
+        # 2. ./data/plugins/       (git-ignored Hub/registry installs & updates)
+        # 3. ./data/local_plugins/ (git-ignored local evolutions; never overwritten by git pull or Hub)
+        search_layers: list[tuple[str, Path]] = [("builtin", self.plugins_dir)]
+        seen_roots = {self.plugins_dir.resolve()}
+        for layer_name, root in (
+            ("hub_overlay", self.user_plugins_dir),
+            ("local_evolved", self.local_plugins_dir),
+        ):
+            res = root.resolve()
+            if res not in seen_roots:
+                seen_roots.add(res)
+                search_layers.append((layer_name, root))
+
+        for layer_name, root in search_layers:
+            for child in sorted(root.iterdir()):
+                if not child.is_dir() or child.name.startswith((".", "_")):
+                    continue
+                try:
+                    lp = self._load_plugin_from_dir(child)
+                    if lp is not None:
+                        if lp.manifest.id in prev_cache:
+                            lp.cached_context, lp.cached_at = prev_cache[lp.manifest.id]
+                        loaded[lp.manifest.id] = lp
+                        logger.info(
+                            "Loaded plugin '%s' v%s (%s, priority=%d, enabled=%s, sprites=%d)",
+                            lp.manifest.id,
+                            lp.manifest.version,
+                            layer_name,
+                            lp.manifest.priority,
+                            lp.enabled,
+                            len(lp.manifest.sprites),
+                        )
+                except Exception as exc:
+                    logger.error("Failed to load plugin in %s: %s", child, exc)
 
         self._plugins = loaded
         self.sprite_registry.rebuild(
-            plugins=self._plugins, assets_sprites_dir=self.assets_sprites_dir
+            plugins=self._plugins,
+            assets_sprites_dir=self.assets_sprites_dir,
+            local_sprites_dir=self.local_sprites_dir,
         )
         return list(loaded.keys())
 
@@ -550,7 +582,8 @@ class PluginManager:
         return self.install_from_zip_bytes(zip_path.read_bytes())
 
     def install_from_zip_bytes(self, zip_bytes: bytes) -> LoadedPlugin:
-        """Safely validate, extract a `.zip` plugin into `./plugins/<id>/`, and hot-reload."""
+        """Safely validate, extract a `.zip` plugin into `./data/plugins/<id>/`, and hot-reload."""
+        self.user_plugins_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="bytesloth_pkg_") as tmp:
             tmp_root = Path(tmp)
             try:
@@ -579,7 +612,7 @@ class PluginManager:
             if not manifest.id.replace("_", "").isalnum():
                 raise ValueError(f"Invalid plugin id: {manifest.id!r}")
 
-            target_dir = self.plugins_dir / manifest.id
+            target_dir = self.user_plugins_dir / manifest.id
             if target_dir.exists():
                 shutil.rmtree(target_dir)
             shutil.copytree(source_dir, target_dir)
@@ -593,10 +626,19 @@ class PluginManager:
         return lp
 
     def serialize_plugin(self, lp: LoadedPlugin, active_plugin_id: str | None = None) -> dict[str, Any]:
+        parent_res = lp.plugin_dir.parent.resolve()
+        if parent_res == self.local_plugins_dir.resolve():
+            source_layer = "local_evolved"
+        elif parent_res == self.user_plugins_dir.resolve():
+            source_layer = "hub_overlay"
+        else:
+            source_layer = "builtin"
         return {
             "id": lp.manifest.id,
             "name": lp.manifest.name,
             "version": lp.manifest.version,
+            "source": source_layer,
+            "local_override": self.has_local_override(lp.manifest.id),
             "description": lp.manifest.description,
             "setup_guide": lp.manifest.setup_guide.strip(),
             "ui_panel": lp.manifest.ui_panel.model_dump() if lp.manifest.ui_panel else None,

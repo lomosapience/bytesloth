@@ -1070,7 +1070,9 @@
     const primaryUrl = sources[0]?.url || "Not configured";
     const plugins = reg.plugins || [];
     const updatesCount = reg.updates_available ?? 0;
-    const compatibleUpdatesCount = plugins.filter((p) => p.update_available && p.compatible).length;
+    const compatibleUpdatesCount = plugins.filter(
+      (p) => p.update_available && p.compatible && !p.local_override
+    ).length;
 
     if (btnUpdateAllPlugins) {
       if (compatibleUpdatesCount > 0) {
@@ -1131,7 +1133,15 @@
         let statusTag = '<span class="tag">AVAILABLE</span>';
         let btnLabel = `Install v${p.version}`;
         let btnClass = "btn-primary";
-        if (p.update_available) {
+        let btnDisabled = !p.compatible;
+        let btnTitle = "";
+        if (p.local_override) {
+          statusTag = `<span class="tag status-online">LOCAL EVOLVED (v${escapeHtml(p.installed_version)})</span>`;
+          btnLabel = `Protected (./data/local_plugins/)`;
+          btnClass = "btn-secondary";
+          btnDisabled = true;
+          btnTitle = "Protected local evolution in ./data/local_plugins/ — never overwritten by remote updates.";
+        } else if (p.update_available) {
           statusTag = `<span class="tag tag-frame">UPDATE: v${escapeHtml(p.installed_version)} &rarr; v${escapeHtml(p.version)}</span>`;
           btnLabel = `Update to v${p.version}`;
           btnClass = "btn-primary";
@@ -1157,7 +1167,7 @@
               </div>
             </div>
             <div class="btn-row">
-              <button class="btn ${btnClass} btn-sm btn-install-remote" data-plugin-id="${escapeHtml(p.id)}" ${!p.compatible ? "disabled" : ""}>
+              <button class="btn ${btnClass} btn-sm btn-install-remote" data-plugin-id="${escapeHtml(p.id)}" title="${escapeHtml(btnTitle)}" ${btnDisabled ? "disabled" : ""}>
                 ${escapeHtml(p.compatible ? btnLabel : `Requires Core >= ${p.min_core_version}`)}
               </button>
             </div>

@@ -131,7 +131,8 @@ def test_api_dashboard_and_plugin_hub_install(tmp_path: Path) -> None:
         r_install = client.post("/api/hub/install/docker_health_monitor")
         assert r_install.status_code == 200
         assert r_install.json()["installed"] == "docker_health_monitor"
-        assert (plugins_dir / "docker_health_monitor" / "plugin.yaml").exists()
+        assert (tmp_path / "data" / "plugins" / "docker_health_monitor" / "plugin.yaml").exists()
+        assert not (plugins_dir / "docker_health_monitor").exists()
 
         # Newly installed plugin's scenario is immediately runnable!
         r_sim = client.post("/api/simulate/docker_service_down")
