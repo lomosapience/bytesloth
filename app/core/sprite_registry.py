@@ -28,6 +28,95 @@ import yaml
 
 logger = logging.getLogger(__name__)
 
+_TOPIC_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "sword": ("kill_bill", "katana", "tarantino"),
+    "swords": ("kill_bill", "katana", "tarantino"),
+    "samurai": ("kill_bill", "katana", "tarantino"),
+    "katana": ("kill_bill", "tarantino"),
+    "bride": ("kill_bill", "tarantino"),
+    "butch": ("pulp_fiction", "tarantino"),
+    "vincent": ("pulp_fiction", "tarantino"),
+    "vega": ("pulp_fiction", "tarantino"),
+    "royale": ("pulp_fiction", "tarantino"),
+    "briefcase": ("pulp_fiction", "tarantino"),
+    "tarantino": ("tarantino_fan", "director_qt", "pulp_fiction", "kill_bill"),
+    "quentin": ("tarantino_fan", "director_qt"),
+    "movie": ("tarantino_fan", "director_qt"),
+    "movies": ("tarantino_fan", "director_qt"),
+    "film": ("tarantino_fan", "director_qt"),
+    "cinema": ("tarantino_fan", "director_qt"),
+    "cowboy": ("django", "tarantino_fan"),
+    "western": ("django", "tarantino_fan"),
+    "lasso": ("django", "tarantino_fan"),
+    "hollywood": ("hollywood_1969", "tarantino_fan"),
+    "cliff": ("hollywood_1969", "tarantino_fan"),
+    "basterds": ("inglourious", "tarantino_fan"),
+    "bingo": ("inglourious", "tarantino_fan"),
+    "jackie": ("jackie_brown", "tarantino_fan"),
+    "reservoir": ("reservoir_dogs", "tarantino_fan"),
+    "barca": ("fc_barcelona", "celebrating"),
+    "barcelona": ("fc_barcelona", "celebrating"),
+    "madrid": ("fc_barcelona", "nervous"),
+    "football": ("fc_barcelona",),
+    "soccer": ("fc_barcelona",),
+    "match": ("fc_barcelona",),
+    "goal": ("fc_barcelona", "celebrating"),
+    "fika": ("swedish_fika", "fika_cozy", "coffee"),
+    "kanelbulle": ("swedish_fika", "fika_eating"),
+    "coffee": ("coffee", "idle_coffee", "swedish_fika"),
+    "espresso": ("coffee", "idle_coffee"),
+    "bus": ("stockholm_transit", "bus_driver"),
+    "ferry": ("stockholm_transit", "ferry_pirate", "captain_wheel"),
+    "boat": ("stockholm_transit", "ferry_pirate", "captain_wheel"),
+    "pirate": ("ferry_pirate", "stockholm_transit"),
+    "captain": ("captain_wheel", "stockholm_transit"),
+    "metro": ("stockholm_transit", "metro_conductor"),
+    "commute": ("stockholm_transit",),
+    "space": ("iss_overhead", "stargazing", "space_helmet"),
+    "iss": ("iss_overhead", "iss_flyby"),
+    "aurora": ("solar_flare", "aurora_watch"),
+    "solar": ("solar_flare", "radiation_alert"),
+    "guitar": ("daily_hobbies", "guitar_jam"),
+    "game": ("daily_hobbies", "console_gaming"),
+    "gaming": ("daily_hobbies", "console_gaming"),
+    "workout": ("daily_hobbies", "workout_sweat"),
+    "gym": ("daily_hobbies", "workout_sweat"),
+    "vinyl": ("weekend_dj", "dj_scratch"),
+    "music": ("weekend_dj", "vibing"),
+    "party": ("birthday_party", "tgif_party"),
+    "birthday": ("birthday_party", "birthday_cake"),
+    "cake": ("birthday_cake",),
+    "santa": ("new_year_santa",),
+    "christmas": ("new_year_santa",),
+    "security": ("perimeter_defender", "tech_radar"),
+    "hack": ("tech_radar", "zero_day_alarm"),
+}
+
+_STOP_WORDS: frozenset[str] = frozenset(
+    {
+        "the", "and", "for", "with", "that", "this", "from", "your", "have", "you",
+        "are", "was", "were", "what", "when", "where", "how", "who", "why", "like",
+        "just", "about", "into", "some", "more", "very", "here", "there", "today",
+        "sloth", "bytesloth", "sprite", "outfit", "screen", "eink", "plugin",
+    }
+)
+
+
+def _tokenize_query(text: str) -> set[str]:
+    words = {
+        w
+        for w in re.findall(r"[a-z0-9_]+", (text or "").lower())
+        if len(w) >= 3 and w not in _STOP_WORDS
+    }
+    expanded = set(words)
+    for w in words:
+        for syn in _TOPIC_SYNONYMS.get(w, ()):
+            expanded.add(syn)
+            for part in syn.split("_"):
+                if len(part) >= 3:
+                    expanded.add(part)
+    return expanded
+
 
 def _frame_sort_key(path: Path) -> tuple[int, str]:
     match = re.search(r"(\d+)$", path.stem)
@@ -416,6 +505,113 @@ class SpriteRegistry:
             t_clean = tag.strip().lower()
             entries = [e for e in entries if t_clean in e.tags]
         return sorted(entries, key=lambda e: (e.namespace, e.sprite_id))
+
+    def score_sprite(self, entry: SpriteEntry, query_text: str, query_tokens: set[str] | None = None) -> int:
+        """Compute lightweight lexical + topic relevance score for `entry` against `query_text`."""
+        if not query_text:
+            return 0
+        low_q = query_text.lower().replace("-", " ").replace("_", " ")
+        tokens = query_tokens if query_tokens is not None else _tokenize_query(query_text)
+        if not tokens:
+            return 0
+
+        score = 0
+        sid_phrase = entry.sprite_id.replace("_", " ").lower()
+        if len(sid_phrase) >= 4 and sid_phrase in low_q:
+            score += 18
+        if entry.sprite_id.lower() in tokens:
+            score += 14
+        if entry.namespace.lower() in tokens:
+            score += 9
+
+        sid_parts = {p for p in entry.sprite_id.lower().split("_") if len(p) >= 3}
+        ns_parts = {p for p in entry.namespace.lower().split("_") if len(p) >= 3}
+        mood_set = set(entry.moods)
+        tag_set = set(entry.tags)
+        desc_words = {
+            w for w in re.findall(r"[a-z0-9]+", (entry.description or "").lower()) if len(w) >= 3
+        }
+
+        score += 6 * len(tokens & sid_parts)
+        score += 4 * len(tokens & ns_parts)
+        score += 5 * len(tokens & mood_set)
+        score += 5 * len(tokens & tag_set)
+        score += 3 * len(tokens & desc_words)
+        return score
+
+    def rank_sprites(
+        self,
+        query_text: str = "",
+        *,
+        exclude_namespaces: set[str] | frozenset[str] = frozenset(),
+        exclude_sprite_ids: set[str] | frozenset[str] = frozenset({"sleep"}),
+        limit: int = 24,
+        rotation_seed: int = 0,
+    ) -> list[SpriteEntry]:
+        """Return up to `limit` sprites: relevance-matched first, then rotated round-robin across all plugins.
+
+        Prevents alphabetical starvation on large (100+) sprite pools while ensuring contextually
+        relevant outfits (e.g. Tarantino, Barca, fika, transit) always float to the top.
+        """
+        cap = max(1, int(limit))
+        pool = [
+            e
+            for e in self._by_qualified.values()
+            if e.namespace not in exclude_namespaces and e.sprite_id not in exclude_sprite_ids
+        ]
+        if not pool:
+            return []
+
+        tokens = _tokenize_query(query_text)
+        scored: list[tuple[int, SpriteEntry]] = []
+        if tokens:
+            for e in pool:
+                sc = self.score_sprite(e, query_text, tokens)
+                if sc > 0:
+                    scored.append((sc, e))
+            scored.sort(key=lambda pair: (-pair[0], pair[1].qualified_id))
+
+        selected: list[SpriteEntry] = []
+        seen_q: set[str] = set()
+        # Keep up to ~75% of slots for top relevance matches (still leaving room for surprise variety)
+        rel_cap = cap if cap <= 8 else max(8, int(cap * 0.75))
+        for _, e in scored[:rel_cap]:
+            selected.append(e)
+            seen_q.add(e.qualified_id)
+
+        if len(selected) >= cap:
+            return selected[:cap]
+
+        # Fill remaining slots using rotated round-robin across ALL namespaces (zero alphabetical bias!)
+        by_ns: dict[str, list[SpriteEntry]] = {}
+        for e in sorted(pool, key=lambda item: (item.namespace, item.sprite_id)):
+            if e.qualified_id not in seen_q:
+                by_ns.setdefault(e.namespace, []).append(e)
+
+        ns_keys = sorted(by_ns.keys())
+        if ns_keys:
+            ns_shift = abs(int(rotation_seed)) % len(ns_keys)
+            ns_keys = ns_keys[ns_shift:] + ns_keys[:ns_shift]
+            idx = 0
+            while len(selected) < cap:
+                added_any = False
+                for ns in ns_keys:
+                    bucket = by_ns[ns]
+                    if idx < len(bucket):
+                        # Rotate within each namespace's sprites too so sprite #6/#7 appear regularly!
+                        pos = (idx + abs(int(rotation_seed))) % len(bucket)
+                        cand = bucket[pos]
+                        if cand.qualified_id not in seen_q:
+                            selected.append(cand)
+                            seen_q.add(cand.qualified_id)
+                            added_any = True
+                            if len(selected) >= cap:
+                                break
+                if not added_any:
+                    break
+                idx += 1
+
+        return selected[:cap]
 
     def resolve(
         self,

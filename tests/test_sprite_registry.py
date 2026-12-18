@@ -319,3 +319,63 @@ pulp_fiction:
     )
     res_locked = asyncio.run(brain.decide(ctx_locked, core_lp, recent_captions=[]))
     assert res_locked.frame_state.emotion == "coffee"
+
+
+def test_rank_sprites_relevance_and_zero_alphabetical_starvation(tmp_path: Path) -> None:
+    assets_dir = tmp_path / "assets" / "sprites"
+
+    # Populate 18 early-alphabet dummy packs (5 sprites each = 90 sprites) + late-alphabet tarantino_fan & fc_barcelona
+    for i in range(18):
+        pack = assets_dir / f"a_pack_{i:02d}"
+        for j in range(5):
+            _write_1bit_png(pack / f"pose_{j}.png")
+
+    barca = assets_dir / "fc_barcelona"
+    _write_1bit_png(barca / "celebrating.png")
+    (barca / "sprites.yaml").write_text(
+        'celebrating:\n  file: "celebrating.png"\n  description: "FC Barcelona fan cheering a goal."\n',
+        encoding="utf-8",
+    )
+
+    qt = assets_dir / "tarantino_fan"
+    for name in ("director_qt", "django", "hollywood_1969", "idle_coffee", "inglourious", "jackie_brown", "kill_bill", "pulp_fiction", "reservoir_dogs"):
+        _write_1bit_png(qt / f"{name}.png")
+    (qt / "sprites.yaml").write_text(
+        """
+kill_bill:
+  file: "kill_bill.png"
+  description: "The Bride sloth in a striped martial-arts tracksuit, headband, and wooden sword."
+pulp_fiction:
+  file: "pulp_fiction.png"
+  description: "Vincent Vega sloth in a black suit, dark shades, and glowing briefcase."
+director_qt:
+  file: "director_qt.png"
+  description: "Director QT sloth in a Red Apple cap holding a clapperboard."
+""",
+        encoding="utf-8",
+    )
+
+    reg = SpriteRegistry(assets_sprites_dir=assets_dir)
+    assert reg.rebuild(plugins=[]) >= 100
+
+    # 1. Asking about samurai swords ranks tarantino_fan:kill_bill #1 even in a 100-sprite pool!
+    ranked_sword = reg.rank_sprites("Do you like samurai swords?", limit=16)
+    assert ranked_sword[0].qualified_id == "tarantino_fan:kill_bill"
+
+    # 2. Asking about Butch Coolidge / Pulp Fiction puts tarantino_fan:pulp_fiction at the top!
+    ranked_butch = reg.rank_sprites("Do you know what Butch Coolidge means in Pulp Fiction?", limit=16)
+    assert ranked_butch[0].qualified_id == "tarantino_fan:pulp_fiction"
+
+    # 3. Asking about Real Madrid surfaces fc_barcelona:celebrating at #1!
+    ranked_barca = reg.rank_sprites("Do you like Real Madrid?", limit=16)
+    assert ranked_barca[0].qualified_id == "fc_barcelona:celebrating"
+
+    # 4. Zero alphabetical starvation: rotating `rotation_seed` exposes late-alphabet `tarantino_fan` even with no query!
+    seen_qt = set()
+    for seed in range(25):
+        for e in reg.rank_sprites("", limit=12, rotation_seed=seed):
+            if e.namespace == "tarantino_fan":
+                seen_qt.add(e.sprite_id)
+    assert "kill_bill" in seen_qt
+    assert "pulp_fiction" in seen_qt
+    assert len(seen_qt) >= 5
