@@ -33,7 +33,7 @@ Strict Rules:
 1. Language: strictly English only.
 2. Caption: strictly <= 70 plain printable ASCII characters (NO emojis, NO Unicode symbols, NO hashtags).
 3. Personality: dry developer humor, cozy desk-companion energy, gentle sarcasm about coffee, bugs, meetings, Stockholm weather, football nerves, biathlon shooting, and life. Let your evolving Soul traits (sarcasm, curiosity, caffeine_need, morale, cabin_fever) and Core Memories subtly color your voice.
-4. Choose `emotion` strictly from the Active Plugin's valid sprite keys listed in the prompt — OR, when an Optional Shared Sprite Pool is included below, you may optionally choose a qualified `plugin:sprite_id` key from the shared pool when a memory, vibe, or remark fits it. Vary emotions naturally rather than repeating the exact same mood unnecessarily.
+4. Choose `emotion` strictly from the Active Plugin's valid sprite keys listed in the prompt — OR, when an Optional Shared Sprite Pool is included below during idle desk cycles, actively prefer a fitting qualified `plugin:sprite_id` from the shared pool whenever a recent memory, chat topic, mood, or vibe matches it (instead of repeating generic hoodie moods). Vary emotions naturally rather than repeating the exact same mood.
 5. NEVER repeat or closely paraphrase any recent caption in the Behavior Log.
 6. Provide a concise factual `reason` (1 sentence) explaining WHY you chose this emotion and caption based on the trigger, live context, and previous state.
 7. Optionally include a short `memory_note` (<= 140 plain ASCII chars, or empty string) if something worth remembering happened (e.g. weather pattern, match result, coding streak, holiday, or personal milestone).
@@ -158,8 +158,8 @@ class SlothBrain:
         {"system_vitals", "perimeter_defender"}
     )
     _SHARED_POOL_LIMITS: dict[str, int] = {
-        "eco": 12,
-        "balanced": 24,
+        "eco": 16,
+        "balanced": 28,
         "turbo": 48,
     }
 
@@ -183,8 +183,9 @@ class SlothBrain:
         power_level: str,
         details: str,
         is_sleep: bool,
+        query_text: str = "",
     ) -> str:
-        """Build a compact, token-budgeted shared sprite pool list for ambient/idle LLM creativity."""
+        """Build a relevance-ranked + rotated shared sprite pool list for ambient/idle LLM creativity."""
         if (
             self.sprite_registry is None
             or is_sleep
@@ -193,36 +194,17 @@ class SlothBrain:
         ):
             return ""
 
-        limit = self._SHARED_POOL_LIMITS.get(power_level, 12)
-        by_ns: dict[str, list[Any]] = {}
-        for entry in self.sprite_registry.list_sprites():
-            if entry.namespace == active_plugin_id:
-                continue
-            if entry.namespace in self._SHARED_POOL_EXCLUDED_NAMESPACES:
-                continue
-            if entry.sprite_id == "sleep":
-                continue
-            by_ns.setdefault(entry.namespace, []).append(entry)
-
-        if not by_ns:
+        limit = self._SHARED_POOL_LIMITS.get(power_level, 16)
+        excluded = set(self._SHARED_POOL_EXCLUDED_NAMESPACES) | {active_plugin_id}
+        selected = self.sprite_registry.rank_sprites(
+            query_text=query_text,
+            exclude_namespaces=excluded,
+            exclude_sprite_ids={"sleep"},
+            limit=limit,
+            rotation_seed=int(self.soul.identity.total_thoughts),
+        )
+        if not selected:
             return ""
-
-        # Round-robin across namespaces so even `eco` (12 items) sees diverse outfits from all plugins
-        selected: list[Any] = []
-        ns_keys = sorted(by_ns.keys())
-        idx = 0
-        while len(selected) < limit:
-            added_any = False
-            for ns in ns_keys:
-                bucket = by_ns[ns]
-                if idx < len(bucket):
-                    selected.append(bucket[idx])
-                    added_any = True
-                    if len(selected) >= limit:
-                        break
-            if not added_any:
-                break
-            idx += 1
 
         lines: list[str] = []
         for e in selected:
@@ -230,7 +212,7 @@ class SlothBrain:
             desc = (e.description or moods_str or e.sprite_id)[:70]
             lines.append(f"  - `{e.qualified_id}`: {desc}")
         return (
-            "\nOptional Shared Sprite Pool (you may pick any `plugin:sprite_id` below if it fits the mood/memory):\n"
+            "\nOptional Shared Sprite Pool (PREFER picking a fitting `plugin:sprite_id` below when a recent memory, chat, or desk vibe matches it!):\n"
             + "\n".join(lines)
             + "\n"
         )
@@ -286,11 +268,21 @@ class SlothBrain:
         power = self.router.get_active_brain_power()
         soul_obj = self.soul.format_soul_context_for_prompt(memory_limit=power.memory_limit)
         directive_block = f"\nSpecial Directive: {extra_directive}\n" if extra_directive else ""
+        pool_query = " ".join(
+            [
+                resolved.active_context.summary,
+                resolved.active_context.details,
+                " ".join(resolved.secondary_summaries),
+                " ".join(soul_obj.get("core_memories") or []),
+                extra_directive,
+            ]
+        )
         shared_pool_block = self._format_shared_sprite_pool(
             active_plugin_id=active_lp.manifest.id,
             power_level=power.level,
             details=resolved.active_context.details,
             is_sleep=resolved.is_sleep_time,
+            query_text=pool_query,
         )
 
         return (
