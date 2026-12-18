@@ -88,6 +88,8 @@ class PluginManager:
         self.plugins_dir = settings.plugins_path
         self.data_dir = settings.data_path
         self.user_plugins_dir = self.data_dir / "plugins"
+        self.local_plugins_dir = self.data_dir / "local_plugins"
+        self.local_sprites_dir = self.data_dir / "local_sprites"
         self.hub_dir = settings.hub_registry_path
         self.assets_sprites_dir = self.plugins_dir.parent / "assets" / "sprites"
         self.state_file = self.data_dir / "plugins_state.json"
@@ -98,7 +100,10 @@ class PluginManager:
 
         self._plugins: dict[str, LoadedPlugin] = {}
         self._state: dict[str, dict[str, Any]] = {}
-        self.sprite_registry = SpriteRegistry(assets_sprites_dir=self.assets_sprites_dir)
+        self.sprite_registry = SpriteRegistry(
+            assets_sprites_dir=self.assets_sprites_dir,
+            local_sprites_dir=self.local_sprites_dir,
+        )
         self._load_state()
         self.reload_plugins()
 
@@ -175,22 +180,37 @@ class PluginManager:
             settings=self._effective_settings(manifest),
         )
 
+    def has_local_override(self, plugin_id: str) -> bool:
+        """Return True when `plugin_id` has a protected local evolution in `./data/local_plugins/`."""
+        candidate = self.local_plugins_dir / Path(plugin_id).name
+        return (candidate / "plugin.yaml").is_file() and (candidate / "provider.py").is_file()
+
     def reload_plugins(self) -> list[str]:
-        """Discover and (re)load plugins from built-in `./plugins/` plus `./data/plugins/` overrides."""
+        """Discover and (re)load plugins across 3 layers: built-in -> Hub overlay -> local evolved."""
         self.plugins_dir.mkdir(parents=True, exist_ok=True)
         self.user_plugins_dir.mkdir(parents=True, exist_ok=True)
+        self.local_plugins_dir.mkdir(parents=True, exist_ok=True)
         prev_cache = {
             pid: (lp.cached_context, lp.cached_at) for pid, lp in self._plugins.items()
         }
         loaded: dict[str, LoadedPlugin] = {}
 
-        # Load built-in ./plugins/ first, then git-ignored ./data/plugins/ overrides on top so
-        # Plugin Hub installs & updates never dirty git-tracked built-in plugin files.
-        search_roots = [self.plugins_dir]
-        if self.user_plugins_dir.resolve() != self.plugins_dir.resolve():
-            search_roots.append(self.user_plugins_dir)
+        # 3-layer precedence:
+        # 1. ./plugins/            (git-tracked built-ins; never modified by Hub or local evolutions)
+        # 2. ./data/plugins/       (git-ignored Hub/registry installs & updates)
+        # 3. ./data/local_plugins/ (git-ignored local evolutions; never overwritten by git pull or Hub)
+        search_layers: list[tuple[str, Path]] = [("builtin", self.plugins_dir)]
+        seen_roots = {self.plugins_dir.resolve()}
+        for layer_name, root in (
+            ("hub_overlay", self.user_plugins_dir),
+            ("local_evolved", self.local_plugins_dir),
+        ):
+            res = root.resolve()
+            if res not in seen_roots:
+                seen_roots.add(res)
+                search_layers.append((layer_name, root))
 
-        for root in search_roots:
+        for layer_name, root in search_layers:
             for child in sorted(root.iterdir()):
                 if not child.is_dir() or child.name.startswith((".", "_")):
                     continue
@@ -199,13 +219,12 @@ class PluginManager:
                     if lp is not None:
                         if lp.manifest.id in prev_cache:
                             lp.cached_context, lp.cached_at = prev_cache[lp.manifest.id]
-                        is_override = lp.manifest.id in loaded
                         loaded[lp.manifest.id] = lp
                         logger.info(
                             "Loaded plugin '%s' v%s (%s, priority=%d, enabled=%s, sprites=%d)",
                             lp.manifest.id,
                             lp.manifest.version,
-                            "overlay" if is_override else ("user" if root == self.user_plugins_dir else "builtin"),
+                            layer_name,
                             lp.manifest.priority,
                             lp.enabled,
                             len(lp.manifest.sprites),
@@ -215,7 +234,9 @@ class PluginManager:
 
         self._plugins = loaded
         self.sprite_registry.rebuild(
-            plugins=self._plugins, assets_sprites_dir=self.assets_sprites_dir
+            plugins=self._plugins,
+            assets_sprites_dir=self.assets_sprites_dir,
+            local_sprites_dir=self.local_sprites_dir,
         )
         return list(loaded.keys())
 
@@ -605,15 +626,19 @@ class PluginManager:
         return lp
 
     def serialize_plugin(self, lp: LoadedPlugin, active_plugin_id: str | None = None) -> dict[str, Any]:
+        parent_res = lp.plugin_dir.parent.resolve()
+        if parent_res == self.local_plugins_dir.resolve():
+            source_layer = "local_evolved"
+        elif parent_res == self.user_plugins_dir.resolve():
+            source_layer = "hub_overlay"
+        else:
+            source_layer = "builtin"
         return {
             "id": lp.manifest.id,
             "name": lp.manifest.name,
             "version": lp.manifest.version,
-            "source": (
-                "user_overlay"
-                if lp.plugin_dir.parent.resolve() == self.user_plugins_dir.resolve()
-                else "builtin"
-            ),
+            "source": source_layer,
+            "local_override": self.has_local_override(lp.manifest.id),
             "description": lp.manifest.description,
             "setup_guide": lp.manifest.setup_guide.strip(),
             "ui_panel": lp.manifest.ui_panel.model_dump() if lp.manifest.ui_panel else None,

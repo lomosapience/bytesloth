@@ -353,3 +353,119 @@ def test_registry_update_all_plugins_endpoint(tmp_path: Path) -> None:
         assert "1.0.0" in (plugins_dir / "alpha_plug" / "plugin.yaml").read_text(encoding="utf-8")
         assert pm.get_plugin("uptodate_plug").manifest.version == "1.2.0"
         assert body["registry"]["updates_available"] == 1
+
+
+def test_local_evolved_plugins_and_sprites_never_conflict_with_remote_updates(tmp_path: Path) -> None:
+    from PIL import Image
+
+    plugins_dir = tmp_path / "plugins"
+    shutil.copytree(PROJECT_ROOT / "plugins", plugins_dir)
+    data_dir = tmp_path / "data"
+
+    # Layer 1 (built-in): v1.0.0 in ./plugins/my_plug/
+    builtin_dir = plugins_dir / "my_plug"
+    builtin_dir.mkdir()
+    (builtin_dir / "plugin.yaml").write_text(
+        "id: my_plug\nname: Builtin Plug\nversion: '1.0.0'\npriority: 50\nsprites:\n  calm: Builtin\n",
+        encoding="utf-8",
+    )
+    (builtin_dir / "provider.py").write_text(
+        "from app.core.plugin_base import BasePlugin\n"
+        "class Plugin(BasePlugin):\n"
+        "    async def fetch_context(self, now, settings):\n"
+        "        return None\n",
+        encoding="utf-8",
+    )
+
+    # Layer 3 (local evolved): v1.0.5 in ./data/local_plugins/my_plug/
+    local_dir = data_dir / "local_plugins" / "my_plug"
+    local_dir.mkdir(parents=True)
+    (local_dir / "plugin.yaml").write_text(
+        "id: my_plug\nname: Locally Evolved Plug\nversion: '1.0.5'\npriority: 55\nsprites:\n  calm: Local custom\n",
+        encoding="utf-8",
+    )
+    (local_dir / "provider.py").write_text(
+        "from app.core.plugin_base import BasePlugin\n"
+        "class Plugin(BasePlugin):\n"
+        "    async def fetch_context(self, now, settings):\n"
+        "        return None\n",
+        encoding="utf-8",
+    )
+
+    # Local evolved custom sprite in ./data/local_sprites/personal/my_dog/frame_0.png
+    local_sp_dir = data_dir / "local_sprites" / "personal" / "my_dog"
+    local_sp_dir.mkdir(parents=True)
+    Image.new("1", (100, 102), 1).save(local_sp_dir / "frame_0.png")
+
+    remote_zip = _make_sample_plugin_zip("my_plug", "Remote Hub Plug", "2.0.0")
+    remote_sha = hashlib.sha256(remote_zip).hexdigest()
+    registry_url = "https://raw.githubusercontent.com/lomosapience/bytesloth-plugins/main/registry.json"
+    remote_url = "https://raw.githubusercontent.com/lomosapience/bytesloth-plugins/main/dist/my_plug-2.0.0.zip"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == registry_url:
+            return httpx.Response(
+                200,
+                json={
+                    "schema_version": 1,
+                    "repository": "lomosapience/bytesloth-plugins",
+                    "plugins": [
+                        {
+                            "id": "my_plug",
+                            "name": "Remote Hub Plug",
+                            "version": "2.0.0",
+                            "min_core_version": "2.0.0",
+                            "download_url": remote_url,
+                            "sha256": remote_sha,
+                        }
+                    ],
+                },
+            )
+        if str(request.url) == remote_url:
+            return httpx.Response(200, content=remote_zip)
+        return httpx.Response(404)
+
+    settings = Settings(
+        display_backend="mock",
+        gemini_api_key="",
+        plugins_dir=str(plugins_dir),
+        data_dir=str(data_dir),
+        hub_registry_dir=str(PROJECT_ROOT / "hub_registry"),
+        plugin_registry_url=registry_url,
+    )
+    pm = PluginManager(settings)
+    pm.update_plugin("weather_outfits", enabled=False)
+    pm.update_plugin("system_vitals", new_settings={"check_connectivity": False})
+    pm.update_plugin("swedish_fika", new_settings={"enable_winter_blues": False})
+    pm.update_plugin("jewish_holidays", new_settings={"use_live_hebcal": False})
+    pm.update_plugin("biathlon", new_settings={"use_live_ical": False})
+
+    # Layer 3 wins over Layer 1, and local evolved sprite is auto-indexed into SpriteRegistry
+    loaded = pm.get_plugin("my_plug")
+    assert loaded.manifest.version == "1.0.5"
+    assert loaded.manifest.name == "Locally Evolved Plug"
+    assert pm.has_local_override("my_plug") is True
+    sp = pm.sprite_registry.get("personal", "my_dog")
+    assert sp is not None and sp.source == "local_evolved"
+
+    reg_client = PluginRegistryClient(settings, pm, http_transport=httpx.MockTransport(handler))
+    service = ByteSlothService(settings, plugin_manager=pm, registry=reg_client)
+    app = create_app(settings, service=service, run_scheduler=False)
+
+    with TestClient(app) as client:
+        r_check = client.post("/api/registry/check")
+        assert r_check.status_code == 200
+        reg_body = r_check.json()
+        assert reg_body["updates_available"] == 0
+        assert reg_body["local_overrides_count"] == 1
+        assert reg_body["plugins"][0]["local_override"] is True
+        assert reg_body["plugins"][0]["status"] == "local_override"
+
+        # Update All skips local evolved plugin — never overwrites ./data/local_plugins/my_plug!
+        r_all = client.post("/api/registry/update-all")
+        assert r_all.status_code == 200
+        body = r_all.json()
+        assert body["updated_count"] == 0
+        assert body["skipped_local"] == ["my_plug"]
+        assert pm.get_plugin("my_plug").manifest.version == "1.0.5"
+        assert "1.0.0" in (builtin_dir / "plugin.yaml").read_text(encoding="utf-8")

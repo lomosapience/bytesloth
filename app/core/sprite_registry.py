@@ -279,8 +279,13 @@ class SpriteEntry:
 class SpriteRegistry:
     """Shared, auto-discovering sprite pool across `assets/sprites/` and all loaded plugins."""
 
-    def __init__(self, assets_sprites_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        assets_sprites_dir: Path | None = None,
+        local_sprites_dir: Path | None = None,
+    ) -> None:
         self.assets_sprites_dir = assets_sprites_dir
+        self.local_sprites_dir = local_sprites_dir
         self._by_qualified: dict[str, SpriteEntry] = {}
         self._by_namespace: dict[str, list[SpriteEntry]] = {}
         self._by_sprite_id: dict[str, list[SpriteEntry]] = {}
@@ -402,10 +407,12 @@ class SpriteRegistry:
         *,
         plugins: dict[str, Any] | list[Any] | None = None,
         assets_sprites_dir: Path | None = None,
+        local_sprites_dir: Path | None = None,
     ) -> int:
-        """Re-scan `assets/sprites/` and all loaded plugins into the shared sprite pool."""
+        """Re-scan `assets/sprites/`, loaded plugins, and git-ignored `./data/local_sprites/`."""
         self._clear()
         assets_dir = assets_sprites_dir if assets_sprites_dir is not None else self.assets_sprites_dir
+        local_dir = local_sprites_dir if local_sprites_dir is not None else self.local_sprites_dir
 
         # 1. Shared core & asset sprite packs (`assets/sprites/core/` first, then other packs)
         if assets_dir is not None and assets_dir.is_dir():
@@ -417,7 +424,7 @@ class SpriteRegistry:
                     continue
                 self._scan_directory(pack_dir, namespace=pack_dir.name, source="assets_pack")
 
-        # 2. Plugin-bundled sprites (`plugins/<plugin_id>/sprites/`) — overrides legacy assets pack of same name
+        # 2. Plugin-bundled sprites (`plugins/` + `./data/plugins/` + `./data/local_plugins/`)
         loaded_list = list(plugins.values()) if isinstance(plugins, dict) else list(plugins or [])
         for lp in loaded_list:
             pid = lp.manifest.id
@@ -428,6 +435,13 @@ class SpriteRegistry:
                 source="plugin",
                 plugin_manifest=lp.manifest,
             )
+
+        # 3. Git-ignored local evolved sprite packs (`./data/local_sprites/<pack>/`) — highest precedence
+        if local_dir is not None and local_dir.is_dir():
+            for pack_dir in sorted(local_dir.iterdir()):
+                if not pack_dir.is_dir() or pack_dir.name.startswith((".", "_")):
+                    continue
+                self._scan_directory(pack_dir, namespace=pack_dir.name, source="local_evolved")
 
         logger.debug(
             "SpriteRegistry indexed %d sprites across %d namespace(s).",
