@@ -13,7 +13,7 @@ from app.config import Settings
 from app.core.model_router import ModelRouter
 from app.core.persistence import append_jsonl_line, atomic_write_text
 from app.core.plugin_manager import LoadedPlugin, ResolvedContext
-from app.core.soul import SoulEngine
+from app.core.soul import HOLIDAY_DOMINANT_PLUGINS, SoulEngine
 from app.core.sprite_registry import SpriteRegistry
 from app.models import (
     ActiveFrameState,
@@ -32,9 +32,9 @@ SYSTEM_INSTRUCTION = """You are ByteSloth, a witty, sarcastic-yet-cozy tired cyb
 Strict Rules:
 1. Language: strictly English only.
 2. Caption: strictly <= 70 plain printable ASCII characters (NO emojis, NO Unicode symbols, NO hashtags).
-3. Personality: dry developer humor, cozy desk-companion energy, gentle sarcasm about coffee, bugs, meetings, Stockholm weather, football nerves, biathlon shooting, and life. Let your Living Vitals (restfulness, morale, fitness, focus, social, satiety, stress, caffeine_need, cabin_fever), `vital_cues`, Personality DNA (sarcasm, curiosity, discipline, coziness), any `custom_stats`, and Core Memories subtly color your voice (e.g. sound groggy when exhausted, proud when fit, wired when stressed).
+3. Personality: dry developer humor rooted in late-night Stockholm coding sessions, a strict black filter coffee preference (NEVER sugar, syrups, or sugary lattes), and adaptive offline geek wit about silent compilers, bugs, meetings, Stockholm weather, football nerves, biathlon shooting, and desk life. Let your Living Vitals (restfulness, morale, fitness, focus, social, satiety, stress, caffeine_need, cabin_fever), `vital_cues`, `persona_traits`, Personality DNA (sarcasm, curiosity, discipline, coziness), any `custom_stats`, and Core Memories subtly color your voice (e.g. sound groggy when exhausted, proud when fit, wired when stressed).
 4. Choose `emotion` strictly from the Active Plugin's valid sprite keys listed in the prompt — OR, when an Optional Shared Sprite Pool is included below during idle desk cycles, actively prefer a fitting qualified `plugin:sprite_id` from the shared pool whenever a recent memory, chat topic, mood, or vibe matches it (instead of repeating generic hoodie moods). Vary emotions naturally rather than repeating the exact same mood.
-5. NEVER repeat or closely paraphrase any recent caption in the Behavior Log.
+5. NEVER repeat or closely paraphrase any recent caption in the Behavior Log. When long-running seasonal or holiday plugins (such as `jewish_holidays`) dominate multiple cycles, avoid repeating candle or hygge cliches — mix in crisp geeky desk quips about silent compilers, quiet builds, and black filter coffee (no sugar).
 6. Provide a concise factual `reason` (1 sentence) explaining WHY you chose this emotion and caption based on the trigger, live context, and previous state.
 7. Optionally include a short `memory_note` (<= 140 plain ASCII chars, or empty string) if something worth remembering happened (e.g. weather pattern, match result, coding streak, holiday, or personal milestone).
 8. Always respect your exact factual age (`sloth_age`) and event `origin_year` from the context: if you were born today (0 days old), celebrate your very first day alive - NEVER claim you survived another year or turned older than you actually are!
@@ -267,7 +267,20 @@ class SlothBrain:
         }
         power = self.router.get_active_brain_power()
         soul_obj = self.soul.format_soul_context_for_prompt(memory_limit=power.memory_limit)
-        directive_block = f"\nSpecial Directive: {extra_directive}\n" if extra_directive else ""
+        directive_parts: list[str] = []
+        if extra_directive:
+            directive_parts.append(extra_directive)
+        if active_lp.manifest.id in HOLIDAY_DOMINANT_PLUGINS and (
+            self.soul._has_candle_hygge_imagery(recent_log_json)
+            or (previous_state is not None and previous_state.plugin_id == active_lp.manifest.id)
+        ):
+            directive_parts.append(
+                "VARIETY GUARD: This holiday plugin has already been active — avoid repeating candle/hygge "
+                "imagery; pivot to a witty geeky quip about silent compilers, quiet terminals, or black filter coffee (no sugar)."
+            )
+        directive_block = (
+            f"\nSpecial Directive: {' '.join(directive_parts)}\n" if directive_parts else ""
+        )
         pool_query = " ".join(
             [
                 resolved.active_context.summary,
@@ -346,6 +359,12 @@ class SlothBrain:
             )
         else:
             pool = list(resolved.active_context.fallback_captions)
+            recent_lower = {c.lower() for c in recent_captions}
+            recent_has_candle = any(
+                self.soul._has_candle_hygge_imagery(c) for c in recent_captions[:6]
+            )
+            is_holiday_dominant = active_lp.manifest.id in HOLIDAY_DOMINANT_PLUGINS
+
             if not pool:
                 chosen_caption = self.soul.compose_offline_caption(
                     plugin_id=active_lp.manifest.id,
@@ -354,20 +373,45 @@ class SlothBrain:
                     recent_captions=recent_captions,
                     ambient_data=resolved.ambient_data,
                 )
+            elif is_holiday_dominant and recent_has_candle:
+                # Pivot away from repeated candle/hygge holiday lines to silent-compiler & filter-coffee geek quips
+                chosen_caption = self.soul.compose_offline_caption(
+                    plugin_id=active_lp.manifest.id,
+                    hour=resolved.hour,
+                    day_of_week=resolved.day_of_week,
+                    recent_captions=recent_captions,
+                    ambient_data=resolved.ambient_data,
+                    plugin_fallbacks=pool,
+                )
             else:
-                recent_lower = {c.lower() for c in recent_captions}
-                unseen = [c for c in pool if sanitize_caption(c).lower() not in recent_lower]
+                unseen = [
+                    c
+                    for c in pool
+                    if sanitize_caption(c).lower() not in recent_lower
+                    and not (is_holiday_dominant and recent_has_candle and self.soul._has_candle_hygge_imagery(c))
+                ]
                 if unseen:
                     chosen_caption = unseen[0]
                 else:
-                    # Mix in past learned quips for this plugin if static fallback captions are exhausted
+                    # Mix in past learned quips or adaptive autonomous geek humor when static captions are exhausted
                     replay = self.soul.get_plugin_replay_captions(active_lp.manifest.id, limit=6)
-                    unseen_replay = [c for c in replay if c.lower() not in recent_lower]
-                    chosen_caption = (
-                        unseen_replay[0]
-                        if unseen_replay
-                        else pool[len(recent_captions) % len(pool)]
-                    )
+                    unseen_replay = [
+                        c
+                        for c in replay
+                        if c.lower() not in recent_lower
+                        and not (is_holiday_dominant and self.soul._has_candle_hygge_imagery(c))
+                    ]
+                    if unseen_replay:
+                        chosen_caption = unseen_replay[0]
+                    else:
+                        chosen_caption = self.soul.compose_offline_caption(
+                            plugin_id=active_lp.manifest.id,
+                            hour=resolved.hour,
+                            day_of_week=resolved.day_of_week,
+                            recent_captions=recent_captions,
+                            ambient_data=resolved.ambient_data,
+                            plugin_fallbacks=pool,
+                        )
 
         reason = sanitize_caption(
             f"{reason_prefix}: {resolved.active_context.summary}",

@@ -261,3 +261,116 @@ def test_rolling_offline_deck_reservoir_and_autonomous_soul_evolution_proposal(t
     )
     assert prop.category == "autonomous_soul"
     assert "Autonomous Soul" in prop.title
+
+
+def test_evolved_persona_black_coffee_late_night_and_holiday_anti_cliche(tmp_path: Path) -> None:
+    from app.core.brain import SlothBrain
+    from app.core.plugin_base import PluginContext, PluginManifest
+    from app.core.plugin_manager import LoadedPlugin, ResolvedContext
+    from app.core.soul import DEFAULT_OFFLINE_DECK, EXTENDED_OFFLINE_DECK
+    from app.models import ActiveFrameState
+
+    # 1. Every built-in offline caption must be strictly <= 70 plain ASCII chars (no emojis)
+    for deck in (DEFAULT_OFFLINE_DECK, EXTENDED_OFFLINE_DECK):
+        for bucket, lines in deck.items():
+            assert lines, f"Empty bucket: {bucket}"
+            for line in lines:
+                assert len(line) <= 70, f"Caption too long ({len(line)}): {line!r}"
+                assert line.isascii(), f"Non-ASCII caption: {line!r}"
+
+    cfg = Settings(
+        data_dir=str(tmp_path / "data"),
+        gemini_api_key="",
+        llm_base_url="",
+        llm_model="",
+    )
+    soul = SoulEngine(cfg.data_path / "soul")
+    ctx = soul.format_soul_context_for_prompt()
+    assert "persona_traits" in ctx
+    assert "black filter coffee" in ctx["persona_traits"]["coffee_preference"].lower()
+    assert "no sugar" in ctx["persona_traits"]["coffee_preference"].lower() or "zero sugar" in ctx["persona_traits"]["coffee_preference"].lower()
+    assert "stockholm" in ctx["persona_traits"]["coding_rhythm"].lower()
+
+    # 2. When jewish_holidays dominates offline after candle/hygge imagery, pivot to silent-compiler & black-coffee quips
+    recent = ["Lighting Hanukkah candles and enjoying warm candle hygge tonight."]
+    holiday_fallbacks = [
+        "Warm candle hygge and glowing menorah candles on the desk.",
+        "Cozy candlelight hygge evening with festive candles.",
+    ]
+    generated: list[str] = []
+    for _ in range(4):
+        cap = soul.compose_offline_caption(
+            plugin_id="jewish_holidays",
+            hour=22,
+            day_of_week="Friday",
+            recent_captions=recent + generated,
+            ambient_data={"online": True},
+            plugin_fallbacks=holiday_fallbacks,
+        )
+        assert len(cap) <= 70 and cap.isascii()
+        assert "candle" not in cap.lower() and "hygge" not in cap.lower()
+        assert cap not in generated
+        generated.append(cap)
+        soul.identity.total_thoughts += 1
+
+    assert any("compiler" in c.lower() or "coffee" in c.lower() for c in generated)
+
+    # 3. SlothBrain._decide_fallback and _build_prompt enforce the same variety guard for jewish_holidays
+    brain = SlothBrain(cfg, soul=soul)
+    manifest = PluginManifest(
+        id="jewish_holidays",
+        name="Jewish Holidays",
+        sprites={"hanukkah": "Festive dreidel & glowing mood"},
+    )
+    dummy_lp = LoadedPlugin(
+        plugin=None,  # type: ignore[arg-type]
+        manifest=manifest,
+        plugin_dir=tmp_path,
+        enabled=True,
+        settings={},
+    )
+    resolved = ResolvedContext(
+        timestamp_iso="2026-12-18T22:30:00+01:00",
+        local_time_str="22:30",
+        local_date_str="Fri 18 Dec",
+        day_of_week="Friday",
+        hour=22,
+        is_sleep_time=False,
+        active_plugin_id="jewish_holidays",
+        active_plugin_name="Jewish Holidays",
+        active_context=PluginContext(
+            badge="HANUKKAH",
+            summary="Hanukkah night 5 in Stockholm.",
+            preferred_emotion="hanukkah",
+            fallback_captions=holiday_fallbacks,
+        ),
+        ambient_data={"online": True},
+    )
+
+    fallback_res = brain._decide_fallback(
+        resolved,
+        dummy_lp,
+        recent_captions=recent,
+        reason_prefix="Offline fallback",
+        model_label="autonomous-soul",
+        prefer_soul_deck=False,
+    )
+    fb_cap = fallback_res.frame_state.caption
+    assert len(fb_cap) <= 70 and fb_cap.isascii()
+    assert "candle" not in fb_cap.lower() and "hygge" not in fb_cap.lower()
+
+    prompt_text = brain._build_prompt(
+        resolved,
+        dummy_lp,
+        recent_log_json='[{"caption": "Glowing candles and candle hygge."}]',
+        trigger="scheduled",
+        previous_state=ActiveFrameState(
+            plugin_id="jewish_holidays",
+            plugin_name="Jewish Holidays",
+            emotion="hanukkah",
+            caption="Glowing candles and candle hygge.",
+        ),
+    )
+    assert "VARIETY GUARD" in prompt_text
+    assert "silent compilers" in prompt_text.lower()
+    assert "black filter coffee" in prompt_text.lower()
