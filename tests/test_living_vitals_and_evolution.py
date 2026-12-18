@@ -1,0 +1,192 @@
+"""Tests for Action-Driven Living Vitals, Custom Stats & Parameter-Aware Evolution."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+from app.config import Settings
+from app.core.brain import BehaviorLogStore
+from app.core.evolution import EvolutionEngine, compute_vitals_telemetry
+from app.core.soul import SoulEngine
+
+
+def test_backward_compatible_legacy_identity_load(tmp_path: Path) -> None:
+    """Existing 5-stat identity.json files migrate cleanly with sensible vital defaults."""
+    soul_dir = tmp_path / "soul"
+    soul_dir.mkdir(parents=True)
+    legacy = {
+        "birth_date": "2026-12-01",
+        "sarcasm": 81,
+        "curiosity": 77,
+        "caffeine_need": 44,
+        "morale": 82,
+        "cabin_fever": 0,
+        "days_alive": 17,
+        "total_thoughts": 42,
+    }
+    (soul_dir / "identity.json").write_text(json.dumps(legacy), encoding="utf-8")
+
+    soul = SoulEngine(soul_dir)
+    assert soul.identity.sarcasm == 81
+    assert soul.identity.morale == 82
+    assert soul.identity.restfulness == 78
+    assert soul.identity.fitness == 60
+    assert soul.identity.focus == 68
+    assert soul.identity.social == 65
+    assert soul.identity.satiety == 72
+    assert soul.identity.stress == 18
+    assert soul.identity.discipline == 55
+    assert soul.identity.coziness == 70
+    assert soul.identity.custom_stats == {}
+
+
+def test_every_action_updates_vitals_sleep_workout_fika_outage_and_custom_stats(tmp_path: Path) -> None:
+    soul = SoulEngine(tmp_path / "soul")
+
+    # 1. Workout (inferred emotion physics): raises fitness & morale, spends restfulness & lowers stress
+    soul.identity.restfulness = 80
+    soul.identity.fitness = 50
+    soul.identity.stress = 40
+    deltas_run = soul.apply_action_effects(
+        plugin_id="daily_hobbies",
+        emotion="running",
+        hour=18,
+        now_utc=datetime(2026, 12, 18, 17, 0, tzinfo=timezone.utc),
+    )
+    assert deltas_run["fitness"] > 0
+    assert deltas_run["restfulness"] < 0
+    assert deltas_run["stress"] < 0
+    assert soul.identity.fitness == 56
+    assert soul.identity.restfulness == 71  # -2 awake baseline - 7 running
+
+    # 2. Sleep cycle: recharges restfulness and melts stress
+    soul.identity.restfulness = 30
+    soul.identity.stress = 50
+    deltas_sleep = soul.apply_action_effects(
+        plugin_id="core_hoodie",
+        emotion="sleep",
+        hour=2,
+        is_sleep=True,
+        now_utc=datetime(2026, 12, 18, 1, 0, tzinfo=timezone.utc),
+    )
+    assert deltas_sleep["restfulness"] == 10
+    assert deltas_sleep["stress"] == -8
+    assert soul.identity.restfulness == 40
+    assert soul.identity.stress == 42
+
+    # 3. Explicit plugin stat_deltas (Swedish Fika) + alias support (`mood` -> `morale`)
+    soul.identity.caffeine_need = 75
+    soul.identity.satiety = 40
+    soul.identity.morale = 60
+    deltas_fika = soul.apply_action_effects(
+        plugin_id="swedish_fika",
+        emotion="fika_cozy",
+        hour=15,
+        plugin_deltas={"caffeine_need": -15, "satiety": 14, "mood": 6, "stress": -6},
+        now_utc=datetime(2026, 12, 18, 14, 0, tzinfo=timezone.utc),
+    )
+    assert deltas_fika["caffeine_need"] < 0
+    assert deltas_fika["satiety"] > 0
+    assert deltas_fika["morale"] == 6
+
+    # 4. Register AI-evolved custom stat and verify direct deltas + next-day decay + persistence
+    soul.register_custom_stat(
+        "cinephile_hype",
+        "Cinephile Hype",
+        kind="vital",
+        default=50,
+        value=60,
+        decay_per_day=-4,
+        description="Tarantino cinema excitement gauge.",
+    )
+    direct = soul.apply_direct_deltas({"cinephile_hype": 12, "social": 8}, source="direct_chat")
+    assert direct["cinephile_hype"] == 12
+    assert soul.identity.custom_stats["cinephile_hype"].value == 72
+
+    # Next calendar day triggers gentle daily decay on fitness, social, and custom_stats
+    before_fit = soul.identity.fitness
+    before_cine = soul.identity.custom_stats["cinephile_hype"].value
+    soul.apply_action_effects(
+        plugin_id="core_hoodie",
+        emotion="smug",
+        hour=10,
+        now_utc=datetime(2026, 12, 19, 9, 0, tzinfo=timezone.utc),
+    )
+    assert soul.identity.fitness == before_fit - 3
+    assert soul.identity.custom_stats["cinephile_hype"].value == before_cine - 4
+
+    # Reload from disk preserves all new vitals and custom stats
+    reloaded = SoulEngine(tmp_path / "soul")
+    assert "cinephile_hype" in reloaded.identity.custom_stats
+    assert reloaded.identity.custom_stats["cinephile_hype"].value == before_cine - 4
+
+
+def test_vital_cues_and_brain_prompt_context(tmp_path: Path) -> None:
+    soul = SoulEngine(tmp_path / "soul")
+    soul.identity.restfulness = 18
+    soul.identity.stress = 78
+    soul.identity.fitness = 85
+
+    ctx = soul.format_soul_context_for_prompt()
+    assert ctx["vitals"]["restfulness"] == 18
+    assert ctx["vitals"]["stress"] == 78
+    assert ctx["vitals"]["fitness"] == 85
+    cues_joined = " ".join(ctx["vital_cues"]).lower()
+    assert "exhausted" in cues_joined
+    assert "stressed" in cues_joined
+    assert "physical shape" in cues_joined
+
+
+def test_vitals_telemetry_and_vitals_evolution_proposal(tmp_path: Path) -> None:
+    cfg = Settings(
+        data_dir=str(tmp_path / "data"),
+        gemini_api_key="",
+        llm_base_url="",
+        llm_model="",
+    )
+    soul = SoulEngine(cfg.data_path / "soul")
+    day_key = "2026-12-18"
+
+    # Simulate an active plugin firing 4 times with zero explicit plugin stat_deltas
+    for i in range(4):
+        applied = soul.apply_action_effects(
+            plugin_id="tarantino_fan",
+            emotion="pulp_fiction",
+            hour=14 + i,
+            now_utc=datetime(2026, 12, 18, 13 + i, 0, tzinfo=timezone.utc),
+        )
+        soul.record_thought(
+            trigger="scheduled",
+            plugin_id="tarantino_fan",
+            emotion="pulp_fiction",
+            caption=f"Tarantino vibe check #{i}.",
+            used_llm=True,
+            model="local-qwen",
+            provider_name="Pi 5",
+            stat_deltas=applied,
+            declared_plugin_deltas=False,
+            now_utc=datetime(2026, 12, 18, 13 + i, 0, tzinfo=timezone.utc),
+        )
+
+    vtel = compute_vitals_telemetry(soul, day_key)
+    assert vtel["episodes_analyzed"] == 4
+    assert "tarantino_fan" in vtel["unmapped_active_plugins"]
+    assert any("fitness flat" in s for s in vtel["saturated_or_flat_stats"])
+    assert vtel["top_stat_movers"][0]["action"] == "tarantino_fan/pulp_fiction"
+
+    # EvolutionEngine local fallback should recognize the vital gap and emit a `vitals_evolution` proposal!
+    log_store = BehaviorLogStore(cfg.data_path / "behavior_log.jsonl")
+    evo = EvolutionEngine(cfg, log_store, soul=soul)
+    proposal = asyncio.run(
+        evo.generate_proposal(
+            installed_plugins=[
+                {"id": "tarantino_fan", "priority": 40, "enabled": True, "sprites": {"pulp_fiction": "suit"}}
+            ],
+            now_local=datetime(2026, 12, 18, 21, 0),
+        )
+    )
+    assert proposal.category == "vitals_evolution"
+    assert "tarantino_fan" in " ".join(proposal.inspired_by) or "vitals" in proposal.title.lower()

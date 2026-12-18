@@ -98,6 +98,7 @@ class Plugin(BasePlugin):
                     event_signature=f"barca:{match_id}:ft:{bs}-{os_}:{outcome}",
                     live_poll_seconds=300,
                     info_line=f"FT {bs}-{os_} vs {opp_name[:12]}",
+                    stat_deltas={"morale": 12, "social": 6, "stress": -6},
                 )
             if outcome == "loss":
                 return PluginContext(
@@ -112,6 +113,7 @@ class Plugin(BasePlugin):
                     event_signature=f"barca:{match_id}:ft:{bs}-{os_}:{outcome}",
                     live_poll_seconds=300,
                     info_line=f"FT {bs}-{os_} vs {opp_name[:12]}",
+                    stat_deltas={"morale": -10, "stress": 7, "caffeine_need": 5},
                 )
             return PluginContext(
                 badge=f"FT {bs}-{os_}",
@@ -163,6 +165,7 @@ class Plugin(BasePlugin):
                     event_signature=f"barca:{match_id}:goal_barca:{bs}-{os_}",
                     live_poll_seconds=30,
                     info_line=f"GOAL! FCB {bs}-{os_} {detail}",
+                    stat_deltas={"morale": 10, "social": 5, "stress": -4},
                 )
 
             # Opponent just scored!
@@ -181,6 +184,7 @@ class Plugin(BasePlugin):
                     event_signature=f"barca:{match_id}:goal_opp:{bs}-{os_}",
                     live_poll_seconds=30,
                     info_line=f"LIVE FCB {bs}-{os_} {detail}",
+                    stat_deltas={"morale": -6, "stress": 8},
                 )
 
             # Kickoff or 2nd half restart

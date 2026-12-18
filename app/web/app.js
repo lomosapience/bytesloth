@@ -1455,31 +1455,77 @@
       soulVoiceSummary.textContent = id.personality_summary || "";
     }
 
-    const cf = id.cabin_fever ?? 0;
-    const cfClass = cf >= 75 ? "cabin-deep" : cf >= 40 ? "cabin-mild" : "cabin-ok";
-    const traits = [
-      { label: "Sarcasm", value: id.sarcasm ?? 65, cls: "" },
-      { label: "Curiosity", value: id.curiosity ?? 72, cls: "curiosity" },
-      { label: "Caffeine Need", value: id.caffeine_need ?? 58, cls: "caffeine" },
-      { label: "Morale", value: id.morale ?? 76, cls: "morale" },
-      { label: `Cabin Fever (${soul.cabin_fever_stage || "none"})`, value: cf, cls: cfClass },
-    ];
+    const schema = Array.isArray(soul.stat_schema) && soul.stat_schema.length
+      ? soul.stat_schema
+      : [
+          { key: "restfulness", label: "Restfulness", kind: "vital", value: id.restfulness ?? 78, last_delta: 0, builtin: true },
+          { key: "morale", label: "Mood / Morale", kind: "vital", value: id.morale ?? 76, last_delta: 0, builtin: true },
+          { key: "fitness", label: "Physical Shape", kind: "vital", value: id.fitness ?? 60, last_delta: 0, builtin: true },
+          { key: "focus", label: "Focus", kind: "vital", value: id.focus ?? 68, last_delta: 0, builtin: true },
+          { key: "social", label: "Social Bond", kind: "vital", value: id.social ?? 65, last_delta: 0, builtin: true },
+          { key: "satiety", label: "Satiety / Fika", kind: "vital", value: id.satiety ?? 72, last_delta: 0, builtin: true },
+          { key: "stress", label: "Stress Load", kind: "pressure", value: id.stress ?? 18, last_delta: 0, builtin: true },
+          { key: "caffeine_need", label: "Caffeine Need", kind: "pressure", value: id.caffeine_need ?? 58, last_delta: 0, builtin: true },
+          { key: "cabin_fever", label: "Cabin Fever", kind: "pressure", value: id.cabin_fever ?? 0, last_delta: 0, builtin: true },
+          { key: "sarcasm", label: "Sarcasm", kind: "trait", value: id.sarcasm ?? 65, last_delta: 0, builtin: true },
+          { key: "curiosity", label: "Curiosity", kind: "trait", value: id.curiosity ?? 72, last_delta: 0, builtin: true },
+          { key: "discipline", label: "Discipline", kind: "trait", value: id.discipline ?? 55, last_delta: 0, builtin: true },
+          { key: "coziness", label: "Coziness", kind: "trait", value: id.coziness ?? 70, last_delta: 0, builtin: true },
+        ];
 
-    soulTraitBars.innerHTML = traits
-      .map(
-        (t) => `
-        <div class="trait-card">
+    const fillClassFor = (s) => {
+      const v = Number(s.value ?? 0);
+      if (s.key === "cabin_fever") return v >= 75 ? "cabin-deep" : v >= 40 ? "cabin-mild" : "cabin-ok";
+      if (s.key === "caffeine_need") return "caffeine";
+      if (s.kind === "pressure") return v >= 70 ? "cabin-deep" : v >= 40 ? "cabin-mild" : "cabin-ok";
+      if (s.kind === "trait") return s.key === "curiosity" ? "curiosity" : s.builtin ? "" : "custom";
+      if (v <= 25) return "cabin-deep";
+      if (v <= 45) return "cabin-mild";
+      return "morale";
+    };
+
+    const renderStatCard = (s) => {
+      const val = Math.max(0, Math.min(100, Number(s.value ?? 0)));
+      const d = Number(s.last_delta ?? 0);
+      let deltaHtml = "";
+      if (d !== 0) {
+        const isGood = s.kind === "pressure" ? d < 0 : d > 0;
+        const sign = d > 0 ? `+${d}` : String(d);
+        deltaHtml = `<span class="stat-delta-pill ${isGood ? "pos" : "neg"}">${escapeHtml(sign)}</span>`;
+      }
+      const label =
+        s.key === "cabin_fever"
+          ? `${s.label} (${soul.cabin_fever_stage || "none"})`
+          : s.label;
+      return `
+        <div class="trait-card" title="${escapeHtml(s.description || "")}">
           <div class="trait-header">
-            <strong>${escapeHtml(t.label)}</strong>
-            <span class="trait-value">${escapeHtml(t.value)} / 100</span>
+            <strong>${escapeHtml(label)}</strong>
+            <span class="trait-value">${deltaHtml}${escapeHtml(val)} / 100</span>
           </div>
           <div class="trait-track">
-            <div class="trait-fill ${t.cls}" style="width: ${Math.max(0, Math.min(100, Number(t.value)))}%"></div>
+            <div class="trait-fill ${fillClassFor(s)}" style="width: ${val}%"></div>
           </div>
         </div>
-      `
-      )
-      .join("");
+      `;
+    };
+
+    const liveVitals = schema.filter((s) => s.builtin !== false && (s.kind === "vital" || s.kind === "pressure"));
+    const dnaTraits = schema.filter((s) => s.builtin !== false && s.kind === "trait");
+    const customStats = schema.filter((s) => s.builtin === false);
+    const lastSrc = id.last_stat_source ? ` · last action: ${escapeHtml(id.last_stat_source)}` : "";
+
+    const groups = [
+      `<div class="soul-stat-group"><div class="soul-stat-group-title">Live Vitals &amp; Pressure Gauges<span class="muted">${lastSrc}</span></div><div class="trait-bars-grid">${liveVitals.map(renderStatCard).join("")}</div></div>`,
+      `<div class="soul-stat-group"><div class="soul-stat-group-title">Personality DNA <span class="muted">(slow-evolving traits)</span></div><div class="trait-bars-grid">${dnaTraits.map(renderStatCard).join("")}</div></div>`,
+    ];
+    if (customStats.length) {
+      groups.push(
+        `<div class="soul-stat-group"><div class="soul-stat-group-title">Evolved Custom Parameters <span class="muted">(AI Evolution)</span></div><div class="trait-bars-grid">${customStats.map(renderStatCard).join("")}</div></div>`
+      );
+    }
+    soulTraitBars.className = "soul-stat-groups";
+    soulTraitBars.innerHTML = groups.join("");
 
     if (soulMemoriesList) {
       if (!memories.length) {
@@ -1533,6 +1579,12 @@
             const noteHtml = e.memory_note
               ? `<div class="history-reason"><strong>Memory Note:</strong> ${escapeHtml(e.memory_note)}</div>`
               : "";
+            const deltaEntries = Object.entries(e.stat_deltas || {}).filter(([, v]) => Number(v) !== 0);
+            const deltasHtml = deltaEntries.length
+              ? `<div class="history-reason"><strong>Stat Impact:</strong> ${deltaEntries
+                  .map(([k, v]) => `${escapeHtml(k)} ${Number(v) > 0 ? `+${v}` : v}`)
+                  .join(" · ")}</div>`
+              : "";
             return `
               <article class="history-item">
                 <div class="history-top">
@@ -1546,6 +1598,7 @@
                 </div>
                 <div class="history-caption">&ldquo;${escapeHtml(e.caption)}&rdquo;</div>
                 ${noteHtml}
+                ${deltasHtml}
               </article>
             `;
           })

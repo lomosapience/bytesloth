@@ -45,6 +45,14 @@ class Plugin(BasePlugin):
                     "Step away from Jira. Cinnamon bun velocity is priority one.",
                     "Stockholm rule #1: never skip the 15:00 fika break.",
                 ],
+                stat_deltas={
+                    "caffeine_need": -15,
+                    "satiety": 14,
+                    "morale": 6,
+                    "stress": -6,
+                    "restfulness": 3,
+                    "coziness": 1,
+                },
             )
 
         if not settings.get("enable_winter_blues", True):
@@ -89,6 +97,7 @@ class Plugin(BasePlugin):
                     "Stockholm sky says overcast. Sloth says extra scarf and coffee.",
                 ],
                 ambient_data={"temperature_c": round(float(temp_c), 1)} if temp_c is not None else {},
+                stat_deltas={"morale": -3, "restfulness": -2, "caffeine_need": 4, "coziness": 1},
             )
 
         return None
@@ -108,6 +117,14 @@ class Plugin(BasePlugin):
                         "Fika time! All PR reviews paused for coffee and kanelbulle.",
                         "Stockholm rule #1: never deploy before cinnamon bun intake.",
                     ],
+                    stat_deltas={
+                        "caffeine_need": -15,
+                        "satiety": 14,
+                        "morale": 6,
+                        "stress": -6,
+                        "restfulness": 3,
+                        "coziness": 1,
+                    },
                 ),
             ),
             Scenario(

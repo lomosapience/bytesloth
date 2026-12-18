@@ -267,6 +267,7 @@ def evaluate_vitals(
                 live_poll_seconds=30,
                 autonomous=False,
                 override_sleep=False,
+                stat_deltas={"stress": 6, "restfulness": -3, "morale": -2},
             )
 
         if snap.mem_pct is not None and snap.mem_pct >= mem_warn:
@@ -287,6 +288,7 @@ def evaluate_vitals(
                 live_poll_seconds=30,
                 autonomous=False,
                 override_sleep=False,
+                stat_deltas={"stress": 6, "focus": -3, "restfulness": -2},
             )
 
         parts: list[str] = []
@@ -333,6 +335,7 @@ def evaluate_vitals(
                     live_poll_seconds=30,
                     autonomous=False,
                     override_sleep=False,
+                    stat_deltas={"stress": -3, "focus": 2, "discipline": 1},
                 )
 
         return PluginContext(
@@ -366,6 +369,7 @@ def evaluate_vitals(
         live_poll_seconds=15,
         autonomous=True,
         override_sleep=override_sleep,
+        stat_deltas={"stress": 12, "morale": -6, "restfulness": -6, "focus": -4},
     )
 
 

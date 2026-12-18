@@ -122,6 +122,11 @@ class Plugin(BasePlugin):
                 fallback_captions=[fallback],
                 event_signature=f"celebrations:{mmdd}:{item.get('id', 'evt')}:{emotion}",
                 info_line=f"{badge}: {desc[:18]}",
+                stat_deltas=(
+                    {"morale": 10, "social": 8, "stress": -8, "satiety": 10}
+                    if emotion == "birthday_cake"
+                    else {"morale": 10, "social": 8, "stress": -8}
+                ),
             )
 
         # 2. Optional 1-day Eve Countdown Teaser (morning 09-11 & evening 18-20)
@@ -148,6 +153,7 @@ class Plugin(BasePlugin):
                     fallback_captions=[f"Heads up! Tomorrow is {desc[:38]}!"],
                     event_signature=f"celebrations:eve:{tomorrow_mmdd}:{item.get('id', 'evt')}",
                     info_line=f"1D TO {desc[:16]}",
+                    stat_deltas={"morale": 5, "social": 4, "curiosity": 1},
                 )
 
         # 3. Generic Winter Holidays / New Year mode
