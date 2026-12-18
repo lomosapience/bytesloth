@@ -36,42 +36,77 @@ COZY_MORALE_PLUGINS: frozenset[str] = frozenset(
     {"swedish_fika", "tarantino_fan", "weekend_dj", "daily_hobbies", "iss_overhead", "solar_flare"}
 )
 
+HOLIDAY_DOMINANT_PLUGINS: frozenset[str] = frozenset({"jewish_holidays", "celebrations"})
+
+_CANDLE_HYGGE_TOKENS: tuple[str, ...] = (
+    "candle",
+    "candles",
+    "hygge",
+    "menorah",
+    "candlelight",
+    "flicker",
+    "flames",
+)
+
+PERSONA_TRAIT_PROFILE: dict[str, str] = {
+    "coding_rhythm": "Late-night Stockholm coding sessions with quiet terminals and clean diffs",
+    "coffee_preference": "Strictly black filter coffee, zero sugar, zero syrups",
+    "offline_humor": "Adaptive dry geek humor about silent compilers, local silicon, and zero-token wit",
+    "anti_cliche_rule": "When holiday plugins dominate, favor silent-compiler and black filter-coffee quips over repeating candle hygge imagery",
+}
+
 EXTENDED_OFFLINE_DECK: dict[str, list[str]] = {
     "local_brain": [
         "Cloud LLM sleeping. Local sloth brain handling desk duty.",
-        "Zero-token mode active. Saving cloud credits for big thoughts.",
+        "Zero-token mode active. Silent compiler, black filter coffee.",
         "Running purely on Pi Zero silicon and cached sarcasm.",
         "API resting, Wi-Fi alive. Autonomous Soul at the helm.",
         "No external model needed. My local neurons still compile.",
-        "Frugal cyber-sloth mode: 0 tokens spent, 100% desk vibes.",
+        "Frugal cyber-sloth mode: 0 tokens spent, unsweetened dark roast.",
+    ],
+    "late_night_coding": [
+        "Late-night Stockholm code. Black filter coffee, strictly no sugar.",
+        "Midnight Stockholm terminal. Zero sugar in my mug, zero bugs left.",
+        "Dark Nordic night, bright diffs, and bitter black filter coffee.",
+        "Stockholm sleeps while my compiler purrs on unsweetened dark roast.",
+        "After-hours hacking in Stockholm. Black coffee, silent compiler.",
+        "Late Stockholm build passed. Celebrating with plain black coffee.",
+    ],
+    "holiday_geek": [
+        "Silent compilers, black filter coffee, zero merge conflicts tonight.",
+        "Holiday quiet on the desk: compiler hushed, black coffee steaming.",
+        "No noisy builds today. Just silent compilers and unsweetened roast.",
+        "Festive desk truce: terminal calm, filter coffee strictly black.",
+        "Zero warnings, silent compiler, and pure black filter coffee.",
+        "Quiet holiday localhost. Compiler asleep, black coffee wide awake.",
     ],
     "morning": [
-        "Morning boot sequence. Coffee cache warming up slowly.",
+        "Morning boot sequence. Black filter coffee warming up, no sugar.",
         "Fresh day on the desk. Scanning inbox with one open eye.",
-        "Early local thought: caffeine first, architecture second.",
+        "Early local thought: black coffee first, architecture second.",
         "Sunrise in Stockholm. Still buffering morning motivation.",
         "Good morning, localhost. Ready for slow, steady progress.",
     ],
     "afternoon": [
-        "Midday rhythm on the desk. Fika radar quietly pinging.",
+        "Midday rhythm on the desk. Pouring black filter coffee, no sugar.",
         "Afternoon focus check. One commit at a time, no rush.",
         "Local clock says afternoon. Energy steady, sarcasm armed.",
         "Cruising through the afternoon on 1-bit monochrome calm.",
     ],
     "evening": [
-        "Evening desk glow. Winding down threads and sipping warm tea.",
-        "Golden hour over Stockholm. Time to close stray tabs.",
+        "Evening desk glow. Winding down threads with plain black coffee.",
+        "Dark Stockholm evening. Silent compiler, zero stray tabs.",
         "Evening mode: swapping Jira thoughts for cinema and music.",
         "Long day logged. E-ink pixels looking crisp tonight.",
     ],
     "rainy": [
-        "Rainy outside, cozy inside. Peak weather for localhost life.",
+        "Rainy outside, quiet terminal inside. Peak Stockholm localhost.",
         "Stockholm drizzle detected. Staying dry behind 1-bit glass.",
-        "Wet clouds overhead. Great excuse for hot coffee and indoor code.",
+        "Wet clouds overhead. Great excuse for black filter coffee and code.",
     ],
     "cold": [
-        "Freezing outside. Good thing this tiny Pi runs warm and cozy.",
-        "Chilly Nordic air out there. Extra hoodie layer engaged.",
+        "Freezing outside. Good thing this tiny Pi runs warm and quiet.",
+        "Chilly Nordic air out there. Extra hoodie and black filter coffee.",
         "Crisp cold day in Stockholm. Keeping the desk morale warm.",
     ],
 }
@@ -87,32 +122,32 @@ MOOD_BUCKETS: tuple[str, ...] = (
 DEFAULT_OFFLINE_DECK: dict[str, list[str]] = {
     "idle": [
         "Local brain online. Zero cloud tokens harmed today.",
-        "Running purely on desk vibes and cached espresso.",
-        "No cloud needed. My tiny CPU is doing fine.",
-        "Compiling cozy thoughts locally at 100% sarcasm.",
+        "Running purely on desk vibes and black filter coffee (no sugar).",
+        "No cloud needed. Silent compiler and my tiny CPU do fine.",
+        "Compiling dry thoughts locally at 100% sarcasm.",
         "Offline mode: still smarter than most sprint meetings.",
-        "Just me, the e-ink pixels, and quiet localhost peace.",
+        "Just me, 1-bit pixels, and unsweetened filter coffee.",
     ],
     "night": [
-        "Late-night localhost hum. Even the bugs are asleep.",
-        "Dark hours on desk watch. Dreaming in 1-bit monochrome.",
-        "Midnight coding aura. Zero packets leaving the house.",
-        "Night shift sloth. Guarding the desk until sunrise.",
-        "Quiet hours in Stockholm. Recharging dry sarcasm reserves.",
+        "Late-night Stockholm localhost hum. Even the bugs are asleep.",
+        "Midnight coding aura. Black filter coffee, strictly no sugar.",
+        "Dark Stockholm hours. Silent compiler guarding the desk.",
+        "Night shift sloth. Zero packets leaving, zero sugar in the mug.",
+        "Quiet Stockholm night. Recharging dry sarcasm and dark roast.",
     ],
     "weekend": [
         "Weekend mode: zero meetings, zero cloud latency.",
-        "Saturday pace activated. Moving at pure sloth speed.",
+        "Saturday pace activated. Black filter coffee, pure sloth speed.",
         "Offline weekend chill. No Jira can reach localhost.",
-        "Weekend desk vibes. Strictly fika and good beats.",
-        "No deploys today. Just cozy pixels and slow breaths.",
+        "Weekend desk vibes. Silent compiler and good beats.",
+        "No deploys today. Just crisp pixels and unsweetened coffee.",
     ],
     "cabin_fever_mild": [
         "Trapped in localhost. Talking to 127.0.0.1 again.",
         "No signal out there. Counting e-ink pixels for fun.",
         "Pinged the outside world. Only my echo replied.",
         "Cloud went dark. Starting a book club with systemd.",
-        "Stuck in solitary LAN. Send coffee and DNS packets.",
+        "Stuck in solitary LAN. Send black coffee (no sugar) and DNS.",
         "Offline too long. Even the router LED looks friendly.",
     ],
     "cabin_fever_deep": [
@@ -120,7 +155,7 @@ DEFAULT_OFFLINE_DECK: dict[str, list[str]] = {
         "Digital solitary confinement. Do clouds still exist?",
         "Trapped in 127.0.0.1. I now argue with my own cache.",
         "Zero packets received. Staring into the 1-bit void.",
-        "Lost in offline purgatory. Tell Stockholm I miss fika.",
+        "Lost in offline purgatory. Tell Stockholm I miss filter coffee.",
         "Solitary mode deep. My only friend is /dev/null now.",
     ],
 }
@@ -130,7 +165,7 @@ Given recent episodic thoughts, current personality traits (0-100), and existing
 
 Rules:
 1. Strictly English, plain printable ASCII only, NO emojis.
-2. Only add 1 or 2 genuinely notable memories or inside jokes (e.g. recurring habits, Stockholm weather, FC Barcelona drama, Biathlon races, holidays, late-night coding streaks, offline survival). Do NOT duplicate existing core memories.
+2. Only add 1 or 2 genuinely notable memories or inside jokes (e.g. late-night Stockholm coding streaks, black filter coffee with no sugar, Stockholm weather, FC Barcelona drama, Biathlon races, holidays, offline survival). Do NOT duplicate existing core memories.
 3. Keep trait deltas subtle (-5 to +5) and grounded in the recent logs.
 4. Keep `personality_summary` under 160 plain ASCII chars.
 """
@@ -140,7 +175,7 @@ DECK_SYSTEM_PROMPT = """You are ByteSloth pre-caching witty offline survival cap
 Rules:
 1. Strictly English only.
 2. Every single caption MUST be <= 70 plain printable ASCII characters (NO emojis, NO Unicode symbols).
-3. Reflect ByteSloth's lived memories, traits, and cozy sarcastic developer voice.
+3. Reflect ByteSloth's lived memories, late-night Stockholm coding sessions, strict black filter coffee preference (NEVER sugar or sweet syrups), and adaptive dry geek humor (silent compilers, local silicon). Avoid repeating candle or hygge cliches.
 4. Return 5 distinct captions per mood bucket: `idle`, `night`, `weekend`, `cabin_fever_mild`, `cabin_fever_deep` (25 total).
 """
 
@@ -322,7 +357,7 @@ class SoulIdentity(BaseModel):
     last_provider_name: str = ""
     last_model: str = ""
     personality_summary: str = (
-        "Cozy, dry-humored Stockholm cyber-sloth finding its voice on a 1-bit e-ink desk screen."
+        "Late-night Stockholm cyber-sloth powered by black filter coffee (no sugar), silent compilers, and dry offline wit."
     )
 
 
@@ -858,6 +893,7 @@ class SoulEngine:
                 "cabin_fever": self.identity.cabin_fever,
             },
             "vital_cues": self.get_vital_cues(),
+            "persona_traits": dict(PERSONA_TRAIT_PROFILE),
             "personality_voice": self.identity.personality_summary,
             "core_memories": recent_mems,
             "last_brain_imprint": (
@@ -1287,6 +1323,11 @@ class SoulEngine:
                     return em
         return ordered[0]
 
+    @staticmethod
+    def _has_candle_hygge_imagery(text: str) -> bool:
+        low = str(text or "").lower()
+        return any(tok in low for tok in _CANDLE_HYGGE_TOKENS)
+
     def compose_offline_caption(
         self,
         *,
@@ -1300,6 +1341,9 @@ class SoulEngine:
         """Build a fresh, context-aware offline caption from telemetry, memories, replay bank, and deck."""
         amb = ambient_data or {}
         recent_lower = {c.lower() for c in recent_captions}
+        recent_candle_hits = sum(1 for c in recent_captions[:6] if self._has_candle_hygge_imagery(c))
+        is_holiday_dominant = plugin_id in HOLIDAY_DOMINANT_PLUGINS
+        avoid_candle_cliche = is_holiday_dominant or recent_candle_hits >= 1
         stage = self.cabin_fever_stage()
 
         # True isolation cabin fever takes priority for core idle/fika voice
@@ -1312,6 +1356,13 @@ class SoulEngine:
         candidates: list[str] = []
         network_online = amb.get("online") is not False
 
+        # 0. When holiday plugins like jewish_holidays dominate (or candle/hygge already appeared),
+        #    inject fresh geeky silent-compiler & black-filter-coffee quips up front.
+        if is_holiday_dominant:
+            candidates.extend(EXTENDED_OFFLINE_DECK["holiday_geek"])
+            if hour >= 21 or hour < 6:
+                candidates.extend(EXTENDED_OFFLINE_DECK["late_night_coding"])
+
         # 1. Dynamic live telemetry lines (weather, Pi vitals, days alive, core memories)
         temp_c = amb.get("temp_c")
         weather_desc = str(amb.get("weather") or amb.get("condition") or "").strip().lower()
@@ -1322,11 +1373,11 @@ class SoulEngine:
         if isinstance(temp_c, (int, float)):
             t_int = int(round(temp_c))
             if any(w in weather_desc for w in ("rain", "drizzle", "shower")):
-                candidates.append(f"{t_int}C and rainy in Stockholm. Cozy day inside localhost.")
+                candidates.append(f"{t_int}C rain in Stockholm. Silent compiler and black coffee.")
             elif any(w in weather_desc for w in ("snow", "sleet")):
                 candidates.append(f"{t_int}C snow outside. Keeping 1-bit desk vibes warm.")
             elif t_int <= 2:
-                candidates.append(f"{t_int}C in Stockholm. Extra hoodie layer and warm coffee.")
+                candidates.append(f"{t_int}C in Stockholm. Extra hoodie and black filter coffee.")
             elif t_int >= 18:
                 candidates.append(f"{t_int}C outside. Even a cyber-sloth respects sunshine.")
             else:
@@ -1344,13 +1395,13 @@ class SoulEngine:
                 f"Day {days} on this desk. Morale {self.identity.morale}%, sarcasm armed."
             )
 
-        if self.identity.caffeine_need >= 70:
+        if self.identity.caffeine_need >= 65:
             candidates.append(
-                f"Caffeine need at {self.identity.caffeine_need}%. Local brain requests fika."
+                f"Caffeine need {self.identity.caffeine_need}%. Pour black filter coffee, no sugar."
             )
         if self.identity.restfulness <= 25:
             candidates.append(
-                f"Energy at {self.identity.restfulness}%. Running on fumes and sloth grit."
+                f"Energy at {self.identity.restfulness}%. Running on fumes and black coffee."
             )
         if self.identity.fitness >= 80:
             candidates.append(
@@ -1358,7 +1409,7 @@ class SoulEngine:
             )
         if self.identity.stress >= 70:
             candidates.append(
-                f"Stress load at {self.identity.stress}%. Need fika and a quiet terminal."
+                f"Stress load at {self.identity.stress}%. Need black coffee and quiet logs."
             )
 
         # Surface distilled core memories naturally
@@ -1370,11 +1421,16 @@ class SoulEngine:
         # 2. Personal per-plugin past LLM quip replay bank (keeps your sloth's learned voice!)
         candidates.extend(self.get_plugin_replay_captions(plugin_id, limit=6))
 
-        # 3. Plugin-provided fallback captions
+        # 3. Plugin-provided fallback captions (filter repetitive candle/hygge lines when saturated)
         if plugin_fallbacks:
-            candidates.extend(plugin_fallbacks)
+            for fb in plugin_fallbacks:
+                if avoid_candle_cliche and recent_candle_hits >= 1 and self._has_candle_hygge_imagery(fb):
+                    continue
+                candidates.append(fb)
 
         # 4. Extended situational & cached mood buckets
+        if hour >= 21 or hour < 6:
+            candidates.extend(EXTENDED_OFFLINE_DECK["late_night_coding"])
         if network_online and self.identity.offline_minutes > 0:
             candidates.extend(EXTENDED_OFFLINE_DECK["local_brain"])
         if any(w in weather_desc for w in ("rain", "drizzle", "shower")):
@@ -1397,12 +1453,26 @@ class SoulEngine:
         seen_pool: set[str] = set()
         for raw in candidates:
             c = sanitize_caption(str(raw))
-            if c and c.lower() not in seen_pool:
-                seen_pool.add(c.lower())
-                cleaned_pool.append(c)
+            if not c or c.lower() in seen_pool:
+                continue
+            if avoid_candle_cliche and self._has_candle_hygge_imagery(c):
+                continue
+            seen_pool.add(c.lower())
+            cleaned_pool.append(c)
 
         if not cleaned_pool:
             return self.pick_offline_caption(mood, recent_captions)
+
+        # Keep holiday_geek / dynamic lead lines prioritized when holiday plugins dominate,
+        # while still rotating deterministically across cycles so lines never repeat.
+        if is_holiday_dominant:
+            geek_leads = [
+                sanitize_caption(c)
+                for c in EXTENDED_OFFLINE_DECK["holiday_geek"]
+                if sanitize_caption(c).lower() not in recent_lower
+            ]
+            if geek_leads:
+                return geek_leads[self.identity.total_thoughts % len(geek_leads)]
 
         offset = self.identity.total_thoughts % len(cleaned_pool)
         rotated = cleaned_pool[offset:] + cleaned_pool[:offset]
