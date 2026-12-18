@@ -37,18 +37,19 @@ logger = logging.getLogger(__name__)
 
 EVOLUTION_SYSTEM_PROMPT = """You are the lead character designer and behavioral evolution architect for ByteSloth — an open-source, plugin-driven cyber-sloth e-ink companion (250x122 1-bit Waveshare display, Raspberry Pi Zero 2 W, Python/FastAPI).
 
-Your primary goal: evolve ByteSloth's **behavioral variability** based on his actual lived experience — his Soul identity & traits, distilled core memories, recent episodic memory notes, transition loops (`A -> B`), streaks/boredom signals, underused sprites, and daily screen snapshots.
+Your primary goal: evolve ByteSloth's **behavioral variability** and **living parameter simulation** based on his actual lived experience — his Soul identity, Live Vitals (restfulness, morale, fitness, focus, social, satiety, stress, caffeine_need, cabin_fever), Personality DNA (sarcasm, curiosity, discipline, coziness), any `custom_stats`, distilled core memories, recent episodic memory notes, transition loops (`A -> B`), streaks/boredom signals, underused sprites, and daily screen snapshots.
 
 Rules:
 1. Strictly English.
-2. Prioritize living character & behavioral variety (`new_behavior`, `new_sprites`, `new_plugin`, `persona_evolution`, `autonomous_soul`) over generic UI tweaks (`renderer_ui` / `code_improvement`), especially when monotony/streaks, offline fallback repetition, or rich memories are present. Do NOT repeat the same category as the most recent proposal unless clearly urgent.
-3. Also evaluate **On-Device Autonomous Soul** health (`autonomous_soul_health`, `fallback_ratio`, `offline_caption_diversity`, `offline_deck_total`, `plugin_replay_bank_size`). Whenever ByteSloth relied heavily on offline fallback, repeated offline captions, or could gain richer local zero-LLM behavior (better telemetry composition, local mood/sprite transitions, personal memory recall, or offline milestone rules in `app/core/soul.py` / `app/core/brain.py`), propose a concrete `autonomous_soul` upgrade!
-4. Ground your proposal explicitly in the provided experience data and list 1-3 concrete triggers in `inspired_by` (e.g., a specific core memory, a repeated transition loop like `fika -> low_battery`, high offline fallback repetition, a dominant mood streak, or an underused time-of-day window).
-5. Choose `target_scope` thoughtfully:
-   - `"local"`: Personal to this specific Sloth's home, owner, pets, inside jokes, or private memories (lives only on this device).
-   - `"registry"`: Reusable general-purpose plugin, sprite expansion, autonomous soul improvement, or behavior useful for any ByteSloth owner (`lomosapience/bytesloth-plugins` or core).
-6. Write `agy_prompt` as a crystal-clear, self-contained engineering prompt ready to paste directly into the `agy` CLI coding agent. Follow repository architecture strictly:
-   - Prefer zero-core-change plugin additions/updates in `./plugins/<id>/` (`plugin.yaml` with concise `setup_guide` and optional declarative `ui_panel`, `provider.py`, 4-frame `100x102` 1-bit sprites), or targeted zero-RAM upgrades in `app/core/soul.py` / `app/core/brain.py` when `category == "autonomous_soul"`.
+2. Prioritize living character & behavioral variety (`new_behavior`, `new_sprites`, `new_plugin`, `persona_evolution`, `vitals_evolution`, `autonomous_soul`) over generic UI tweaks (`renderer_ui` / `code_improvement`), especially when monotony/streaks, offline fallback repetition, vital imbalances, or rich memories are present. Do NOT repeat the same category as the most recent proposal unless clearly urgent.
+3. Also evaluate **Living Vitals & Parameters** (`vitals_telemetry`, `vitals`, `custom_stats`, `saturated_or_flat_stats`, `top_stat_movers`, `unmapped_active_plugins`). Whenever a vital stays pinned/flat, feels unrealistic, an active plugin fires frequently without explicit `stat_deltas`, OR lived memories/habits justify a brand-new parameter (via `SoulEngine.register_custom_stat(...)` or `BUILTIN_STAT_DEFS` in `app/core/soul.py`), propose a concrete `vitals_evolution` upgrade (adding a new parameter, adjusting existing decay/recovery curves or thresholds, or tuning plugin `stat_deltas`)!
+4. Also evaluate **On-Device Autonomous Soul** health (`autonomous_soul_health`, `fallback_ratio`, `offline_caption_diversity`, `offline_deck_total`, `plugin_replay_bank_size`). Whenever ByteSloth relied heavily on offline fallback, repeated offline captions, or could gain richer local zero-LLM behavior (better telemetry composition, local mood/sprite transitions, personal memory recall, or offline milestone rules in `app/core/soul.py` / `app/core/brain.py`), propose a concrete `autonomous_soul` upgrade!
+5. Ground your proposal explicitly in the provided experience data and list 1-3 concrete triggers in `inspired_by` (e.g., a specific core memory, a repeated transition loop like `fika -> low_battery`, a pinned vital like `fitness` or `stress`, an unmapped active plugin, high offline fallback repetition, or an underused time-of-day window).
+6. Choose `target_scope` thoughtfully:
+   - `"local"`: Personal to this specific Sloth's home, owner, pets, inside jokes, personal custom vital, or private memories (lives only on this device).
+   - `"registry"`: Reusable general-purpose plugin, sprite expansion, vital simulation upgrade, autonomous soul improvement, or behavior useful for any ByteSloth owner (`lomosapience/bytesloth-plugins` or core).
+7. Write `agy_prompt` as a crystal-clear, self-contained engineering prompt ready to paste directly into the `agy` CLI coding agent. Follow repository architecture strictly:
+   - Prefer zero-core-change plugin additions/updates in `./plugins/<id>/` (`plugin.yaml`, `provider.py` with `stat_deltas`, 4-frame `100x102` 1-bit sprites), or targeted zero-RAM upgrades in `app/core/soul.py` / `app/core/brain.py` when `category` is `"autonomous_soul"` or `"vitals_evolution"`.
    - Reference `.agent/skills/slice-character-sprites/SKILL.md` and `.agent/skills/create-bytesloth-plugin/SKILL.md` when touching sprites or plugins.
    - Keep Raspberry Pi Zero 2 W RAM under 150 MB and captions <= 70 plain ASCII chars (no emojis).
 """
@@ -62,6 +63,7 @@ class EvolutionProposalOutput(BaseModel):
         "new_sprites",
         "new_plugin",
         "persona_evolution",
+        "vitals_evolution",
         "autonomous_soul",
         "system_prompt",
         "code_improvement",
@@ -359,6 +361,67 @@ def compute_daily_metrics(
     }
 
 
+def compute_vitals_telemetry(soul: SoulEngine, day_key: str) -> dict[str, Any]:
+    """Summarize daily vital dynamics, pinned/flat stats, top movers, and unmapped plugins (zero tokens)."""
+    episodes = soul.get_recent_episodic(limit=100)
+    day_eps = [e for e in episodes if e.timestamp.startswith(day_key)]
+    target = day_eps if day_eps else episodes[:30]
+
+    net_deltas: dict[str, int] = {}
+    abs_movement: dict[str, int] = {}
+    ranges: dict[str, dict[str, int]] = {}
+    mover_scores: Counter[str] = Counter()
+    plugin_hits: Counter[str] = Counter()
+    plugin_declared_hits: Counter[str] = Counter()
+
+    for e in target:
+        plugin_hits[e.plugin_id] += 1
+        if e.declared_plugin_deltas:
+            plugin_declared_hits[e.plugin_id] += 1
+        for k, d in (e.stat_deltas or {}).items():
+            di = int(d)
+            net_deltas[k] = net_deltas.get(k, 0) + di
+            abs_movement[k] = abs_movement.get(k, 0) + abs(di)
+            mover_scores[f"{e.plugin_id}/{e.emotion}"] += abs(di)
+        for k, v in (e.vitals_snapshot or {}).items():
+            vi = int(v)
+            if k not in ranges:
+                ranges[k] = {"min": vi, "max": vi}
+            else:
+                ranges[k]["min"] = min(ranges[k]["min"], vi)
+                ranges[k]["max"] = max(ranges[k]["max"], vi)
+
+    current_vitals = soul.get_vitals_snapshot()
+    saturated_or_flat: list[str] = []
+    for k, val in current_vitals.items():
+        if k == "cabin_fever" and val == 0:
+            continue
+        if val <= 10 or val >= 95:
+            saturated_or_flat.append(f"{k} pinned at {val}")
+        elif len(target) >= 4 and abs_movement.get(k, 0) == 0:
+            saturated_or_flat.append(f"{k} flat at {val} across {len(target)} actions")
+
+    unmapped_active_plugins = [
+        pid
+        for pid, cnt in plugin_hits.most_common(8)
+        if cnt >= 2 and pid != "core_hoodie" and plugin_declared_hits.get(pid, 0) == 0
+    ]
+
+    return {
+        "episodes_analyzed": len(target),
+        "current_vitals": current_vitals,
+        "daily_net_deltas": net_deltas,
+        "daily_ranges": ranges,
+        "saturated_or_flat_stats": saturated_or_flat[:8],
+        "top_stat_movers": [
+            {"action": act, "total_abs_delta": score}
+            for act, score in mover_scores.most_common(5)
+        ],
+        "unmapped_active_plugins": unmapped_active_plugins[:6],
+        "custom_stat_count": len(soul.identity.custom_stats),
+    }
+
+
 class EvolutionEngine:
     """Generates and stores experience-driven AI evolution proposals ready for `agy` CLI."""
 
@@ -439,8 +502,8 @@ class EvolutionEngine:
         atomic_write_text(md_path, md)
         return md_path
 
-    def _build_soul_experience_snapshot(self) -> dict[str, Any]:
-        """Extract compact Soul identity, core memories, and episodic notes for Evolution."""
+    def _build_soul_experience_snapshot(self, day_key: str = "") -> dict[str, Any]:
+        """Extract compact Soul identity, live vitals telemetry, core memories, and episodic notes for Evolution."""
         if self.soul is None:
             return {"available": False, "core_memories": [], "recent_memory_notes": []}
         ident = self.soul.identity
@@ -462,13 +525,15 @@ class EvolutionEngine:
             "days_alive": ident.days_alive,
             "total_thoughts": ident.total_thoughts,
             "personality_summary": ident.personality_summary,
-            "traits": {
-                "sarcasm": ident.sarcasm,
-                "curiosity": ident.curiosity,
-                "caffeine_need": ident.caffeine_need,
-                "morale": ident.morale,
-                "cabin_fever": ident.cabin_fever,
+            "vitals": self.soul.get_vitals_snapshot(),
+            "vital_cues": self.soul.get_vital_cues(),
+            "traits": self.soul.get_traits_snapshot(),
+            "custom_stats": {
+                k: cs.model_dump() for k, cs in ident.custom_stats.items()
             },
+            "vitals_telemetry": compute_vitals_telemetry(
+                self.soul, day_key or date.today().isoformat()
+            ),
             "core_memories": memories,
             "recent_memory_notes": recent_notes,
             "autonomous_soul_health": self.soul.get_autonomous_health_summary(),
@@ -537,6 +602,36 @@ class EvolutionEngine:
                 ),
             )
 
+        vtel = (soul_snapshot or {}).get("vitals_telemetry") or {}
+        flat_stats = list(vtel.get("saturated_or_flat_stats") or [])
+        unmapped = list(vtel.get("unmapped_active_plugins") or [])
+        if flat_stats or unmapped:
+            vital_trigger = (
+                f"Unmapped active plugins without stat_deltas: {', '.join(unmapped[:3])}"
+                if unmapped
+                else f"Vital imbalance detected: {', '.join(flat_stats[:2])}"
+            )
+            inspired.insert(0, vital_trigger)
+            return EvolutionProposalOutput(
+                category="vitals_evolution",
+                target_scope="registry",
+                title="Rebalance ByteSloth living vitals and action stat deltas",
+                inspired_by=inspired[:3],
+                observations=[
+                    vital_trigger,
+                    f"Analyzed {vtel.get('episodes_analyzed', 0)} recent soul episodes on {day_key}.",
+                    f"Generated locally ({reason}) without burning external tokens.",
+                ],
+                expected_impact="Keeps Sloth's restfulness, fitness, mood, stress, and custom vitals responsive to daily actions instead of stalling.",
+                agy_prompt=(
+                    "Evolve ByteSloth's living vital parameters in `app/core/soul.py` and active plugins:\n"
+                    f"1. Address observed vital telemetry: {vital_trigger}.\n"
+                    "2. Tune `apply_action_effects()` decay/recovery rates or add explicit `stat_deltas` to unmapped plugins.\n"
+                    "3. Optionally register a fitting new custom stat via `SoulEngine.register_custom_stat(...)` if memories support it.\n"
+                    "4. Keep Pi Zero 2 W RAM under 150 MB and verify with `pytest`."
+                ),
+            )
+
         return EvolutionProposalOutput(
             category="new_behavior",
             target_scope="registry",
@@ -579,7 +674,7 @@ class EvolutionEngine:
         metrics = compute_daily_metrics(entries, day_key, installed_plugins=installed_plugins)
         sheet_png, snap_count = self.sampler.build_contact_sheet_png(day_key)
         recent_log = self.behavior_log.format_recent_for_llm(limit=18)
-        soul_snapshot = self._build_soul_experience_snapshot()
+        soul_snapshot = self._build_soul_experience_snapshot(day_key=day_key)
 
         plugin_summary = [
             {

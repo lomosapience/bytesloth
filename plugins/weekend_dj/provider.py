@@ -26,6 +26,7 @@ class Plugin(BasePlugin):
                     "TGIF! Dropping lo-fi beats, strictly zero Friday deploys.",
                     "Sprint complete! Laptop shut, DJ sloth taking the decks.",
                 ],
+                stat_deltas={"morale": 8, "stress": -8, "social": 5, "coziness": 1},
             )
 
         if include_weekends and wd in (5, 6):
@@ -49,6 +50,7 @@ class Plugin(BasePlugin):
                     "Zero standups detected. Maximum chill engaged.",
                     "DJ ByteSloth on the decks. See you Monday, Jira.",
                 ],
+                stat_deltas={"morale": 6, "stress": -7, "restfulness": 4, "coziness": 1},
             )
 
         return None

@@ -128,6 +128,10 @@ class PluginContext(BaseModel):
         default="",
         description="Optional short plain-ASCII contextual line shown in the bottom-right e-ink info block (falls back to Pi vitals when empty).",
     )
+    stat_deltas: dict[str, int] = Field(
+        default_factory=dict,
+        description="Optional Soul vital/trait deltas applied when this action runs (e.g. {'fitness': 6, 'restfulness': -8, 'stress': -5}).",
+    )
     is_sleep: bool = False
 
 
@@ -151,6 +155,7 @@ class PluginRuntime:
     push_frame: Callable[..., Awaitable[dict[str, Any]]]
     get_enabled_plugin_ids: Callable[[], list[str]]
     sprite_registry: Any = None
+    apply_stat_deltas: Callable[..., dict[str, int]] | None = None
 
 
 class BasePlugin(ABC):

@@ -149,6 +149,134 @@ def clamp_trait(value: int) -> int:
     return max(0, min(100, int(value)))
 
 
+STAT_ALIASES: dict[str, str] = {
+    "mood": "morale",
+    "energy": "restfulness",
+    "physical_shape": "fitness",
+    "shape": "fitness",
+    "stamina": "fitness",
+    "hunger": "satiety",
+    "fullness": "satiety",
+    "bond": "social",
+}
+
+BUILTIN_STAT_DEFS: tuple[dict[str, Any], ...] = (
+    # Live Vitals (higher = better)
+    {
+        "key": "restfulness",
+        "label": "Restfulness",
+        "kind": "vital",
+        "default": 78,
+        "description": "Sleep & physical energy battery (recharges during sleep, drains while awake or exercising).",
+    },
+    {
+        "key": "morale",
+        "label": "Mood / Morale",
+        "kind": "vital",
+        "default": 76,
+        "description": "Overall happiness and desk spirit.",
+    },
+    {
+        "key": "fitness",
+        "label": "Physical Shape",
+        "kind": "vital",
+        "default": 60,
+        "description": "Cardio & physical shape (rises with running, boxing, walking; gently decays when sedentary).",
+    },
+    {
+        "key": "focus",
+        "label": "Focus",
+        "kind": "vital",
+        "default": 68,
+        "description": "Mental clarity and coding flow.",
+    },
+    {
+        "key": "social",
+        "label": "Social Bond",
+        "kind": "vital",
+        "default": 65,
+        "description": "Connection with owner and surroundings (boosted by Direct Chat, presence, celebrations).",
+    },
+    {
+        "key": "satiety",
+        "label": "Satiety / Fika",
+        "kind": "vital",
+        "default": 72,
+        "description": "Nourishment & fika fuel level.",
+    },
+    # Pressure Gauges (lower = calmer / better)
+    {
+        "key": "stress",
+        "label": "Stress Load",
+        "kind": "pressure",
+        "default": 18,
+        "description": "Alert & chaos load from outages, overheat, security alerts, or rushed commutes.",
+    },
+    {
+        "key": "caffeine_need",
+        "label": "Caffeine Need",
+        "kind": "pressure",
+        "default": 58,
+        "description": "Urgency for coffee or Swedish fika.",
+    },
+    {
+        "key": "cabin_fever",
+        "label": "Cabin Fever",
+        "kind": "pressure",
+        "default": 0,
+        "description": "Digital solitary-confinement restlessness while truly disconnected.",
+    },
+    # Personality DNA (slow-evolving character traits)
+    {
+        "key": "sarcasm",
+        "label": "Sarcasm",
+        "kind": "trait",
+        "default": 65,
+        "description": "Dry wit and deadpan developer humor.",
+    },
+    {
+        "key": "curiosity",
+        "label": "Curiosity",
+        "kind": "trait",
+        "default": 72,
+        "description": "Appetite for exploring new tech, space, trivia, and ideas.",
+    },
+    {
+        "key": "discipline",
+        "label": "Discipline",
+        "kind": "trait",
+        "default": 55,
+        "description": "Habit consistency built from workouts, good sleep, and clean homelab streaks.",
+    },
+    {
+        "key": "coziness",
+        "label": "Coziness",
+        "kind": "trait",
+        "default": 70,
+        "description": "Appreciation for fika, rain, cinema, and warm desk rituals.",
+    },
+)
+
+BUILTIN_STAT_KEYS: frozenset[str] = frozenset(d["key"] for d in BUILTIN_STAT_DEFS)
+BUILTIN_VITAL_KEYS: tuple[str, ...] = tuple(
+    d["key"] for d in BUILTIN_STAT_DEFS if d["kind"] in {"vital", "pressure"}
+)
+BUILTIN_TRAIT_KEYS: tuple[str, ...] = tuple(
+    d["key"] for d in BUILTIN_STAT_DEFS if d["kind"] == "trait"
+)
+
+
+class CustomStat(BaseModel):
+    """Extensible AI-evolved vital, pressure gauge, or personality trait persisted in `identity.json`."""
+
+    label: str = Field(max_length=40)
+    kind: Literal["vital", "pressure", "trait"] = "vital"
+    value: int = Field(default=50, ge=0, le=100)
+    default: int = Field(default=50, ge=0, le=100)
+    decay_per_day: int = Field(default=0, ge=-20, le=20)
+    description: str = Field(default="", max_length=160)
+
+
 def format_isolation_duration(minutes: int) -> str:
     mins = max(1, int(minutes))
     hours, rem = divmod(mins, 60)
@@ -160,14 +288,30 @@ def format_isolation_duration(minutes: int) -> str:
 
 
 class SoulIdentity(BaseModel):
-    """Persisted evolving personality & vitals (`./data/soul/identity.json`)."""
+    """Persisted evolving personality, live vitals & custom stats (`./data/soul/identity.json`)."""
 
     birth_date: str = Field(default_factory=lambda: date.today().isoformat())
+    # Slow-evolving personality DNA
     sarcasm: int = Field(default=65, ge=0, le=100)
     curiosity: int = Field(default=72, ge=0, le=100)
-    caffeine_need: int = Field(default=58, ge=0, le=100)
+    discipline: int = Field(default=55, ge=0, le=100)
+    coziness: int = Field(default=70, ge=0, le=100)
+    # Dynamic live vitals & pressure gauges
+    restfulness: int = Field(default=78, ge=0, le=100)
     morale: int = Field(default=76, ge=0, le=100)
+    fitness: int = Field(default=60, ge=0, le=100)
+    focus: int = Field(default=68, ge=0, le=100)
+    social: int = Field(default=65, ge=0, le=100)
+    satiety: int = Field(default=72, ge=0, le=100)
+    stress: int = Field(default=18, ge=0, le=100)
+    caffeine_need: int = Field(default=58, ge=0, le=100)
     cabin_fever: int = Field(default=0, ge=0, le=100)
+    # AI-evolved custom parameters & last-action delta tracking
+    custom_stats: dict[str, CustomStat] = Field(default_factory=dict)
+    last_stat_deltas: dict[str, int] = Field(default_factory=dict)
+    last_stat_source: str = ""
+    last_daily_decay_date: str = ""
+    # Counters & brain imprints
     days_alive: int = Field(default=0, ge=0)
     total_thoughts: int = Field(default=0, ge=0)
     llm_cycles_since_reflection: int = Field(default=0, ge=0)
@@ -214,6 +358,9 @@ class EpisodicEntry(BaseModel):
     cabin_fever: int = 0
     offline_minutes: int = 0
     context_summary: str = ""
+    stat_deltas: dict[str, int] = Field(default_factory=dict)
+    vitals_snapshot: dict[str, int] = Field(default_factory=dict)
+    declared_plugin_deltas: bool = False
 
 
 class OfflineDeck(BaseModel):
@@ -241,6 +388,8 @@ class SoulReflectionOutput(BaseModel):
     curiosity_delta: int = Field(default=0, ge=-5, le=5)
     caffeine_need_delta: int = Field(default=0, ge=-5, le=5)
     morale_delta: int = Field(default=0, ge=-5, le=5)
+    discipline_delta: int = Field(default=0, ge=-5, le=5)
+    coziness_delta: int = Field(default=0, ge=-5, le=5)
     personality_summary: str = Field(default="")
 
 
@@ -390,20 +539,325 @@ class SoulEngine:
     def needs_reconnection_euphoria(self) -> bool:
         return self.identity.offline_minutes >= RECONNECTION_THRESHOLD_MINUTES
 
+    # ---- Living Vitals, Action Effects & Custom Stats ----
+
+    def _canonical_stat_key(self, key: str) -> str:
+        raw = str(key or "").strip().lower().replace(" ", "_")
+        return STAT_ALIASES.get(raw, raw)
+
+    def get_vitals_snapshot(self) -> dict[str, int]:
+        """Return all dynamic live vitals & pressure gauges (built-in + custom)."""
+        snap: dict[str, int] = {k: int(getattr(self.identity, k)) for k in BUILTIN_VITAL_KEYS}
+        for key, cs in self.identity.custom_stats.items():
+            if cs.kind in {"vital", "pressure"}:
+                snap[key] = int(cs.value)
+        return snap
+
+    def get_traits_snapshot(self) -> dict[str, int]:
+        """Return slow-evolving personality DNA traits (built-in + custom)."""
+        snap: dict[str, int] = {k: int(getattr(self.identity, k)) for k in BUILTIN_TRAIT_KEYS}
+        for key, cs in self.identity.custom_stats.items():
+            if cs.kind == "trait":
+                snap[key] = int(cs.value)
+        return snap
+
+    def get_all_stats(self) -> dict[str, int]:
+        out = self.get_vitals_snapshot()
+        out.update(self.get_traits_snapshot())
+        return out
+
+    def get_stat_schema(self) -> list[dict[str, Any]]:
+        """Describe all built-in and AI-evolved parameters for the Admin UI and Evolution Engine."""
+        schema: list[dict[str, Any]] = []
+        for meta in BUILTIN_STAT_DEFS:
+            key = meta["key"]
+            schema.append(
+                {
+                    **meta,
+                    "value": int(getattr(self.identity, key)),
+                    "last_delta": int(self.identity.last_stat_deltas.get(key, 0)),
+                    "builtin": True,
+                }
+            )
+        for key, cs in self.identity.custom_stats.items():
+            schema.append(
+                {
+                    "key": key,
+                    "label": cs.label,
+                    "kind": cs.kind,
+                    "default": cs.default,
+                    "decay_per_day": cs.decay_per_day,
+                    "description": cs.description,
+                    "value": int(cs.value),
+                    "last_delta": int(self.identity.last_stat_deltas.get(key, 0)),
+                    "builtin": False,
+                }
+            )
+        return schema
+
+    def get_vital_cues(self) -> list[str]:
+        """Plain-English cues for notable/extreme vital states fed to SlothBrain & Direct Chat."""
+        i = self.identity
+        cues: list[str] = []
+        if i.restfulness <= 25:
+            cues.append(f"exhausted (restfulness={i.restfulness})")
+        elif i.restfulness >= 85:
+            cues.append(f"well-rested (restfulness={i.restfulness})")
+        if i.stress >= 70:
+            cues.append(f"stressed/wired (stress={i.stress})")
+        elif i.stress <= 15:
+            cues.append(f"zen/calm (stress={i.stress})")
+        if i.fitness >= 78:
+            cues.append(f"great physical shape (fitness={i.fitness})")
+        elif i.fitness <= 30:
+            cues.append(f"couch-potato mode (fitness={i.fitness})")
+        if i.satiety <= 25:
+            cues.append(f"hungry for fika/food (satiety={i.satiety})")
+        if i.social <= 30:
+            cues.append(f"craving company/chat (social={i.social})")
+        elif i.social >= 82:
+            cues.append(f"feeling warmly connected (social={i.social})")
+        if i.focus >= 82:
+            cues.append(f"deep dev flow (focus={i.focus})")
+        elif i.focus <= 30:
+            cues.append(f"mentally scattered (focus={i.focus})")
+        if i.caffeine_need >= 75:
+            cues.append(f"urgently needs coffee (caffeine_need={i.caffeine_need})")
+        if i.morale <= 35:
+            cues.append(f"low spirits (morale={i.morale})")
+        elif i.morale >= 88:
+            cues.append(f"high spirits (morale={i.morale})")
+        for key, cs in i.custom_stats.items():
+            if cs.kind == "pressure" and cs.value >= 75:
+                cues.append(f"high {cs.label.lower()} ({key}={cs.value})")
+            elif cs.kind == "vital" and cs.value <= 25:
+                cues.append(f"low {cs.label.lower()} ({key}={cs.value})")
+            elif cs.kind == "vital" and cs.value >= 85:
+                cues.append(f"peak {cs.label.lower()} ({key}={cs.value})")
+        return cues[:6]
+
+    def register_custom_stat(
+        self,
+        key: str,
+        label: str,
+        *,
+        kind: Literal["vital", "pressure", "trait"] = "vital",
+        default: int = 50,
+        value: int | None = None,
+        decay_per_day: int = 0,
+        description: str = "",
+    ) -> CustomStat:
+        """Register or update an AI-evolved custom parameter in `identity.json`."""
+        clean_key = self._canonical_stat_key(key)
+        if not clean_key or clean_key in BUILTIN_STAT_KEYS:
+            raise ValueError(f"Custom stat key '{key}' is empty or conflicts with a built-in stat.")
+        clean_label = sanitize_caption(label, max_length=40) or clean_key.replace("_", " ").title()
+        clean_desc = sanitize_caption(description, max_length=160) if description else ""
+        init_val = clamp_trait(default if value is None else value)
+        stat = CustomStat(
+            label=clean_label,
+            kind=kind,
+            value=init_val,
+            default=clamp_trait(default),
+            decay_per_day=max(-20, min(20, int(decay_per_day))),
+            description=clean_desc,
+        )
+        self.identity.custom_stats[clean_key] = stat
+        self._save_identity()
+        return stat
+
+    def remove_custom_stat(self, key: str) -> None:
+        clean_key = self._canonical_stat_key(key)
+        if clean_key not in self.identity.custom_stats:
+            raise KeyError(f"Unknown custom stat: {key!r}")
+        del self.identity.custom_stats[clean_key]
+        self.identity.last_stat_deltas.pop(clean_key, None)
+        self._save_identity()
+
+    def _apply_delta_map(self, raw_deltas: dict[str, int], *, cap: int = 25) -> dict[str, int]:
+        """Apply bounded deltas across built-in and custom stats; return actual non-zero changes."""
+        actual: dict[str, int] = {}
+        for raw_key, raw_val in raw_deltas.items():
+            try:
+                step = max(-cap, min(cap, int(raw_val)))
+            except (TypeError, ValueError):
+                continue
+            if step == 0:
+                continue
+            key = self._canonical_stat_key(raw_key)
+            if key in BUILTIN_STAT_KEYS:
+                before = int(getattr(self.identity, key))
+                after = clamp_trait(before + step)
+                if after != before:
+                    setattr(self.identity, key, after)
+                    actual[key] = actual.get(key, 0) + (after - before)
+            elif key in self.identity.custom_stats:
+                cs = self.identity.custom_stats[key]
+                before = int(cs.value)
+                after = clamp_trait(before + step)
+                if after != before:
+                    cs.value = after
+                    actual[key] = actual.get(key, 0) + (after - before)
+        return {k: v for k, v in actual.items() if v != 0}
+
+    @staticmethod
+    def infer_emotion_stat_deltas(
+        plugin_id: str,
+        emotion: str,
+        *,
+        is_sleep: bool = False,
+        ambient_data: dict[str, Any] | None = None,
+    ) -> dict[str, int]:
+        """Fallback action physics when a plugin does not explicitly declare `stat_deltas`."""
+        if is_sleep or emotion == "sleep":
+            return {}
+
+        em = str(emotion or "").split(":", 1)[-1].lower()
+        deltas: dict[str, int] = {}
+
+        if any(k in em for k in ("running", "boxing", "workout", "gym", "cycling", "biathlon")):
+            deltas.update({"fitness": 6, "restfulness": -7, "stress": -6, "morale": 4, "satiety": -4, "discipline": 1})
+        elif any(k in em for k in ("cooking", "fika_eating", "birthday_cake")):
+            deltas.update({"satiety": 12, "morale": 5, "stress": -4, "coziness": 1})
+        elif any(k in em for k in ("coffee", "fika", "tea")):
+            deltas.update({"caffeine_need": -12, "satiety": 6, "morale": 4, "stress": -4, "focus": 3, "coziness": 1})
+        elif any(k in em for k in ("coding", "idea", "working", "scanning", "research")):
+            deltas.update({"focus": 5, "restfulness": -3, "curiosity": 1})
+        elif any(k in em for k in ("panic", "alert", "overheat", "low_memory", "outage", "shocked", "intruder")):
+            deltas.update({"stress": 10, "morale": -5, "restfulness": -4, "focus": -3})
+        elif any(k in em for k in ("celebrating", "party", "resolved", "thumbs_up", "grateful")):
+            deltas.update({"morale": 6, "stress": -6, "social": 4})
+        elif any(k in em for k in ("vibing", "dj", "pulp_fiction", "kill_bill", "hollywood", "django", "director", "jackie", "reservoir", "inglourious")):
+            deltas.update({"morale": 5, "stress": -5, "coziness": 1})
+        elif any(k in em for k in ("chatting", "listening", "thinking")):
+            deltas.update({"social": 7, "morale": 4, "curiosity": 1})
+        elif any(k in em for k in ("bored", "low_battery", "winter_blues", "facepalm")):
+            deltas.update({"morale": -2, "focus": -2, "restfulness": -1})
+        elif any(k in em for k in ("bus_driver", "captain", "commute")):
+            deltas.update({"fitness": 2, "restfulness": -2, "focus": 2})
+
+        if plugin_id in COZY_MORALE_PLUGINS and "morale" not in deltas:
+            deltas["morale"] = 3
+            deltas["curiosity"] = 1
+
+        amb = ambient_data or {}
+        cpu_temp = amb.get("cpu_temp_c")
+        if isinstance(cpu_temp, (int, float)) and cpu_temp >= 70:
+            deltas["stress"] = deltas.get("stress", 0) + 6
+            deltas["restfulness"] = deltas.get("restfulness", 0) - 3
+        return deltas
+
+    def apply_action_effects(
+        self,
+        *,
+        plugin_id: str,
+        emotion: str,
+        hour: int,
+        is_sleep: bool = False,
+        plugin_deltas: dict[str, int] | None = None,
+        ambient_data: dict[str, Any] | None = None,
+        source: str = "",
+        now_utc: datetime | None = None,
+    ) -> dict[str, int]:
+        """Update ByteSloth's living vitals on EVERY action (online, offline, sleep, or plugin push)."""
+        now = now_utc or datetime.now(timezone.utc)
+        today_iso = now.date().isoformat()
+        combined: dict[str, int] = {}
+
+        def _add(k: str, v: int) -> None:
+            ck = self._canonical_stat_key(k)
+            combined[ck] = combined.get(ck, 0) + int(v)
+
+        # 1. Gentle once-per-day baseline drift (sedentary fitness decay, social drift, custom stat decay)
+        if self.identity.last_daily_decay_date and self.identity.last_daily_decay_date != today_iso:
+            _add("fitness", -3)
+            _add("social", -2)
+            for ckey, cs in self.identity.custom_stats.items():
+                if cs.decay_per_day:
+                    _add(ckey, cs.decay_per_day)
+        self.identity.last_daily_decay_date = today_iso
+
+        # 2. Circadian / sleep baseline physics
+        if is_sleep or emotion == "sleep":
+            _add("restfulness", 10)
+            _add("stress", -8)
+            _add("satiety", -2)
+            _add("caffeine_need", -4)
+            if self.identity.restfulness >= 85:
+                _add("discipline", 1)
+        else:
+            _add("restfulness", -2)
+            _add("satiety", -2)
+            if 8 <= hour <= 11 or 13 <= hour <= 15:
+                _add("caffeine_need", 2)
+            elif hour >= 22 or hour < 5:
+                _add("restfulness", -2)
+
+        # 3. Action-specific deltas: explicit plugin declaration OR automatic emotion/tag physics
+        if plugin_deltas:
+            for k, v in plugin_deltas.items():
+                try:
+                    _add(k, int(v))
+                except (TypeError, ValueError):
+                    continue
+        else:
+            inferred = self.infer_emotion_stat_deltas(
+                plugin_id, emotion, is_sleep=is_sleep, ambient_data=ambient_data
+            )
+            for k, v in inferred.items():
+                _add(k, v)
+
+        # 4. Realistic cross-vital couplings (exhaustion/stress/hunger affect focus & mood)
+        if not is_sleep:
+            if self.identity.restfulness <= 20:
+                _add("focus", -2)
+                _add("morale", -1)
+            if self.identity.stress >= 75:
+                _add("focus", -2)
+                _add("morale", -1)
+            if self.identity.satiety <= 20:
+                _add("morale", -1)
+
+        applied = self._apply_delta_map(combined)
+        self.identity.last_stat_deltas = applied
+        self.identity.last_stat_source = sanitize_caption(
+            source or f"{plugin_id}/{emotion}", max_length=64
+        )
+        self._save_identity()
+        return applied
+
+    def apply_direct_deltas(
+        self,
+        deltas: dict[str, int],
+        *,
+        source: str = "plugin_action",
+    ) -> dict[str, int]:
+        """Directly apply bounded stat deltas from an interactive plugin event (e.g. Direct Chat)."""
+        applied = self._apply_delta_map(deltas or {})
+        if applied:
+            self.identity.last_stat_deltas = applied
+            self.identity.last_stat_source = sanitize_caption(source, max_length=64)
+            self._save_identity()
+        return applied
+
     def format_soul_context_for_prompt(self, memory_limit: int = 8) -> dict[str, Any]:
-        """Compact soul snapshot injected into every Brain prompt so personality stays consistent."""
+        """Compact soul snapshot injected into every Brain prompt so personality & vitals stay consistent."""
         self.sync_days_alive()
         recent_mems = [f"[{m.category}] {m.text}" for m in self.memories[:memory_limit]]
-        return {
+        payload: dict[str, Any] = {
             "days_alive": self.identity.days_alive,
             "total_thoughts": self.identity.total_thoughts,
+            "vitals": self.get_vitals_snapshot(),
             "traits": {
                 "sarcasm": self.identity.sarcasm,
                 "curiosity": self.identity.curiosity,
+                "discipline": self.identity.discipline,
+                "coziness": self.identity.coziness,
                 "caffeine_need": self.identity.caffeine_need,
                 "morale": self.identity.morale,
                 "cabin_fever": self.identity.cabin_fever,
             },
+            "vital_cues": self.get_vital_cues(),
             "personality_voice": self.identity.personality_summary,
             "core_memories": recent_mems,
             "last_brain_imprint": (
@@ -412,6 +866,12 @@ class SoulEngine:
                 else "On-Device Autonomous Soul"
             ),
         }
+        if self.identity.custom_stats:
+            payload["custom_stats"] = {
+                k: {"label": cs.label, "kind": cs.kind, "value": cs.value}
+                for k, cs in self.identity.custom_stats.items()
+            }
+        return payload
 
     # ---- Episodic Recording & Core Memories ----
 
@@ -428,6 +888,8 @@ class SoulEngine:
         model: str = "",
         used_llm: bool = False,
         context_summary: str = "",
+        stat_deltas: dict[str, int] | None = None,
+        declared_plugin_deltas: bool = False,
         now_utc: datetime | None = None,
     ) -> EpisodicEntry:
         now = now_utc or datetime.now(timezone.utc)
@@ -448,6 +910,9 @@ class SoulEngine:
             cabin_fever=self.identity.cabin_fever,
             offline_minutes=self.identity.offline_minutes,
             context_summary=sanitize_caption(context_summary, max_length=180),
+            stat_deltas=dict(stat_deltas or {}),
+            vitals_snapshot=self.get_vitals_snapshot(),
+            declared_plugin_deltas=bool(declared_plugin_deltas),
         )
         self._episodic.insert(0, entry)
         self._episodic = self._episodic[:MAX_EPISODIC_ENTRIES]
@@ -563,32 +1028,34 @@ class SoulEngine:
         emotion: str,
         hour: int,
         ambient_data: dict[str, Any] | None = None,
+        apply_trait_drift: bool = True,
     ) -> list[CoreMemory]:
         """Deterministic zero-LLM trait drift & milestone distillation so Soul keeps evolving offline."""
         amb = ambient_data or {}
         changed = False
         new_milestones: list[CoreMemory] = []
 
-        # Natural circadian caffeine_need curve
-        if plugin_id == "swedish_fika" or emotion in {"coffee", "fika_cozy", "fika_eating", "idle_coffee"}:
-            new_caf = clamp_trait(self.identity.caffeine_need - 8)
-            if new_caf != self.identity.caffeine_need:
-                self.identity.caffeine_need = new_caf
-                changed = True
-        elif 8 <= hour <= 11 or 13 <= hour <= 15:
-            new_caf = clamp_trait(self.identity.caffeine_need + 2)
-            if new_caf != self.identity.caffeine_need:
-                self.identity.caffeine_need = new_caf
-                changed = True
+        if apply_trait_drift:
+            # Natural circadian caffeine_need curve
+            if plugin_id == "swedish_fika" or emotion in {"coffee", "fika_cozy", "fika_eating", "idle_coffee"}:
+                new_caf = clamp_trait(self.identity.caffeine_need - 8)
+                if new_caf != self.identity.caffeine_need:
+                    self.identity.caffeine_need = new_caf
+                    changed = True
+            elif 8 <= hour <= 11 or 13 <= hour <= 15:
+                new_caf = clamp_trait(self.identity.caffeine_need + 2)
+                if new_caf != self.identity.caffeine_need:
+                    self.identity.caffeine_need = new_caf
+                    changed = True
 
-        # Cozy/fun local plugins lift morale & curiosity even without cloud LLM
-        if plugin_id in COZY_MORALE_PLUGINS:
-            new_morale = clamp_trait(self.identity.morale + 3)
-            new_curiosity = clamp_trait(self.identity.curiosity + 1)
-            if new_morale != self.identity.morale or new_curiosity != self.identity.curiosity:
-                self.identity.morale = new_morale
-                self.identity.curiosity = new_curiosity
-                changed = True
+            # Cozy/fun local plugins lift morale & curiosity even without cloud LLM
+            if plugin_id in COZY_MORALE_PLUGINS:
+                new_morale = clamp_trait(self.identity.morale + 3)
+                new_curiosity = clamp_trait(self.identity.curiosity + 1)
+                if new_morale != self.identity.morale or new_curiosity != self.identity.curiosity:
+                    self.identity.morale = new_morale
+                    self.identity.curiosity = new_curiosity
+                    changed = True
 
         # Automatic zero-LLM milestones
         days = self.sync_days_alive()
@@ -781,10 +1248,15 @@ class SoulEngine:
         amb = ambient_data or {}
         candidates: list[str] = []
 
-        if self.identity.cabin_fever >= 40 or self.identity.morale <= 40:
+        if self.identity.cabin_fever >= 40 or self.identity.morale <= 40 or self.identity.restfulness <= 25:
             candidates.extend(["bored", "facepalm", "shocked"])
-        if self.identity.caffeine_need >= 70 or 7 <= hour <= 10:
+        if self.identity.stress >= 70:
+            candidates.insert(0, "shocked")
+            candidates.append("facepalm")
+        if self.identity.caffeine_need >= 70 or self.identity.satiety <= 25 or 7 <= hour <= 10:
             candidates.extend(["coffee", "bored", "coding"])
+        if self.identity.focus >= 80 and 9 <= hour <= 17:
+            candidates.insert(0, "coding")
         if 10 <= hour <= 16:
             candidates.extend(["coding", "idea", "smug", "thumbs_up"])
         elif 17 <= hour <= 21:
@@ -875,6 +1347,18 @@ class SoulEngine:
         if self.identity.caffeine_need >= 70:
             candidates.append(
                 f"Caffeine need at {self.identity.caffeine_need}%. Local brain requests fika."
+            )
+        if self.identity.restfulness <= 25:
+            candidates.append(
+                f"Energy at {self.identity.restfulness}%. Running on fumes and sloth grit."
+            )
+        if self.identity.fitness >= 80:
+            candidates.append(
+                f"Physical shape at {self.identity.fitness}%. Peak cyber-sloth cardio."
+            )
+        if self.identity.stress >= 70:
+            candidates.append(
+                f"Stress load at {self.identity.stress}%. Need fika and a quiet terminal."
             )
 
         # Surface distilled core memories naturally
@@ -1099,6 +1583,8 @@ class SoulEngine:
         self.identity.curiosity = clamp_trait(self.identity.curiosity + out.curiosity_delta)
         self.identity.caffeine_need = clamp_trait(self.identity.caffeine_need + out.caffeine_need_delta)
         self.identity.morale = clamp_trait(self.identity.morale + out.morale_delta)
+        self.identity.discipline = clamp_trait(self.identity.discipline + out.discipline_delta)
+        self.identity.coziness = clamp_trait(self.identity.coziness + out.coziness_delta)
         if out.personality_summary.strip():
             self.identity.personality_summary = sanitize_caption(
                 out.personality_summary, max_length=160
@@ -1129,6 +1615,8 @@ class SoulEngine:
         deck_counts = {k: len(v) for k, v in self.deck.captions.items()}
         return {
             "identity": self.identity.model_dump(),
+            "stat_schema": self.get_stat_schema(),
+            "vital_cues": self.get_vital_cues(),
             "cabin_fever_stage": self.cabin_fever_stage(),
             "reflection_interval": REFLECTION_CYCLE_INTERVAL,
             "reconnection_threshold_minutes": RECONNECTION_THRESHOLD_MINUTES,

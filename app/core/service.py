@@ -85,6 +85,7 @@ class ByteSlothService:
                 lp.manifest.id for lp in self.plugin_manager.list_plugins() if lp.enabled
             ],
             sprite_registry=self.plugin_manager.sprite_registry,
+            apply_stat_deltas=self.soul.apply_direct_deltas,
         )
         self._attach_plugin_runtimes()
 
@@ -859,6 +860,22 @@ class ByteSlothService:
             except Exception as exc:
                 logger.debug("Snapshot capture skipped: %s", exc)
 
+        # Apply living vital/trait effects for EVERY action (online, offline, sleep, or plugin push)
+        declared_deltas = dict(resolved.active_context.stat_deltas or {})
+        applied_deltas: dict[str, int] = {}
+        try:
+            applied_deltas = self.soul.apply_action_effects(
+                plugin_id=frame_state.plugin_id,
+                emotion=frame_state.emotion,
+                hour=resolved.hour,
+                is_sleep=frame_state.is_sleep,
+                plugin_deltas=declared_deltas or None,
+                ambient_data=resolved.ambient_data,
+                source=f"{frame_state.plugin_id}/{frame_state.emotion}",
+            )
+        except Exception as exc:
+            logger.debug("Soul action stat update skipped: %s", exc)
+
         # Record thought in Living Soul episodic log (`./data/soul/episodic_log.jsonl`)
         try:
             self.soul.record_thought(
@@ -872,6 +889,8 @@ class ByteSlothService:
                 model=model,
                 used_llm=used_llm,
                 context_summary=context_summary,
+                stat_deltas=applied_deltas,
+                declared_plugin_deltas=bool(declared_deltas),
             )
         except Exception as exc:
             logger.debug("Soul episodic recording skipped: %s", exc)
@@ -899,6 +918,8 @@ class ByteSlothService:
             "animation": self.get_animation_status(),
             "active_brain": self.model_router.get_active_brain_info(),
             "history_entry": entry.model_dump(by_alias=True),
+            "stat_deltas": applied_deltas,
+            "vitals": self.soul.get_vitals_snapshot(),
         }
 
     async def refresh(self, source: str = "manual_refresh", force_full: bool = False) -> dict[str, Any]:
@@ -957,6 +978,7 @@ class ByteSlothService:
                     emotion=result.frame_state.emotion,
                     hour=resolved.hour,
                     ambient_data=resolved.ambient_data,
+                    apply_trait_drift=False,
                 )
                 resolved, result = self._apply_cabin_fever_to_offline_result(
                     resolved, result, recent_captions
@@ -1612,6 +1634,8 @@ class ByteSlothService:
                 "last_event": last_event,
                 "display_text_on_screen": display_text,
                 "recent_plugins_active": recent_plugins,
+                "vitals": self.soul.get_vitals_snapshot(),
+                "vital_cues": self.soul.get_vital_cues(),
                 "system_state": {
                     "llm_host_online": bool(llm_online),
                     "network_mode": network_mode,
@@ -1635,6 +1659,7 @@ class ByteSlothService:
         provider_name: str = "On-Device Autonomous Soul",
         memory_note: str = "",
         event_signature: str = "",
+        stat_deltas: dict[str, int] | None = None,
         force_full: bool = False,
     ) -> dict[str, Any]:
         """Generic hook allowing any plugin to push an immediate frame onto the 250x122 e-ink screen."""
@@ -1676,6 +1701,7 @@ class ByteSlothService:
                         triggers_costume=True,
                         event_signature=event_signature or f"{plugin_id}:push:{safe_emotion}",
                         autonomous=True,
+                        stat_deltas=dict(stat_deltas or {}),
                     ),
                 }
             )

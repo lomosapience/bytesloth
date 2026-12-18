@@ -89,6 +89,7 @@ class Plugin(BasePlugin):
                 event_signature=f"homelab:down:{len(failures)}:{emotion}",
                 live_poll_seconds=45,
                 info_line=f"OPS DOWN {len(failures)}/{len(targets)}",
+                stat_deltas={"stress": 12, "morale": -6, "focus": 4, "restfulness": -4},
             )
 
         # Transition from outage -> resolved victory state!
@@ -109,6 +110,7 @@ class Plugin(BasePlugin):
                 event_signature="homelab:resolved",
                 live_poll_seconds=60,
                 info_line=f"OPS OK: {len(targets)}/{len(targets)} UP",
+                stat_deltas={"stress": -10, "morale": 8, "discipline": 1},
             )
 
         show_healthy = bool(settings.get("show_monitoring_costume", False))
@@ -140,6 +142,7 @@ class Plugin(BasePlugin):
                         "AdGuard DNS just blinked! Grabbing hard hat and SSH keys.",
                         "Homelab HTTP 503! Cancelling chill mode immediately.",
                     ],
+                    stat_deltas={"stress": 12, "morale": -6, "focus": 4, "restfulness": -4},
                 ),
             ),
             Scenario(
