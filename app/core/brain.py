@@ -14,6 +14,7 @@ from app.core.model_router import ModelRouter
 from app.core.persistence import append_jsonl_line, atomic_write_text
 from app.core.plugin_manager import LoadedPlugin, ResolvedContext
 from app.core.soul import SoulEngine
+from app.core.sprite_registry import SpriteRegistry
 from app.models import (
     ActiveFrameState,
     BehaviorSnapshot,
@@ -32,7 +33,7 @@ Strict Rules:
 1. Language: strictly English only.
 2. Caption: strictly <= 70 plain printable ASCII characters (NO emojis, NO Unicode symbols, NO hashtags).
 3. Personality: dry developer humor, cozy desk-companion energy, gentle sarcasm about coffee, bugs, meetings, Stockholm weather, football nerves, biathlon shooting, and life. Let your evolving Soul traits (sarcasm, curiosity, caffeine_need, morale, cabin_fever) and Core Memories subtly color your voice.
-4. Choose `emotion` strictly from the Active Plugin's valid sprite keys listed in the prompt. Vary emotions naturally when appropriate rather than repeating the exact same mood unnecessarily.
+4. Choose `emotion` strictly from the Active Plugin's valid sprite keys listed in the prompt — OR, when an Optional Shared Sprite Pool is included below, you may optionally choose a qualified `plugin:sprite_id` key from the shared pool when a memory, vibe, or remark fits it. Vary emotions naturally rather than repeating the exact same mood unnecessarily.
 5. NEVER repeat or closely paraphrase any recent caption in the Behavior Log.
 6. Provide a concise factual `reason` (1 sentence) explaining WHY you chose this emotion and caption based on the trigger, live context, and previous state.
 7. Optionally include a short `memory_note` (<= 140 plain ASCII chars, or empty string) if something worth remembering happened (e.g. weather pattern, match result, coding streak, holiday, or personal milestone).
@@ -153,16 +154,86 @@ JsonHistoryStore = BehaviorLogStore
 class SlothBrain:
     """Priority-routed AI Brain with Living Soul context and seamless On-Device Autonomous Soul fallback."""
 
+    _SHARED_POOL_EXCLUDED_NAMESPACES: frozenset[str] = frozenset(
+        {"system_vitals", "perimeter_defender"}
+    )
+    _SHARED_POOL_LIMITS: dict[str, int] = {
+        "eco": 12,
+        "balanced": 24,
+        "turbo": 48,
+    }
+
     def __init__(
         self,
         settings: Settings,
         *,
         model_router: ModelRouter | None = None,
         soul: SoulEngine | None = None,
+        sprite_registry: SpriteRegistry | None = None,
     ) -> None:
         self.settings = settings
         self.router = model_router or ModelRouter(settings)
         self.soul = soul or SoulEngine(settings.data_path / "soul")
+        self.sprite_registry = sprite_registry
+
+    def _format_shared_sprite_pool(
+        self,
+        *,
+        active_plugin_id: str,
+        power_level: str,
+        details: str,
+        is_sleep: bool,
+    ) -> str:
+        """Build a compact, token-budgeted shared sprite pool list for ambient/idle LLM creativity."""
+        if (
+            self.sprite_registry is None
+            or is_sleep
+            or active_plugin_id != "core_hoodie"
+            or "must choose emotion=" in (details or "").lower()
+        ):
+            return ""
+
+        limit = self._SHARED_POOL_LIMITS.get(power_level, 12)
+        by_ns: dict[str, list[Any]] = {}
+        for entry in self.sprite_registry.list_sprites():
+            if entry.namespace == active_plugin_id:
+                continue
+            if entry.namespace in self._SHARED_POOL_EXCLUDED_NAMESPACES:
+                continue
+            if entry.sprite_id == "sleep":
+                continue
+            by_ns.setdefault(entry.namespace, []).append(entry)
+
+        if not by_ns:
+            return ""
+
+        # Round-robin across namespaces so even `eco` (12 items) sees diverse outfits from all plugins
+        selected: list[Any] = []
+        ns_keys = sorted(by_ns.keys())
+        idx = 0
+        while len(selected) < limit:
+            added_any = False
+            for ns in ns_keys:
+                bucket = by_ns[ns]
+                if idx < len(bucket):
+                    selected.append(bucket[idx])
+                    added_any = True
+                    if len(selected) >= limit:
+                        break
+            if not added_any:
+                break
+            idx += 1
+
+        lines: list[str] = []
+        for e in selected:
+            moods_str = ",".join(e.moods[:3])
+            desc = (e.description or moods_str or e.sprite_id)[:70]
+            lines.append(f"  - `{e.qualified_id}`: {desc}")
+        return (
+            "\nOptional Shared Sprite Pool (you may pick any `plugin:sprite_id` below if it fits the mood/memory):\n"
+            + "\n".join(lines)
+            + "\n"
+        )
 
     @staticmethod
     def summarize_context(resolved: ResolvedContext) -> str:
@@ -215,6 +286,12 @@ class SlothBrain:
         power = self.router.get_active_brain_power()
         soul_obj = self.soul.format_soul_context_for_prompt(memory_limit=power.memory_limit)
         directive_block = f"\nSpecial Directive: {extra_directive}\n" if extra_directive else ""
+        shared_pool_block = self._format_shared_sprite_pool(
+            active_plugin_id=active_lp.manifest.id,
+            power_level=power.level,
+            details=resolved.active_context.details,
+            is_sleep=resolved.is_sleep_time,
+        )
 
         return (
             f"Persona Hint: {active_lp.manifest.persona_hint.strip() or 'Cozy cyber-sloth hacker.'}\n"
@@ -223,7 +300,8 @@ class SlothBrain:
             f"Current Live Context:\n{json.dumps(context_obj, ensure_ascii=True, indent=2)}\n"
             f"{directive_block}\n"
             f"Recent Behavior Log (chronological, DO NOT repeat captions):\n{recent_log_json}\n\n"
-            f"Valid `emotion` keys for `{active_lp.manifest.id}`:\n{sprites_block}\n\n"
+            f"Valid `emotion` keys for `{active_lp.manifest.id}`:\n{sprites_block}\n"
+            f"{shared_pool_block}\n"
             f"Return JSON matching BrainOutput (`emotion`, `caption` <= 70 ASCII chars, `memory_note`, `reason`)."
         )
 
@@ -417,10 +495,40 @@ class SlothBrain:
         if res is not None:
             parsed: BrainOutput = res.parsed
             valid_emotions = list(active_lp.manifest.sprites.keys())
+            is_role_locked = (
+                is_autonomous
+                or active_lp.manifest.id in self._SHARED_POOL_EXCLUDED_NAMESPACES
+                or "must choose emotion=" in (resolved.active_context.details or "").lower()
+            )
+            shared_match = (
+                self.sprite_registry.get_qualified(parsed.emotion)
+                if (self.sprite_registry is not None and not is_role_locked)
+                else None
+            )
+            if (
+                shared_match is not None
+                and shared_match.namespace in self._SHARED_POOL_EXCLUDED_NAMESPACES
+            ):
+                shared_match = None
+
+            forced_shared = (
+                self.sprite_registry.get_qualified(forced_emotion)
+                if (forced_emotion and self.sprite_registry is not None)
+                else None
+            )
+
             if forced_emotion and forced_emotion in valid_emotions:
                 emotion = forced_emotion
+            elif forced_shared is not None:
+                emotion = forced_shared.qualified_id
             elif parsed.emotion in valid_emotions:
                 emotion = parsed.emotion
+            elif shared_match is not None:
+                emotion = (
+                    shared_match.sprite_id
+                    if shared_match.namespace == active_lp.manifest.id
+                    else shared_match.qualified_id
+                )
             elif resolved.active_context.preferred_emotion in valid_emotions:
                 emotion = str(resolved.active_context.preferred_emotion)
             else:
