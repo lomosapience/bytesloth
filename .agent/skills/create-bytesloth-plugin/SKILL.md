@@ -85,34 +85,45 @@ class Plugin(BasePlugin):
 - Keep `fetch_context()` async, non-blocking, and fault-tolerant (strict HTTP timeouts <= 8s; catch network errors gracefully so a single broken API never crashes the app).
 - If a plugin provides ambient context even when not wearing its costume (e.g., Stockholm temperature from Open-Meteo), set `ambient_data` on `PluginContext` and `triggers_costume=False` when normal, or `triggers_costume=True` when extreme weather activates its outfit.
 - Keep all generated labels, badges (`<= 12` uppercase ASCII chars), and fallback captions strictly in **English** and **plain ASCII**.
+- **Living Vitals (`stat_deltas`):** Populate `stat_deltas={...}` on `PluginContext` whenever an action/event should shape ByteSloth's living vitals (bounded per-cycle deltas, typically `-15..+15`). Built-in keys:
+  - **Live Vitals** *(higher = better)*: `restfulness`, `morale` (alias `mood`), `fitness`, `focus`, `social`, `satiety`
+  - **Pressure Gauges** *(lower = calmer)*: `stress`, `caffeine_need`, `cabin_fever`
+  - **Slow Personality DNA**: `sarcasm`, `curiosity`, `discipline`, `coziness` (keep to `-1..+2` per event), plus any AI-evolved `custom_stats` keys.
+  - For interactive async actions (e.g. chat messages or user button clicks), safely call `apply_fn = getattr(self.runtime, "apply_stat_deltas", None)` if present (`apply_fn(deltas, source=...)`) so plugins remain 100% backward-compatible with older core versions.
+- **Generic `PluginRuntime` hooks:** Interactive or background-polling plugins can use `self.runtime` (injected via `attach_runtime()`) for `data_dir`, `model_router`, `soul`, `sprite_registry`, `capture_state_snapshot()`, `push_frame()`, `get_enabled_plugin_ids()`, and `apply_stat_deltas()`, plus lifecycle hooks `on_start()`, `on_stop()`, `on_settings_updated()`, `handle_async_action()`, and `get_evolution_signals()`.
 
-## 3. Multi-Frame Animated Sprites (`sprites/<emotion>/frame_*.png`)
+## 3. Multi-Frame Animated Sprites (`sprites/<emotion>/frame_*.png`) & Shared `SpriteRegistry`
 - If raw animation sheets are provided, run `scripts/slice_sprites.py --emotion <name> --frames` targeting `plugins/<plugin_id>/sprites/`.
-- If single-pose sheets are provided, slice them with `--names ...` and run `scripts/generate_anim_frames.py` to generate crisp 3-frame 1-bit animations (`frame_0.png`, `frame_1.png`, `frame_2.png`) and preview GIFs in `./data/anim_previews/`.
-- If no raw artwork exists yet, `ensure_plugin_sprites()` automatically generates **3 animated 1-bit `88x96` placeholder frames** (`sprites/<emotion>/frame_0..2.png`) with subtle idle bobbing and blinking visor LEDs so the plugin animates immediately upon install.
+- If single-pose sheets are provided, slice them with `--names ...` and run `scripts/generate_anim_frames.py` to generate crisp **4-frame** 1-bit `100x102` animations (`frame_0.png` .. `frame_3.png`) and preview GIFs in `./data/anim_previews/`.
+- If no raw artwork exists yet, `ensure_plugin_sprites()` automatically generates 4 animated 1-bit `100x102` placeholder frames (`sprites/<emotion>/frame_0..3.png`) so the plugin animates immediately upon install.
 - Single-file `sprites/<emotion>.png` remains backwards-compatible.
+- **Shared Sprite Pool (`SpriteRegistry`):** All plugin sprites are automatically indexed into core's shared pool under `<plugin_id>:<emotion>` (and ranked by relevance for `SlothBrain` and `direct_chat`). Optionally add `sprites/sprites.yaml` (or `sprites.json`) declaring `moods: [...]` and `tags: [...]` per sprite to improve cross-plugin discovery without touching core.
 
 ## 4. Publishing to the GitHub Plugins Registry (`lomosapience/bytesloth-plugins`)
 
 ByteSloth v2.0+ fetches live plugins and updates from:
 `https://raw.githubusercontent.com/lomosapience/bytesloth-plugins/main/registry.json`
 
-To publish a new community/optional plugin or ship a version bump:
-1. Open the sibling repository `/Users/lomosapience/Projects/bytesloth-plugins` (`lomosapience/bytesloth-plugins`).
-2. Add or update `plugins/<plugin_id>/` (`plugin.yaml`, `provider.py`, and 4-frame `100x102` 1-bit `sprites/`).
+Both `lomosapience/bytesloth` and `lomosapience/bytesloth-plugins` protect `main` (direct pushes are blocked). To publish a new plugin or ship a version bump:
+1. Open the sibling repository `/Users/lomosapience/Projects/bytesloth-plugins` (`lomosapience/bytesloth-plugins`) on an up-to-date `main` and create a feature branch:
+   ```bash
+   git checkout -b feat/<plugin_id>-v1-1-0
+   ```
+2. Add or update `plugins/<plugin_id>/` (`plugin.yaml`, `provider.py`, optional `ui/`, and 4-frame `100x102` 1-bit `sprites/`).
 3. Set/bump SemVer `version` (e.g. `"1.0.0"` -> `"1.1.0"`), set `min_core_version: "2.0.0"`, and update `changelog` in `plugin.yaml`.
-4. Validate & package locally (optional pre-check):
+4. Run tests and rebuild deterministic `.zip` archives + `registry.json`:
    ```bash
-   python scripts/build_registry.py
+   PYTHONPATH=/Users/lomosapience/Projects/sloth /Users/lomosapience/Projects/sloth/.venv/bin/pytest tests
+   /Users/lomosapience/Projects/sloth/.venv/bin/python scripts/build_registry.py
    ```
-5. Commit and push to `main`:
+5. Commit (`plugins/`, `dist/`, `registry.json`, `tests/` — never stage local untracked `.github/workflows/`), push the feature branch, and open a Pull Request:
    ```bash
-   git add plugins/<plugin_id>
+   git add plugins/ dist/ registry.json tests/
    git commit -m "feat(plugins): release <plugin_id> v1.1.0"
-   git push origin main
+   git push -u origin feat/<plugin_id>-v1-1-0
+   gh pr create --fill
    ```
-6. GitHub Actions (`.github/workflows/build-registry.yml`) automatically validates every manifest & 1-bit sprite, builds `dist/<plugin_id>-<version>.zip` + `sha256`, regenerates `registry.json`, and commits them back to `main` with `[skip ci]`.
-7. In the ByteSloth Web Admin UI, open **Plugin Hub** -> click **Check for Updates** -> click **Install** or **Update** (downloads over HTTPS, verifies `sha256`, and hot-reloads without restarting the container).
+6. Once merged to `main`, open **Plugin Hub** in the ByteSloth Web Admin UI -> click **Check for Updates** -> click **Update All** (or install/update individual plugins). Core downloads over HTTPS, verifies SHA-256, and hot-reloads without restarting the container.
 
 For offline/air-gapped local testing, you can still drop `.zip` archives into `./hub_registry/` or upload a `.zip` directly via the Plugin Hub UI.
 
@@ -169,6 +180,16 @@ Whenever creating, testing, or installing a ByteSloth plugin reveals a new data-
   1. Put a concise 3–5 line Markdown `setup_guide:` in `plugin.yaml` (rendered safely with copyable code blocks in the Admin UI; reserve long architecture docs for `README.md`).
   2. For standard two-column lists, declare `ui_panel: {type: two_column_tracker, tab_label, left_title, right_title, ...}` in `plugin.yaml` and implement `get_ui_state(now, settings)` + `handle_action(action, payload, now, settings)` on `BasePlugin`.
   3. For plugins needing custom HTML/CSS/JS widgets (time pickers, custom grids, charts) that evolve independently of core Docker rebuilds, declare `ui_panel: {type: custom_page, tab_label, entry: ui/index.html}` and place assets inside `./plugins/<plugin_id>/ui/`. Core serves them strictly jailed at `GET /api/plugins/{id}/ui/{asset_path}` (`Cache-Control: no-store`), embeds them in a sandboxed iframe (`sandbox="allow-scripts allow-forms"`), and scopes a `window.postMessage` bridge (`bytesloth:getView`, `bytesloth:action`, `bytesloth:resize`, `bytesloth:toast`) strictly to that plugin's own API.
+
+### 8. Self-Contained Multi-Module Plugins (`importlib` + Pydantic v2) & `postMessage` Shape (`direct_chat`)
+- **Symptom:** Registry plugins split across sibling files (e.g. `chat_service.py`, `channels.py`) failed with `ImportError` on relative imports or `PydanticUserError` on `exec_module()`, and custom iframe buttons failed with `"Missing action name"` when `action` was nested inside `payload`.
+- **Root Cause:** `PluginManager` loads `provider.py` directly via `spec_from_file_location("bytesloth_plugin_<id>", ...)` outside a normal package, and `app/web/app.js` reads top-level `msg.action` / `msg.payload` / `msg.message`.
+- **Updated Standard Rule:** Load sibling modules relative to `Path(__file__).resolve().parent` using `importlib.util.spec_from_file_location` and ALWAYS register `sys.modules[mod_name] = mod` **before** calling `spec.loader.exec_module(mod)`. In custom `ui/index.html` pages, post top-level `{ type: "bytesloth:action", reqId, action, payload }` and `{ type: "bytesloth:toast", message }`.
+
+### 9. Living Vitals (`stat_deltas`) & Evolution Telemetry Feedback
+- **Symptom:** Active plugins fired repeatedly without affecting ByteSloth's `restfulness`, `fitness`, `morale`, `focus`, `social`, `satiety`, or `stress`, leaving Evolution's `vitals_telemetry` flagging `unmapped_active_plugins`.
+- **Root Cause:** Core's emotion fallback can only guess generic effects from sprite names; domain-specific outcomes (e.g. match win vs. loss, outage vs. resolved, workout vs. yoga) live inside each plugin.
+- **Updated Standard Rule:** Declare tailored `stat_deltas` on every active `PluginContext` returned by a plugin (Pydantic v2's default `extra="ignore"` keeps it 100% compatible with older core versions), and for async interactive events call `getattr(self.runtime, "apply_stat_deltas", None)` safely when present. Keep per-action deltas grounded (`-15..+15` for vitals, `-1..+2` for slow traits) so ByteSloth's vitals stay responsive and feed clean telemetry into `vitals_evolution`.
 
 
 

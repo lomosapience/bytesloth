@@ -68,6 +68,7 @@
   const remoteRegistryList = document.getElementById("remote-registry-list");
   const registryMetaStrip = document.getElementById("registry-meta-strip");
   const registryStatusTag = document.getElementById("registry-status-tag");
+  const btnUpdateAllPlugins = document.getElementById("btn-update-all-plugins");
   const btnCheckRegistry = document.getElementById("btn-check-registry");
 
   // Generic Dynamic Plugin Panels DOM
@@ -1069,6 +1070,20 @@
     const primaryUrl = sources[0]?.url || "Not configured";
     const plugins = reg.plugins || [];
     const updatesCount = reg.updates_available ?? 0;
+    const compatibleUpdatesCount = plugins.filter((p) => p.update_available && p.compatible).length;
+
+    if (btnUpdateAllPlugins) {
+      if (compatibleUpdatesCount > 0) {
+        btnUpdateAllPlugins.style.display = "";
+        btnUpdateAllPlugins.dataset.count = String(compatibleUpdatesCount);
+        if (!btnUpdateAllPlugins.classList.contains("btn-loading")) {
+          btnUpdateAllPlugins.textContent = `Update All (${compatibleUpdatesCount})`;
+        }
+      } else {
+        btnUpdateAllPlugins.style.display = "none";
+        btnUpdateAllPlugins.dataset.count = "0";
+      }
+    }
 
     if (registryStatusTag) {
       if (reg.last_error) {
@@ -2419,6 +2434,39 @@
         setBusy(false);
       }
     });
+
+    if (btnUpdateAllPlugins) {
+      btnUpdateAllPlugins.addEventListener("click", async () => {
+        const count = Number(btnUpdateAllPlugins.dataset.count || 0);
+        const origLabel = btnUpdateAllPlugins.textContent.trim();
+        btnUpdateAllPlugins.classList.add("btn-loading");
+        btnUpdateAllPlugins.textContent = count > 0 ? `Updating (${count})...` : "Updating...";
+        btnUpdateAllPlugins.disabled = true;
+        setBusy(true);
+        try {
+          const res = await apiJson("/api/registry/update-all", { method: "POST" });
+          await loadAll();
+          if (res.registry) renderRemoteRegistry(res.registry);
+          const okN = res.updated_count ?? 0;
+          const failN = res.failed_count ?? 0;
+          if (okN === 0 && failN === 0) {
+            showToast("All installed plugins are already up to date.");
+          } else if (failN > 0) {
+            const failIds = (res.failed || []).map((f) => f.id).join(", ");
+            showToast(`Updated ${okN} plugin(s); ${failN} failed (${failIds}).`);
+          } else {
+            showToast(`Updated all ${okN} plugin(s) & hot-reloaded!`);
+          }
+        } catch (err) {
+          showToast(`Update all failed: ${err.message}`);
+        } finally {
+          btnUpdateAllPlugins.classList.remove("btn-loading");
+          btnUpdateAllPlugins.textContent = origLabel;
+          btnUpdateAllPlugins.disabled = false;
+          setBusy(false);
+        }
+      });
+    }
   }
 
   btnGenerateProposal.addEventListener("click", () => {

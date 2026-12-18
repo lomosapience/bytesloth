@@ -230,3 +230,121 @@ def test_calendar_events_timed_appointment_and_sprite_proposal(tmp_path: Path) -
             json={"date": "2027-01-17", "time": "99:99", "description": "Bad time"},
         )
         assert r_bad.status_code == 400
+
+
+def test_registry_update_all_plugins_endpoint(tmp_path: Path) -> None:
+    plugins_dir = tmp_path / "plugins"
+    shutil.copytree(PROJECT_ROOT / "plugins", plugins_dir)
+    data_dir = tmp_path / "data"
+
+    # Pre-install two plugins at v1.0.0 (one will update cleanly, one has tampered sha to test partial failure)
+    # and one plugin already up to date at v1.2.0; plus one NOT installed (must NOT be auto-installed).
+    for pid, ver in (("alpha_plug", "1.0.0"), ("beta_plug", "1.0.0"), ("uptodate_plug", "1.2.0")):
+        pdir = plugins_dir / pid
+        pdir.mkdir()
+        (pdir / "plugin.yaml").write_text(
+            f"id: {pid}\nname: {pid}\nversion: '{ver}'\npriority: 50\nsprites:\n  healthy: Ok\n",
+            encoding="utf-8",
+        )
+        (pdir / "provider.py").write_text(
+            "from app.core.plugin_base import BasePlugin\n"
+            "class Plugin(BasePlugin):\n"
+            "    async def fetch_context(self, now, settings):\n"
+            "        return None\n",
+            encoding="utf-8",
+        )
+
+    alpha_zip = _make_sample_plugin_zip("alpha_plug", "Alpha Plugin", "1.1.0")
+    alpha_sha = hashlib.sha256(alpha_zip).hexdigest()
+    registry_url = "https://raw.githubusercontent.com/lomosapience/bytesloth-plugins/main/registry.json"
+    alpha_url = "https://raw.githubusercontent.com/lomosapience/bytesloth-plugins/main/dist/alpha_plug-1.1.0.zip"
+    beta_url = "https://raw.githubusercontent.com/lomosapience/bytesloth-plugins/main/dist/beta_plug-1.1.0.zip"
+    uninstalled_url = "https://raw.githubusercontent.com/lomosapience/bytesloth-plugins/main/dist/gamma_plug-1.0.0.zip"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == registry_url:
+            return httpx.Response(
+                200,
+                json={
+                    "schema_version": 1,
+                    "repository": "lomosapience/bytesloth-plugins",
+                    "plugins": [
+                        {
+                            "id": "alpha_plug",
+                            "name": "Alpha Plugin",
+                            "version": "1.1.0",
+                            "min_core_version": "2.0.0",
+                            "download_url": alpha_url,
+                            "sha256": alpha_sha,
+                        },
+                        {
+                            "id": "beta_plug",
+                            "name": "Beta Plugin",
+                            "version": "1.1.0",
+                            "min_core_version": "2.0.0",
+                            "download_url": beta_url,
+                            "sha256": "f" * 64,  # intentional sha mismatch
+                        },
+                        {
+                            "id": "uptodate_plug",
+                            "name": "Up-To-Date Plugin",
+                            "version": "1.2.0",
+                            "min_core_version": "2.0.0",
+                            "download_url": "https://example.com/noop.zip",
+                            "sha256": "",
+                        },
+                        {
+                            "id": "gamma_plug",
+                            "name": "Uninstalled Plugin",
+                            "version": "1.0.0",
+                            "min_core_version": "2.0.0",
+                            "download_url": uninstalled_url,
+                            "sha256": "",
+                        },
+                    ],
+                },
+            )
+        if str(request.url) == alpha_url:
+            return httpx.Response(200, content=alpha_zip)
+        if str(request.url) == beta_url:
+            return httpx.Response(200, content=b"tampered")
+        return httpx.Response(404)
+
+    settings = Settings(
+        display_backend="mock",
+        gemini_api_key="",
+        plugins_dir=str(plugins_dir),
+        data_dir=str(data_dir),
+        hub_registry_dir=str(PROJECT_ROOT / "hub_registry"),
+        plugin_registry_url=registry_url,
+    )
+    pm = PluginManager(settings)
+    pm.update_plugin("weather_outfits", enabled=False)
+    pm.update_plugin("system_vitals", new_settings={"check_connectivity": False})
+    pm.update_plugin("swedish_fika", new_settings={"enable_winter_blues": False})
+    pm.update_plugin("jewish_holidays", new_settings={"use_live_hebcal": False})
+    pm.update_plugin("biathlon", new_settings={"use_live_ical": False})
+
+    reg_client = PluginRegistryClient(settings, pm, http_transport=httpx.MockTransport(handler))
+    service = ByteSlothService(settings, plugin_manager=pm, registry=reg_client)
+    app = create_app(settings, service=service, run_scheduler=False)
+
+    with TestClient(app) as client:
+        r_check = client.post("/api/registry/check")
+        assert r_check.status_code == 200
+        assert r_check.json()["updates_available"] == 2
+
+        r_all = client.post("/api/registry/update-all")
+        assert r_all.status_code == 200
+        body = r_all.json()
+        assert body["updated_count"] == 1
+        assert body["updated"][0]["id"] == "alpha_plug"
+        assert body["updated"][0]["from_version"] == "1.0.0"
+        assert body["updated"][0]["to_version"] == "1.1.0"
+        assert body["failed_count"] == 1
+        assert body["failed"][0]["id"] == "beta_plug"
+        # Uninstalled plugin was NOT installed; already-up-to-date was untouched
+        assert not (plugins_dir / "gamma_plug").exists()
+        assert pm.get_plugin("alpha_plug").manifest.version == "1.1.0"
+        assert pm.get_plugin("uptodate_plug").manifest.version == "1.2.0"
+        assert body["registry"]["updates_available"] == 1

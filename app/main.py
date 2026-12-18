@@ -353,6 +353,7 @@ def create_app(
         svc: ByteSlothService = app.state.service
         try:
             lp, entry = await svc.registry.install_plugin(plugin_id)
+            svc._attach_plugin_runtimes()
             svc.renderer.clear_cache()
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -371,6 +372,15 @@ def create_app(
             "registry_entry": entry.model_dump(),
             "registry": svc.registry.get_registry_payload(),
         }
+
+    @app.post("/api/registry/update-all")
+    async def update_all_remote_registry_plugins() -> dict[str, Any]:
+        svc: ByteSlothService = app.state.service
+        result = await svc.registry.update_all_plugins()
+        if result["updated_count"] > 0:
+            svc._attach_plugin_runtimes()
+            svc.renderer.clear_cache()
+        return result
 
     # ---- Character Progression & Daily Evolution Proposals (`agy` CLI) ----
 

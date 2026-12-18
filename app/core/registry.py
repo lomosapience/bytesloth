@@ -323,3 +323,42 @@ class PluginRegistryClient:
             entry.source_name,
         )
         return lp, entry
+
+    async def update_all_plugins(self) -> dict[str, Any]:
+        """Sequentially download, verify SHA-256, and hot-reload all compatible plugins with updates."""
+        if not self._cached_entries:
+            await self.check_for_updates()
+
+        candidates = [
+            item
+            for item in (self._serialize_entry(e) for e in self._cached_entries)
+            if item["update_available"] and item["compatible"]
+        ]
+
+        updated: list[dict[str, str]] = []
+        failed: list[dict[str, str]] = []
+
+        for item in candidates:
+            pid = str(item["id"])
+            from_ver = str(item.get("installed_version") or "")
+            try:
+                lp, _ = await self.install_plugin(pid)
+                updated.append(
+                    {
+                        "id": lp.manifest.id,
+                        "name": lp.manifest.name,
+                        "from_version": from_ver,
+                        "to_version": lp.manifest.version,
+                    }
+                )
+            except Exception as exc:
+                logger.warning("Bulk update failed for plugin '%s': %s", pid, exc)
+                failed.append({"id": pid, "error": f"{type(exc).__name__}: {exc}"})
+
+        return {
+            "updated": updated,
+            "failed": failed,
+            "updated_count": len(updated),
+            "failed_count": len(failed),
+            "registry": self.get_registry_payload(),
+        }
