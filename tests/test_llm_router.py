@@ -299,6 +299,80 @@ def test_cross_pool_fallback_evolution_to_smart_to_pulse(tmp_path: Path) -> None
         asyncio.run(router.generate("all gone", pool="evolution"))
 
 
+def test_pool_aware_cadence_adaptive_stretch_reflection_scaling_and_evolution_window(
+    tmp_path: Path,
+) -> None:
+    from app.core.llm_router.state import compute_reset_window  # noqa: F401
+
+    cfg = load_router_config(PROJECT_ROOT / "config" / "llm_router.yaml")
+    assert cfg.scheduler.pulse_interval_minutes == 5
+
+    adapter = _ScriptedAdapter("mock")
+    clock = _MutableClock(datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc))
+    router = LLMRouter(
+        cfg,
+        state_path=tmp_path / "state.json",
+        adapters={"gemini_free": adapter},
+        env={"GEMINI_API_KEY": "test-key"},
+        clock=clock,
+    )
+
+    # Fresh quota -> base 5-minute cadence
+    assert router.pool_quota_ratio("pulse") == 1.0
+    assert router.suggested_pulse_interval_minutes("pulse") == 5
+
+    # Burn most of pulse's daily quota (simulate by recording RPD usage) -> cadence stretches automatically
+    policy = cfg.effective_reset_policy("gemini_free")
+    for mid in cfg.pools["pulse"].models:
+        limit = cfg.models[mid].rpd
+        for _ in range(int(limit * 0.8)):
+            router.state.record_success(
+                mid, estimated_tokens=10, now_utc=clock.now, policy=policy
+            )
+    ratio = router.pool_quota_ratio("pulse")
+    assert 0.15 <= ratio <= 0.25
+    assert router.suggested_pulse_interval_minutes("pulse") == 20  # 5 min x 4
+
+    # Nearly exhausted -> capped at max_pulse_interval_minutes (30)
+    for mid in cfg.pools["pulse"].models:
+        limit = cfg.models[mid].rpd
+        for _ in range(int(limit * 0.15)):
+            router.state.record_success(
+                mid, estimated_tokens=10, now_utc=clock.now, policy=policy
+            )
+    assert router.suggested_pulse_interval_minutes("pulse") == 30
+
+    # Evolution window 00:05 PT -> 09:05 Stockholm (CET) in winter
+    assert router.local_evolution_time(ZoneInfo("Europe/Stockholm")) == (9, 5)
+
+    # ModelRouter wiring: pool cadence only active with credentials and no local OpenAI-compatible provider
+    settings = Settings(
+        data_dir=str(tmp_path / "app_data"),
+        gemini_api_key="",
+        llm_base_url="",
+        llm_model="",
+    )
+    mr = ModelRouter(settings, pool_router=router)
+    assert mr.pool_cadence_active() is True
+    assert mr.get_pool_refresh_minutes() == 30
+    # 90-minute reflection target scales cycles with cadence (5 min -> 18 cycles; never below default)
+    assert mr.get_pool_reflection_cycles(5, 6) == 18
+    assert mr.get_pool_reflection_cycles(30, 6) == 6
+    assert mr.get_pool_evolution_time(ZoneInfo("Europe/Stockholm")) == (9, 5)
+
+    # Without credentials the legacy cadence is untouched
+    no_key_router = LLMRouter(
+        cfg,
+        state_path=tmp_path / "state2.json",
+        adapters=None,
+        env={"GEMINI_API_KEY": ""},
+        clock=clock,
+    )
+    mr2 = ModelRouter(settings, pool_router=no_key_router)
+    assert mr2.pool_cadence_active() is False
+    assert mr2.get_pool_refresh_minutes() is None
+
+
 def test_mixing_two_distinct_providers_in_one_pool_and_model_router_integration(tmp_path: Path) -> None:
     """Mix a custom mock provider AND an OpenAI-compatible HTTP provider in ONE pool (zero Gemini!)."""
     http_calls: list[str] = []

@@ -213,6 +213,57 @@ class LLMRouter:
                     return True
         return False
 
+    def pool_quota_ratio(self, pool: str) -> float:
+        """Fraction (0..1) of daily RPD still available across credentialed models in `pool`."""
+        pspec = self.config.pools.get(pool)
+        if pspec is None:
+            return 0.0
+        now_utc = self._now_utc()
+        total = 0
+        remaining = 0
+        for mid in pspec.models:
+            mspec = self.config.models.get(mid)
+            if mspec is None or not self._provider_has_credentials(mspec.provider):
+                continue
+            policy = self.config.effective_reset_policy(mspec.provider)
+            total += mspec.rpd
+            remaining += self.state.remaining_rpd(
+                mid, rpd_limit=mspec.rpd, now_utc=now_utc, policy=policy
+            )
+        if total <= 0:
+            return 0.0
+        return max(0.0, min(1.0, remaining / total))
+
+    def suggested_pulse_interval_minutes(self, pool: str = "pulse") -> int:
+        """Quota-aware routine cadence: base interval, stretched as remaining daily quota shrinks."""
+        sched = self.config.scheduler
+        base = int(sched.pulse_interval_minutes)
+        if not sched.adaptive_cadence:
+            return base
+        ratio = self.pool_quota_ratio(pool)
+        if ratio >= 0.5:
+            factor = 1
+        elif ratio >= 0.25:
+            factor = 2
+        elif ratio >= 0.10:
+            factor = 4
+        else:
+            factor = 8
+        return max(1, min(int(sched.max_pulse_interval_minutes), base * factor))
+
+    def local_evolution_time(self, local_tz: Any) -> tuple[int, int]:
+        """Convert the scheduler's `evolution_window` (in scheduler tz, today) to `(hour, minute)` in `local_tz`."""
+        from zoneinfo import ZoneInfo
+
+        sched = self.config.scheduler
+        window = sched.evolution_window
+        hh, mm = (int(x) for x in window.split(":")) if ":" in window else (0, 5)
+        src_tz = ZoneInfo(sched.timezone)
+        now_src = self._now_utc().astimezone(src_tz)
+        target_src = now_src.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        target_local = target_src.astimezone(local_tz)
+        return target_local.hour, target_local.minute
+
     def _pool_chain(self, start_pool: str) -> list[str]:
         if start_pool not in self.config.pools:
             raise KeyError(f"Unknown LLM router pool: {start_pool!r}")

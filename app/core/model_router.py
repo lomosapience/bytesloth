@@ -450,6 +450,39 @@ class ModelRouter:
             return None
         return self.pool_router.get_status_payload()
 
+    # ---- Pool-driven cadence (only when no local OpenAI-compatible provider is enabled) ----
+
+    def pool_cadence_active(self) -> bool:
+        """True when the config-driven `pulse` pool (not a local LLM) is driving the brain cadence."""
+        if self.pool_router is None:
+            return False
+        if any(p.enabled and p.provider_type == "openai_compat" for p in self._providers):
+            return False
+        if "pulse" not in self.pool_router.config.pools:
+            return False
+        return self.pool_router.has_configured_credentials("pulse")
+
+    def get_pool_refresh_minutes(self) -> int | None:
+        if not self.pool_cadence_active() or self.pool_router is None:
+            return None
+        return self.pool_router.suggested_pulse_interval_minutes("pulse")
+
+    def get_pool_reflection_cycles(self, refresh_minutes: int, default_cycles: int) -> int:
+        """Keep reflection time-based (~`reflection_target_minutes`) so fast cadences don't drain `smart` quota."""
+        if not self.pool_cadence_active() or self.pool_router is None:
+            return default_cycles
+        target = int(self.pool_router.config.scheduler.reflection_target_minutes)
+        return max(int(default_cycles), int(round(target / max(1, refresh_minutes))))
+
+    def get_pool_evolution_time(self, local_tz: Any) -> tuple[int, int] | None:
+        if not self.pool_cadence_active() or self.pool_router is None:
+            return None
+        try:
+            return self.pool_router.local_evolution_time(local_tz)
+        except Exception as exc:
+            logger.debug("Pool evolution window unavailable: %s", exc)
+            return None
+
     def add_provider(self, req: ModelProviderCreateRequest) -> ModelProviderConfig:
         slug = re.sub(r"[^a-z0-9]+", "_", req.name.lower()).strip("_")[:24] or "provider"
         pid = f"{slug}_{uuid.uuid4().hex[:6]}"
