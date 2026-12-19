@@ -520,6 +520,11 @@ class SlothBrain:
         )
         summary = self.summarize_context(resolved)
 
+        target_pool = (
+            "smart"
+            if trigger in {"RECONNECTED_AFTER_ISOLATION", "manual_refresh"}
+            else "pulse"
+        )
         res = await self.router.generate_structured(
             BrainOutput,
             system_instruction=SYSTEM_INSTRUCTION,
@@ -527,6 +532,7 @@ class SlothBrain:
             temperature=0.9,
             max_output_tokens=power.brain_max_output_tokens,
             timeout_override=6.0 if is_autonomous else None,
+            pool=target_pool,
         )
 
         if res is not None:
@@ -806,6 +812,7 @@ class SlothBrain:
             user_prompt=prompt,
             temperature=0.4,
             max_output_tokens=550,
+            pool="smart",
         )
         if res is not None:
             parsed: EventMappingOutput = res.parsed

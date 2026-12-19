@@ -1,0 +1,109 @@
+# Example Multi-Provider ByteSloth LLM Router Config
+#
+# Demonstrates mixing local Ollama, Groq, OpenRouter, and Gemini inside shared pools
+# without changing a single line of Python. Copy to `config/llm_router.yaml` (or set
+# `LLM_ROUTER_CONFIG=config/llm_router.example.yaml`) and export the referenced env vars.
+
+version: 1
+
+reset_policy:
+  timezone: "UTC"
+  reset_time: "00:00"
+  buffer_minutes: 1
+
+scheduler:
+  timezone: "Europe/Stockholm"
+  evolution_window: "09:05"
+  evolution_cron: "5 9 * * *"
+  smart_interval_minutes: 15
+  pulse_interval_minutes: 2
+
+providers:
+  local_ollama:
+    type: openai_compatible
+    base_url: "http://192.168.0.50:11434/v1"
+    api_key_env: ""
+    timeout_sec: 20
+
+  groq:
+    type: openai_compatible
+    base_url: "https://api.groq.com/openai/v1"
+    api_key_env: GROQ_API_KEY
+    timeout_sec: 12
+
+  openrouter:
+    type: openai_compatible
+    base_url: "https://openrouter.ai/api/v1"
+    api_key_env: OPENROUTER_API_KEY
+    timeout_sec: 15
+    extra_headers:
+      HTTP-Referer: "https://github.com/lomosapience/bytesloth"
+      X-Title: "ByteSloth"
+
+  gemini_free:
+    type: gemini
+    api_key_env: GEMINI_API_KEY
+    timeout_sec: 15
+    reset_policy:
+      timezone: "America/Los_Angeles"
+      reset_time: "00:00"
+      buffer_minutes: 1
+
+models:
+  ollama-qwen2.5-7b:
+    provider: local_ollama
+    model_name: qwen2.5:7b
+    rpm: 60
+    tpm: 128000
+    rpd: 100000
+    supports_vision: false
+
+  groq-llama-3.3-70b:
+    provider: groq
+    model_name: llama-3.3-70b-versatile
+    rpm: 30
+    tpm: 12000
+    rpd: 1000
+    max_input_tokens: 9000
+    supports_vision: false
+
+  openrouter-deepseek-r1:
+    provider: openrouter
+    model_name: deepseek/deepseek-r1:free
+    rpm: 20
+    tpm: 100000
+    rpd: 200
+    supports_vision: false
+
+  gemini-3.5-flash-lite:
+    provider: gemini_free
+    model_name: gemini-3.5-flash-lite
+    rpm: 15
+    tpm: 250000
+    rpd: 500
+    supports_vision: true
+
+pools:
+  evolution:
+    description: "Deep daily reflection mixing OpenRouter + Gemini"
+    models:
+      - openrouter-deepseek-r1
+      - gemini-3.5-flash-lite
+    fallback_pool: smart
+
+  smart:
+    description: "Interactive chat mixing local Pi 5 Ollama + Groq"
+    models:
+      - ollama-qwen2.5-7b
+      - groq-llama-3.3-70b
+    weights:
+      ollama-qwen2.5-7b: 3
+      groq-llama-3.3-70b: 1
+    fallback_pool: pulse
+
+  pulse:
+    description: "Fast ambient e-ink commentary"
+    models:
+      - ollama-qwen2.5-7b
+      - gemini-3.5-flash-lite
+    fallback_pool: null

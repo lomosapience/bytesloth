@@ -1,0 +1,401 @@
+"""Unit tests for the provider-agnostic, config-driven LLM router (`app/core/llm_router/`)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import httpx
+import pytest
+from pydantic import BaseModel, ValidationError
+
+from app.config import Settings
+from app.core.llm_router import (
+    LLMRouter,
+    LLMRouterConfig,
+    ModelSpec,
+    RateLimitError,
+    ResetPolicy,
+    RouterExhaustedError,
+    compute_reset_window,
+    load_router_config,
+)
+from app.core.model_router import ModelRouter
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+class _SimpleOutput(BaseModel):
+    reply: str
+
+
+class _MutableClock:
+    def __init__(self, start_utc: datetime) -> None:
+        self.now = start_utc
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, **kwargs: Any) -> datetime:
+        self.now = self.now + timedelta(**kwargs)
+        return self.now
+
+
+class _ScriptedAdapter:
+    """Generic mock LLMProviderAdapter supporting scripted responses & rate-limit errors."""
+
+    def __init__(self, provider_label: str) -> None:
+        self.provider_label = provider_label
+        self.calls: list[str] = []
+        self.failures: dict[str, list[Exception]] = {}
+
+    def queue_error(self, model_name: str, exc: Exception) -> None:
+        self.failures.setdefault(model_name, []).append(exc)
+
+    async def generate(
+        self,
+        prompt: str,
+        system_prompt: str,
+        model_config: ModelSpec,
+        **kwargs: Any,
+    ) -> str:
+        self.calls.append(model_config.model_name)
+        q = self.failures.get(model_config.model_name)
+        if q:
+            raise q.pop(0)
+        if kwargs.get("response_schema") is not None:
+            return json.dumps({"reply": f"{self.provider_label}:{model_config.model_name}"})
+        return f"{self.provider_label}:{model_config.model_name}"
+
+
+def test_default_and_example_yaml_configs_and_validation() -> None:
+    # 1. Shipped default config matches exact Gemini Free Tier quotas & pools
+    cfg = load_router_config(PROJECT_ROOT / "config" / "llm_router.yaml")
+    assert cfg.reset_policy.timezone == "America/Los_Angeles"
+    assert cfg.reset_policy.reset_time == "00:00"
+    assert cfg.reset_policy.buffer_minutes == 1
+    assert cfg.providers["gemini_free"].type == "gemini"
+    assert cfg.providers["gemini_free"].api_key_env == "GEMINI_API_KEY"
+
+    assert cfg.pools["evolution"].models == [
+        "gemini-4-hydrogen",
+        "gemini-helium",
+        "gemini-3.8-flash",
+    ]
+    assert cfg.pools["evolution"].fallback_pool == "smart"
+
+    assert cfg.pools["smart"].models == [
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3-flash",
+        "gemini-helium",
+        "gemini-4-hydrogen",
+    ]
+    assert cfg.pools["smart"].fallback_pool == "pulse"
+
+    assert cfg.pools["pulse"].models == [
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemma-4-31b-it",
+        "gemma-4-26b-a4b-it",
+    ]
+    assert cfg.pools["pulse"].fallback_pool is None
+
+    # Exact quota checks including 16K TPM guard on Gemma models
+    assert (cfg.models["gemini-4-hydrogen"].rpm, cfg.models["gemini-4-hydrogen"].tpm, cfg.models["gemini-4-hydrogen"].rpd) == (5, 250000, 20)
+    assert (cfg.models["gemini-3.5-flash-lite"].rpm, cfg.models["gemini-3.5-flash-lite"].tpm, cfg.models["gemini-3.5-flash-lite"].rpd) == (15, 250000, 500)
+    assert (cfg.models["gemma-4-31b-it"].rpm, cfg.models["gemma-4-31b-it"].tpm, cfg.models["gemma-4-31b-it"].rpd) == (30, 16000, 14400)
+    assert cfg.models["gemma-4-31b-it"].effective_max_input_tokens() <= 13600
+    assert cfg.models["gemma-4-26b-a4b-it"].effective_max_input_tokens() <= 13600
+
+    # 2. Multi-provider example config also validates cleanly
+    ex_cfg = load_router_config(PROJECT_ROOT / "config" / "llm_router.example.yaml")
+    assert "local_ollama" in ex_cfg.providers
+    assert "groq" in ex_cfg.providers
+    assert "openrouter" in ex_cfg.providers
+
+    # 3. Rejects raw inline API keys (security constraint)
+    with pytest.raises(ValidationError, match="api_key_env"):
+        LLMRouterConfig.model_validate(
+            {
+                "providers": {"bad": {"type": "gemini", "api_key": "raw-secret"}},
+                "models": {"m1": {"provider": "bad", "model_name": "x"}},
+                "pools": {"p": {"models": ["m1"]}},
+            }
+        )
+
+    # 4. Rejects cyclic fallback_pool chains
+    with pytest.raises(ValidationError, match="Cyclic fallback_pool"):
+        LLMRouterConfig.model_validate(
+            {
+                "providers": {"p": {"type": "mock", "api_key_env": ""}},
+                "models": {"m1": {"provider": "p", "model_name": "m1"}},
+                "pools": {
+                    "a": {"models": ["m1"], "fallback_pool": "b"},
+                    "b": {"models": ["m1"], "fallback_pool": "a"},
+                },
+            }
+        )
+
+
+def test_round_robin_rotation_and_persistence(tmp_path: Path) -> None:
+    cfg = load_router_config(PROJECT_ROOT / "config" / "llm_router.yaml")
+    adapter = _ScriptedAdapter("mock")
+    clock = _MutableClock(datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc))
+    state_path = tmp_path / "router_state.json"
+
+    router = LLMRouter(cfg, state_path=state_path, adapters={"gemini_free": adapter}, clock=clock)
+
+    picks: list[str] = []
+    for _ in range(6):
+        res = asyncio.run(router.generate("hello", pool="evolution"))
+        picks.append(res.model_id)
+
+    assert picks == [
+        "gemini-4-hydrogen",
+        "gemini-helium",
+        "gemini-3.8-flash",
+        "gemini-4-hydrogen",
+        "gemini-helium",
+        "gemini-3.8-flash",
+    ]
+    assert state_path.exists()
+
+    # After simulated Pi reboot (reload from disk), RPD counts & cursor persist
+    reloaded = LLMRouter(cfg, state_path=state_path, adapters={"gemini_free": adapter}, clock=clock)
+    status = reloaded.get_status_payload()
+    assert status["models"]["gemini-4-hydrogen"]["requests_today"] == 2
+    assert status["models"]["gemini-4-hydrogen"]["remaining_rpd"] == 18
+
+
+def test_rpm_429_cooldown_skips_without_retry_spam_and_recovers(tmp_path: Path) -> None:
+    cfg = load_router_config(PROJECT_ROOT / "config" / "llm_router.yaml")
+    adapter = _ScriptedAdapter("mock")
+    clock = _MutableClock(datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc))
+    router = LLMRouter(
+        cfg, state_path=tmp_path / "state.json", adapters={"gemini_free": adapter}, clock=clock
+    )
+
+    # First model in evolution hits 429 RPM -> immediate switch to 2nd model, no retry on 1st
+    adapter.queue_error(
+        "gemini-4-hydrogen",
+        RateLimitError("429 Requests per minute exceeded", kind="rpm", retry_after_sec=60.0),
+    )
+
+    r1 = asyncio.run(router.generate("ping 1", pool="evolution"))
+    assert r1.model_id == "gemini-helium"
+    assert adapter.calls == ["gemini-4-hydrogen", "gemini-helium"]
+
+    # Next two calls rotate among remaining ready models without touching gemini-4-hydrogen
+    r2 = asyncio.run(router.generate("ping 2", pool="evolution"))
+    r3 = asyncio.run(router.generate("ping 3", pool="evolution"))
+    assert r2.model_id == "gemini-3.8-flash"
+    assert r3.model_id == "gemini-helium"
+    assert adapter.calls.count("gemini-4-hydrogen") == 1
+
+    # Advance clock past 60s cooldown -> gemini-4-hydrogen automatically rejoins rotation
+    clock.advance(seconds=61)
+    picks_after = [
+        asyncio.run(router.generate("ping later", pool="evolution")).model_id for _ in range(3)
+    ]
+    assert "gemini-4-hydrogen" in picks_after
+
+
+def test_rpd_429_exhaustion_until_timezone_aware_midnight_pt_reset(tmp_path: Path) -> None:
+    cfg = load_router_config(PROJECT_ROOT / "config" / "llm_router.yaml")
+    adapter = _ScriptedAdapter("mock")
+    pt = ZoneInfo("America/Los_Angeles")
+    # 2026-12-19 23:30 PT (PST = UTC-8 -> 2026-12-20 07:30 UTC)
+    start_utc = datetime(2026, 12, 19, 23, 30, tzinfo=pt).astimezone(timezone.utc)
+    clock = _MutableClock(start_utc)
+    state_path = tmp_path / "state.json"
+
+    _, expected_reset_utc = compute_reset_window(start_utc, ResetPolicy())
+    assert expected_reset_utc == datetime(2026, 12, 20, 0, 1, tzinfo=pt).astimezone(timezone.utc)
+
+    router = LLMRouter(cfg, state_path=state_path, adapters={"gemini_free": adapter}, clock=clock)
+    adapter.queue_error(
+        "gemini-4-hydrogen",
+        RateLimitError("429 GenerateRequestsPerDayPerProjectPerModel exceeded", kind="rpd"),
+    )
+
+    r1 = asyncio.run(router.generate("daily test", pool="evolution"))
+    assert r1.model_id == "gemini-helium"
+
+    # Reload from disk at 00:00:30 PT (still inside 1-min buffer) -> STILL exhausted!
+    clock.now = datetime(2026, 12, 20, 0, 0, 30, tzinfo=pt).astimezone(timezone.utc)
+    reloaded = LLMRouter(cfg, state_path=state_path, adapters={"gemini_free": adapter}, clock=clock)
+    st_before = reloaded.get_status_payload()["models"]["gemini-4-hydrogen"]
+    assert st_before["status"] == "exhausted"
+    assert st_before["remaining_rpd"] == 0
+
+    # Advance to 00:01:05 PT (past Midnight PT + 1 min buffer) -> automatically re-enabled with full RPD!
+    clock.now = datetime(2026, 12, 20, 0, 1, 5, tzinfo=pt).astimezone(timezone.utc)
+    st_after = reloaded.get_status_payload()["models"]["gemini-4-hydrogen"]
+    assert st_after["status"] == "ready"
+    assert st_after["remaining_rpd"] == 20
+
+
+def test_16k_tpm_token_guard_skips_gemma_on_large_prompts(tmp_path: Path) -> None:
+    cfg = load_router_config(PROJECT_ROOT / "config" / "llm_router.yaml")
+    adapter = _ScriptedAdapter("mock")
+    clock = _MutableClock(datetime(2026, 12, 19, 14, 0, tzinfo=timezone.utc))
+    router = LLMRouter(
+        cfg, state_path=tmp_path / "state.json", adapters={"gemini_free": adapter}, clock=clock
+    )
+
+    # Start pulse cursor right on gemma-4-31b-it (index 2)
+    router.state.set_pool_cursor("pulse", 2)
+
+    # Large prompt (~14,000 tokens = 56,000 chars) exceeds Gemma's 16K TPM / 12K input cap
+    big_prompt = "A" * 56000
+    res_big = asyncio.run(router.generate(big_prompt, pool="pulse"))
+    assert res_big.model_id in {"gemini-3.5-flash-lite", "gemini-3.1-flash-lite"}
+    assert "gemma-4-31b-it" not in adapter.calls
+    assert "gemma-4-26b-a4b-it" not in adapter.calls
+
+    # Small prompt uses Gemma models normally when cursor reaches them
+    router.state.set_pool_cursor("pulse", 2)
+    res_small = asyncio.run(router.generate("Short e-ink quip please.", pool="pulse"))
+    assert res_small.model_id == "gemma-4-31b-it"
+
+
+def test_cross_pool_fallback_evolution_to_smart_to_pulse(tmp_path: Path) -> None:
+    cfg = load_router_config(PROJECT_ROOT / "config" / "llm_router.yaml")
+    adapter = _ScriptedAdapter("mock")
+    clock = _MutableClock(datetime(2026, 12, 19, 15, 0, tzinfo=timezone.utc))
+    router = LLMRouter(
+        cfg, state_path=tmp_path / "state.json", adapters={"gemini_free": adapter}, clock=clock
+    )
+
+    # Exhaust all 3 models in `evolution` -> should fall back to `smart` (`gemini-3.6-flash` / `gemini-3-flash`)
+    for mid in cfg.pools["evolution"].models:
+        adapter.queue_error(mid, RateLimitError("429 RPD limit reached", kind="rpd"))
+
+    res_smart = asyncio.run(router.generate("reflect on today", pool="evolution"))
+    assert res_smart.requested_pool == "evolution"
+    assert res_smart.resolved_pool == "smart"
+    assert res_smart.model_id in {"gemini-3.6-flash", "gemini-3-flash"}
+    # Shared model gemini-3.8-flash was NOT retried in smart after failing in evolution!
+    assert adapter.calls.count("gemini-3.8-flash") == 1
+
+    # Now exhaust the remaining models in `smart` -> should fall all the way back to `pulse`!
+    for mid in ("gemini-3.6-flash", "gemini-3-flash"):
+        adapter.queue_error(mid, RateLimitError("429 daily limit", kind="rpd"))
+
+    res_pulse = asyncio.run(router.generate("still need a reply", pool="evolution"))
+    assert res_pulse.requested_pool == "evolution"
+    assert res_pulse.resolved_pool == "pulse"
+    assert res_pulse.model_id in cfg.pools["pulse"].models
+
+    # Exhaust every remaining pulse model -> raises RouterExhaustedError cleanly
+    for mid in cfg.pools["pulse"].models:
+        adapter.queue_error(mid, RateLimitError("429 daily limit", kind="rpd"))
+    with pytest.raises(RouterExhaustedError):
+        asyncio.run(router.generate("all gone", pool="evolution"))
+
+
+def test_mixing_two_distinct_providers_in_one_pool_and_model_router_integration(tmp_path: Path) -> None:
+    """Mix a custom mock provider AND an OpenAI-compatible HTTP provider in ONE pool (zero Gemini!)."""
+    http_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        http_calls.append(f"{request.method} {request.url}")
+        assert request.headers.get("authorization") == "Bearer test-groq-token"
+        body = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": json.dumps({"reply": f"http_groq:{body['model']}"}),
+                        }
+                    }
+                ]
+            },
+        )
+
+    mixed_cfg = LLMRouterConfig.model_validate(
+        {
+            "reset_policy": {"timezone": "UTC", "reset_time": "00:00", "buffer_minutes": 1},
+            "providers": {
+                "custom_alpha": {"type": "mock_alpha", "api_key_env": ""},
+                "groq_cloud": {
+                    "type": "openai_compatible",
+                    "base_url": "https://api.groq.com/openai/v1",
+                    "api_key_env": "GROQ_API_KEY",
+                    "timeout_sec": 10,
+                },
+            },
+            "models": {
+                "alpha-1": {
+                    "provider": "custom_alpha",
+                    "model_name": "alpha-small",
+                    "rpm": 10,
+                    "tpm": 100000,
+                    "rpd": 100,
+                },
+                "groq-llama": {
+                    "provider": "groq_cloud",
+                    "model_name": "llama-3.3-70b-versatile",
+                    "rpm": 30,
+                    "tpm": 12000,
+                    "rpd": 1000,
+                },
+            },
+            "pools": {
+                "mixed_pool": {
+                    "models": ["alpha-1", "groq-llama"],
+                    "fallback_pool": None,
+                }
+            },
+        }
+    )
+
+    alpha_adapter = _ScriptedAdapter("alpha")
+    router = LLMRouter(
+        mixed_cfg,
+        state_path=tmp_path / "mixed_state.json",
+        adapters={"custom_alpha": alpha_adapter},
+        env={"GROQ_API_KEY": "test-groq-token"},
+        http_transport=httpx.MockTransport(handler),
+    )
+
+    r1 = asyncio.run(
+        router.generate_structured(_SimpleOutput, pool="mixed_pool", user_prompt="turn 1")
+    )
+    r2 = asyncio.run(
+        router.generate_structured(_SimpleOutput, pool="mixed_pool", user_prompt="turn 2")
+    )
+    assert r1.provider_id == "custom_alpha"
+    assert r1.parsed.reply == "alpha:alpha-small"
+    assert r2.provider_id == "groq_cloud"
+    assert r2.parsed.reply == "http_groq:llama-3.3-70b-versatile"
+    assert len(http_calls) == 1
+
+    # Also verify seamless integration inside ByteSloth's ModelRouter wrapper
+    settings = Settings(
+        data_dir=str(tmp_path / "app_data"),
+        gemini_api_key="",
+        llm_base_url="",
+        llm_model="",
+    )
+    mr = ModelRouter(settings, pool_router=router)
+    assert mr.has_enabled_providers() is True
+    wrapped = asyncio.run(
+        mr.generate_structured(
+            _SimpleOutput,
+            system_instruction="Test",
+            user_prompt="turn 3",
+            pool="mixed_pool",
+        )
+    )
+    assert wrapped is not None
+    assert wrapped.model == "alpha-1"
+    assert mr.get_pool_router_status() is not None

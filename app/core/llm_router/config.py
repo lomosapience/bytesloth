@@ -1,0 +1,249 @@
+"""Config-driven schema and YAML/JSON loader for the provider-agnostic ByteSloth LLM Router."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+
+
+class ResetPolicy(BaseModel):
+    """Timezone-aware daily quota reset policy (e.g., Midnight PT + 1 minute buffer)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timezone: str = Field(
+        default="America/Los_Angeles",
+        description="IANA timezone name for daily quota resets (e.g. 'America/Los_Angeles', 'UTC').",
+    )
+    reset_time: str = Field(
+        default="00:00",
+        description="Local 24-hour HH:MM reset time in `timezone`.",
+    )
+    buffer_minutes: int = Field(
+        default=1,
+        ge=0,
+        le=60,
+        description="Safety buffer added after reset_time before re-enabling exhausted models.",
+    )
+
+    @field_validator("timezone")
+    @classmethod
+    def _validate_timezone(cls, value: str) -> str:
+        tz_name = str(value or "").strip()
+        try:
+            ZoneInfo(tz_name)
+        except ZoneInfoNotFoundError as exc:
+            raise ValueError(f"Invalid IANA timezone in reset_policy: {value!r}") from exc
+        return tz_name
+
+    @field_validator("reset_time")
+    @classmethod
+    def _validate_reset_time(cls, value: str) -> str:
+        clean = str(value or "").strip()
+        if not HHMM_RE.match(clean):
+            raise ValueError(f"reset_time must be HH:MM (00:00-23:59), got {value!r}")
+        return clean
+
+    @property
+    def reset_hour_minute(self) -> tuple[int, int]:
+        hh, mm = self.reset_time.split(":")
+        return int(hh), int(mm)
+
+
+class ProviderSpec(BaseModel):
+    """Connection config for one LLM provider; API keys are ALWAYS referenced via env var name."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: str = Field(
+        min_length=1,
+        description="Adapter type (e.g. 'gemini', 'openai_compatible', or custom registered adapter).",
+    )
+    api_key_env: str = Field(
+        default="",
+        description="Environment variable name holding the API key (e.g. 'GEMINI_API_KEY'). Empty for keyless local servers.",
+    )
+    base_url: str = Field(
+        default="",
+        description="Optional base URL for OpenAI-compatible endpoints (OpenRouter, Groq, DeepSeek, Ollama).",
+    )
+    timeout_sec: float = Field(default=15.0, ge=1.0, le=180.0)
+    extra_headers: dict[str, str] = Field(default_factory=dict)
+    reset_policy: ResetPolicy | None = Field(
+        default=None,
+        description="Optional provider-specific reset policy overriding the global reset_policy.",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_inline_secrets(cls, data: Any) -> Any:
+        if isinstance(data, dict) and ("api_key" in data or "secret" in data):
+            raise ValueError(
+                "Do not store raw API keys in router config; set `api_key_env` to an environment variable name instead."
+            )
+        return data
+
+    @field_validator("type")
+    @classmethod
+    def _normalize_type(cls, value: str) -> str:
+        clean = str(value or "").strip().lower()
+        if not clean:
+            raise ValueError("Provider type cannot be empty.")
+        return clean
+
+
+class ModelSpec(BaseModel):
+    """Single model definition with rate limits and input token safety cap."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str = Field(min_length=1, description="Key inside `providers`.")
+    model_name: str = Field(min_length=1, description="Exact model identifier expected by the provider.")
+    rpm: int = Field(default=15, ge=1, description="Requests per minute limit.")
+    tpm: int = Field(default=250000, ge=1000, description="Tokens per minute limit.")
+    rpd: int = Field(default=1000, ge=1, description="Requests per day limit.")
+    max_input_tokens: int | None = Field(
+        default=None,
+        ge=100,
+        description="Optional explicit input token safety cap (defaults to 85% of TPM).",
+    )
+    supports_vision: bool = Field(
+        default=True,
+        description="Whether this model accepts image attachments (multimodal).",
+    )
+    default_cooldown_sec: float = Field(
+        default=60.0,
+        ge=1.0,
+        le=3600.0,
+        description="Cooldown seconds after a per-minute 429 (RPM/TPM) error when Retry-After is absent.",
+    )
+
+    def effective_max_input_tokens(self) -> int:
+        """Compute strict input-token guard (leaves headroom under TPM for response tokens)."""
+        tpm_guard = max(256, int(self.tpm * 0.85))
+        if self.max_input_tokens is not None:
+            return min(int(self.max_input_tokens), tpm_guard)
+        return tpm_guard
+
+
+class PoolSpec(BaseModel):
+    """Named capability tier containing round-robin models and optional fallback_pool pointer."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    models: list[str] = Field(min_length=1, description="Ordered list of model IDs from `models`.")
+    weights: dict[str, int] = Field(
+        default_factory=dict,
+        description="Optional positive integer weights per model ID for weighted round-robin.",
+    )
+    fallback_pool: str | None = Field(
+        default=None,
+        description="Optional next pool name if all models in this pool are unavailable/exhausted.",
+    )
+    description: str = Field(default="")
+
+    @field_validator("weights")
+    @classmethod
+    def _validate_weights(cls, value: dict[str, int]) -> dict[str, int]:
+        cleaned: dict[str, int] = {}
+        for k, v in (value or {}).items():
+            iv = int(v)
+            if iv < 1:
+                raise ValueError(f"Pool weight for '{k}' must be >= 1, got {v}")
+            cleaned[str(k)] = iv
+        return cleaned
+
+
+class SchedulerHints(BaseModel):
+    """Optional scheduling hints exposed to ByteSloth runtime & cron helpers."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timezone: str = Field(default="America/Los_Angeles")
+    evolution_window: str = Field(
+        default="00:05",
+        description="Preferred HH:MM time (in `timezone`) shortly after quota reset for daily evolution.",
+    )
+    evolution_cron: str = Field(
+        default="5 0 * * *",
+        description="Optional cron hint for daily evolution reflection.",
+    )
+    smart_interval_minutes: int = Field(default=15, ge=1, le=1440)
+    pulse_interval_minutes: int = Field(default=2, ge=1, le=1440)
+
+
+class LLMRouterConfig(BaseModel):
+    """Top-level provider-agnostic router configuration loaded from YAML or JSON."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: int = Field(default=1, ge=1)
+    reset_policy: ResetPolicy = Field(default_factory=ResetPolicy)
+    providers: dict[str, ProviderSpec] = Field(default_factory=dict)
+    models: dict[str, ModelSpec] = Field(default_factory=dict)
+    pools: dict[str, PoolSpec] = Field(default_factory=dict)
+    scheduler: SchedulerHints = Field(default_factory=SchedulerHints)
+
+    @model_validator(mode="after")
+    def _validate_references_and_cycles(self) -> "LLMRouterConfig":
+        for model_id, mspec in self.models.items():
+            if mspec.provider not in self.providers:
+                raise ValueError(
+                    f"Model '{model_id}' references unknown provider '{mspec.provider}'."
+                )
+
+        for pool_name, pspec in self.pools.items():
+            for mid in pspec.models:
+                if mid not in self.models:
+                    raise ValueError(
+                        f"Pool '{pool_name}' references unknown model '{mid}'."
+                    )
+            for mid in pspec.weights:
+                if mid not in pspec.models:
+                    raise ValueError(
+                        f"Pool '{pool_name}' weight references model '{mid}' not listed in pool.models."
+                    )
+            if pspec.fallback_pool is not None and pspec.fallback_pool not in self.pools:
+                raise ValueError(
+                    f"Pool '{pool_name}' fallback_pool references unknown pool '{pspec.fallback_pool}'."
+                )
+
+        # Detect fallback_pool cycles
+        for start_pool in self.pools:
+            visited: set[str] = set()
+            cur: str | None = start_pool
+            while cur is not None:
+                if cur in visited:
+                    raise ValueError(f"Cyclic fallback_pool chain detected involving '{cur}'.")
+                visited.add(cur)
+                cur = self.pools[cur].fallback_pool
+
+        return self
+
+    def effective_reset_policy(self, provider_id: str) -> ResetPolicy:
+        pspec = self.providers.get(provider_id)
+        if pspec is not None and pspec.reset_policy is not None:
+            return pspec.reset_policy
+        return self.reset_policy
+
+
+def load_router_config(path: Path) -> LLMRouterConfig:
+    """Load and validate an `LLMRouterConfig` from a `.yaml`, `.yml`, or `.json` file."""
+    if not path.exists():
+        raise FileNotFoundError(f"LLM router config file not found: {path}")
+    text = path.read_text(encoding="utf-8")
+    if path.suffix.lower() == ".json":
+        raw = json.loads(text)
+    else:
+        raw = yaml.safe_load(text)
+    if not isinstance(raw, dict):
+        raise ValueError(f"LLM router config must be a mapping, got {type(raw).__name__}")
+    return LLMRouterConfig.model_validate(raw)

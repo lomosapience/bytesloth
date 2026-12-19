@@ -424,6 +424,13 @@ def create_app(
     async def list_models() -> dict[str, Any]:
         return app.state.service.model_router.get_chain_payload()
 
+    @app.get("/api/llm-router")
+    async def get_llm_router_status() -> dict[str, Any]:
+        status = app.state.service.model_router.get_pool_router_status()
+        if status is None:
+            return {"enabled": False, "pools": {}, "models": {}}
+        return {"enabled": True, **status}
+
     @app.post("/api/models")
     async def create_model_provider(req: ModelProviderCreateRequest) -> dict[str, Any]:
         router = app.state.service.model_router

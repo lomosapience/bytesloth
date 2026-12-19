@@ -750,6 +750,7 @@ class EvolutionEngine:
                 max_output_tokens=power.evolution_max_output_tokens,
                 image_bytes=sheet_png,
                 image_mime="image/png",
+                pool="evolution",
             )
             if res is not None:
                 parsed = res.parsed

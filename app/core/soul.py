@@ -1529,6 +1529,7 @@ class SoulEngine:
             user_prompt=prompt,
             temperature=0.9,
             max_output_tokens=max(900, per_bucket * 160),
+            pool="smart",
         )
         if res is None:
             return False
@@ -1632,6 +1633,7 @@ class SoulEngine:
             user_prompt=prompt,
             temperature=0.7,
             max_output_tokens=450,
+            pool="smart",
         )
         if res is None:
             return {"reflected": False, "reason": "All LLM providers unavailable during reflection."}

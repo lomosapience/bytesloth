@@ -1,0 +1,176 @@
+# ByteSloth Provider-Agnostic LLM Router Configuration
+#
+# Swap or mix any providers (Gemini, OpenRouter, Groq, DeepSeek, local Ollama, etc.)
+# purely by editing this file. NEVER store raw API keys here -- always reference an
+# environment variable via `api_key_env`.
+#
+# Override path via `LLM_ROUTER_CONFIG` in `.env` (or mount `./config:/app/config`).
+
+version: 1
+
+reset_policy:
+  timezone: "America/Los_Angeles"  # Midnight PT daily quota reset
+  reset_time: "00:00"
+  buffer_minutes: 1                # Re-enable RPD-exhausted models at 00:01 PT
+
+scheduler:
+  timezone: "America/Los_Angeles"
+  evolution_window: "00:05"        # Run daily Evolution shortly after quota reset
+  evolution_cron: "5 0 * * *"
+  smart_interval_minutes: 15
+  pulse_interval_minutes: 2
+
+providers:
+  gemini_free:
+    type: gemini
+    api_key_env: GEMINI_API_KEY
+    timeout_sec: 15
+
+  # --- Optional OpenAI-compatible provider examples (uncomment to mix in without touching code) ---
+  # openrouter:
+  #   type: openai_compatible
+  #   base_url: "https://openrouter.ai/api/v1"
+  #   api_key_env: OPENROUTER_API_KEY
+  #   timeout_sec: 15
+  #   extra_headers:
+  #     HTTP-Referer: "https://github.com/lomosapience/bytesloth"
+  #     X-Title: "ByteSloth"
+  #
+  # groq:
+  #   type: openai_compatible
+  #   base_url: "https://api.groq.com/openai/v1"
+  #   api_key_env: GROQ_API_KEY
+  #   timeout_sec: 12
+  #   reset_policy:
+  #     timezone: "UTC"
+  #     reset_time: "00:00"
+  #     buffer_minutes: 1
+  #
+  # local_ollama:
+  #   type: openai_compatible
+  #   base_url: "http://host.docker.internal:11434/v1"
+  #   api_key_env: ""   # Keyless local LAN server (e.g. Raspberry Pi 5 / Mac)
+  #   timeout_sec: 20
+
+models:
+  # --- Frontier / High-Reasoning Tier (5 RPM, 250K TPM, 20 RPD) ---
+  gemini-4-hydrogen:
+    provider: gemini_free
+    model_name: gemini-4-hydrogen
+    rpm: 5
+    tpm: 250000
+    rpd: 20
+    supports_vision: true
+
+  gemini-helium:
+    provider: gemini_free
+    model_name: gemini-helium
+    rpm: 5
+    tpm: 250000
+    rpd: 20
+    supports_vision: true
+
+  gemini-3.8-flash:
+    provider: gemini_free
+    model_name: gemini-3.8-flash
+    rpm: 5
+    tpm: 250000
+    rpd: 20
+    supports_vision: true
+
+  gemini-3.6-flash:
+    provider: gemini_free
+    model_name: gemini-3.6-flash
+    rpm: 5
+    tpm: 250000
+    rpd: 20
+    supports_vision: true
+
+  gemini-3-flash:
+    provider: gemini_free
+    model_name: gemini-3-flash
+    rpm: 5
+    tpm: 250000
+    rpd: 20
+    supports_vision: true
+
+  # --- High-Volume Pulse Tier (Flash-Lite + Gemma 4 with 16K TPM guard) ---
+  gemini-3.5-flash-lite:
+    provider: gemini_free
+    model_name: gemini-3.5-flash-lite
+    rpm: 15
+    tpm: 250000
+    rpd: 500
+    supports_vision: true
+
+  gemini-3.1-flash-lite:
+    provider: gemini_free
+    model_name: gemini-3.1-flash-lite
+    rpm: 15
+    tpm: 250000
+    rpd: 500
+    supports_vision: true
+
+  gemma-4-31b-it:
+    provider: gemini_free
+    model_name: gemma-4-31b-it
+    rpm: 30
+    tpm: 16000
+    rpd: 14400
+    max_input_tokens: 12000   # Strict 16K TPM guard (leaves headroom for response tokens)
+    supports_vision: false
+
+  gemma-4-26b-a4b-it:
+    provider: gemini_free
+    model_name: gemma-4-26b-a4b-it
+    rpm: 30
+    tpm: 16000
+    rpd: 14400
+    max_input_tokens: 12000   # Strict 16K TPM guard (leaves headroom for response tokens)
+    supports_vision: false
+
+  # --- Example OpenAI-compatible models (uncomment alongside providers above) ---
+  # groq-llama-3.3-70b:
+  #   provider: groq
+  #   model_name: llama-3.3-70b-versatile
+  #   rpm: 30
+  #   tpm: 12000
+  #   rpd: 1000
+  #   max_input_tokens: 9000
+  #   supports_vision: false
+  #
+  # ollama-qwen2.5-7b:
+  #   provider: local_ollama
+  #   model_name: qwen2.5:7b
+  #   rpm: 60
+  #   tpm: 128000
+  #   rpd: 100000
+  #   supports_vision: false
+
+pools:
+  evolution:
+    description: "Daily reflection & evolution right after quota reset"
+    models:
+      - gemini-4-hydrogen
+      - gemini-helium
+      - gemini-3.8-flash
+    fallback_pool: smart
+
+  smart:
+    description: "Direct chat / Telegram conversations and deeper thoughts every 15-20 min"
+    models:
+      - gemini-3.8-flash
+      - gemini-3.6-flash
+      - gemini-3-flash
+      - gemini-helium
+      - gemini-4-hydrogen
+    fallback_pool: pulse
+
+  pulse:
+    description: "Frequent e-ink status updates, news, transit, and weather quips"
+    models:
+      - gemini-3.5-flash-lite
+      - gemini-3.1-flash-lite
+      - gemma-4-31b-it
+      - gemma-4-26b-a4b-it
+    fallback_pool: null
