@@ -185,7 +185,10 @@ class ByteSlothService:
         if not self._bg_maintenance_enabled or not self.model_router.has_enabled_providers():
             return
         power = self.model_router.get_active_brain_power()
-        if self.soul.should_reflect(reflection_interval=power.reflection_interval):
+        reflection_cycles = self.model_router.get_pool_reflection_cycles(
+            self._effective_refresh_minutes(), power.reflection_interval
+        )
+        if self.soul.should_reflect(reflection_interval=reflection_cycles):
             async def _run_reflect() -> None:
                 try:
                     await self.soul.run_reflection(self.model_router)
@@ -406,6 +409,9 @@ class ByteSlothService:
     # ---- Loop 1: Slow AI Brain Loop (scales dynamically with active Brain Power) ----
 
     def _effective_refresh_minutes(self) -> int:
+        pool_minutes = self.model_router.get_pool_refresh_minutes()
+        if pool_minutes is not None:
+            return max(1, int(pool_minutes))
         power = self.model_router.get_active_brain_power()
         return power.effective_refresh_minutes(self.settings.refresh_interval_minutes)
 
@@ -431,7 +437,11 @@ class ByteSlothService:
         power = self.model_router.get_active_brain_power()
 
         if power.evolution_interval_hours >= 24:
-            if now_local.hour < self.settings.evolution_hour:
+            pool_time = self.model_router.get_pool_evolution_time(self.plugin_manager._tz)
+            evo_hour, evo_minute = (
+                pool_time if pool_time is not None else (self.settings.evolution_hour, 0)
+            )
+            if (now_local.hour, now_local.minute) < (evo_hour, evo_minute):
                 return
             if self.runtime_store.state.last_evolution_date == day_key:
                 return

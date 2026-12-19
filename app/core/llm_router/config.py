@@ -177,7 +177,28 @@ class SchedulerHints(BaseModel):
         description="Optional cron hint for daily evolution reflection.",
     )
     smart_interval_minutes: int = Field(default=15, ge=1, le=1440)
-    pulse_interval_minutes: int = Field(default=2, ge=1, le=1440)
+    pulse_interval_minutes: int = Field(
+        default=5,
+        ge=1,
+        le=1440,
+        description="Base routine e-ink refresh cadence (minutes) when the `pulse` pool drives the brain loop.",
+    )
+    reflection_target_minutes: int = Field(
+        default=90,
+        ge=10,
+        le=1440,
+        description="Target wall-clock gap between soul reflections (keeps `smart` quota stable at fast cadences).",
+    )
+    adaptive_cadence: bool = Field(
+        default=True,
+        description="Stretch the pulse cadence automatically as the pool's remaining daily quota shrinks.",
+    )
+    max_pulse_interval_minutes: int = Field(
+        default=30,
+        ge=1,
+        le=1440,
+        description="Upper bound for the adaptive pulse cadence when quota is nearly exhausted.",
+    )
 
 
 class LLMRouterConfig(BaseModel):

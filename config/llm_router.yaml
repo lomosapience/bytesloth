@@ -15,10 +15,13 @@ reset_policy:
 
 scheduler:
   timezone: "America/Los_Angeles"
-  evolution_window: "00:05"        # Run daily Evolution shortly after quota reset
+  evolution_window: "00:05"        # Run daily Evolution shortly after quota reset (00:05 PT)
   evolution_cron: "5 0 * * *"
   smart_interval_minutes: 15
-  pulse_interval_minutes: 2
+  pulse_interval_minutes: 5        # Routine e-ink refresh cadence driven by the `pulse` pool
+  reflection_target_minutes: 90    # Soul reflection ~every 90 min regardless of cadence (protects `smart` RPD)
+  adaptive_cadence: true           # Stretch cadence automatically as pulse daily quota shrinks
+  max_pulse_interval_minutes: 30
 
 providers:
   gemini_free:
