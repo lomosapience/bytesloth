@@ -1,0 +1,553 @@
+"""Provider-agnostic, config-driven LLM router with pools, round-robin, TPM guard, and circuit breaker."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, TypeVar
+
+import httpx
+from pydantic import BaseModel
+
+from app.core.llm_router.adapters import (
+    LLMProviderAdapter,
+    MissingCredentialsError,
+    RateLimitError,
+    classify_rate_limit_kind,
+    create_adapter,
+    is_rate_limit_exception,
+    parse_retry_after_seconds,
+    resolve_api_key,
+)
+from app.core.llm_router.config import LLMRouterConfig, ModelSpec, PoolSpec, load_router_config
+from app.core.llm_router.state import RouterStateStore
+
+logger = logging.getLogger(__name__)
+
+TModel = TypeVar("TModel", bound=BaseModel)
+
+
+class RouterExhaustedError(RuntimeError):
+    """Raised when no model in the requested pool or its fallback chain can serve the request."""
+
+
+@dataclass
+class RouterResponse:
+    """Normalized plain-text completion response returned by `LLMRouter.generate()`."""
+
+    text: str
+    requested_pool: str
+    resolved_pool: str
+    model_id: str
+    model_name: str
+    provider_id: str
+    provider_type: str
+    latency_ms: int
+    remaining_rpd: int
+
+
+@dataclass
+class RouterStructuredResponse:
+    """Normalized Pydantic-validated response returned by `LLMRouter.generate_structured()`."""
+
+    parsed: Any
+    text: str
+    requested_pool: str
+    resolved_pool: str
+    model_id: str
+    model_name: str
+    provider_id: str
+    provider_type: str
+    latency_ms: int
+    remaining_rpd: int
+
+
+def estimate_input_tokens(
+    prompt: str,
+    system_prompt: str = "",
+    *,
+    image_bytes: bytes | None = None,
+) -> int:
+    """Lightweight deterministic token estimator (~4 chars/token + modest vision overhead)."""
+    chars = len(prompt or "") + len(system_prompt or "")
+    est = max(1, (chars + 3) // 4)
+    if image_bytes:
+        est += 512
+    return est
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any]:
+    """Extract a single JSON object from raw LLM output (handles markdown fences & <think> blocks)."""
+    text = (raw_text or "").strip()
+    if not text:
+        raise ValueError("Empty model response")
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
+    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL | re.IGNORECASE)
+    if fence:
+        text = fence.group(1).strip()
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    start = text.find("{")
+    if start == -1:
+        raise ValueError(f"No JSON object found in response: {text[:120]!r}")
+    depth = 0
+    in_string = False
+    escaped = False
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                parsed = json.loads(text[start : idx + 1])
+                if isinstance(parsed, dict):
+                    return parsed
+                break
+    raise ValueError(f"Malformed JSON object in response: {text[:120]!r}")
+
+
+class LLMRouter:
+    """Generic config-driven router: pools, weighted round-robin, TPM guard & 429 circuit breaker."""
+
+    def __init__(
+        self,
+        config: LLMRouterConfig,
+        *,
+        state_path: Path | None = None,
+        adapters: Mapping[str, LLMProviderAdapter] | None = None,
+        env: Mapping[str, str] | None = None,
+        http_transport: httpx.AsyncBaseTransport | None = None,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        self.config = config
+        self.state = RouterStateStore(state_path=state_path)
+        self._env = env
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._custom_adapters = dict(adapters or {})
+        self._adapters: dict[str, LLMProviderAdapter] = {}
+
+        for pid, pspec in config.providers.items():
+            self._adapters[pid] = create_adapter(
+                pspec,
+                env=env,
+                http_transport=http_transport,
+                custom_adapters=self._custom_adapters,
+                provider_id=pid,
+            )
+
+    @classmethod
+    def from_file(
+        cls,
+        config_path: Path,
+        *,
+        state_path: Path | None = None,
+        adapters: Mapping[str, LLMProviderAdapter] | None = None,
+        env: Mapping[str, str] | None = None,
+        http_transport: httpx.AsyncBaseTransport | None = None,
+        clock: Callable[[], datetime] | None = None,
+    ) -> "LLMRouter":
+        cfg = load_router_config(config_path)
+        return cls(
+            cfg,
+            state_path=state_path,
+            adapters=adapters,
+            env=env,
+            http_transport=http_transport,
+            clock=clock,
+        )
+
+    def _now_utc(self) -> datetime:
+        dt = self._clock()
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+
+    def _provider_has_credentials(self, provider_id: str) -> bool:
+        if provider_id in self._custom_adapters:
+            return True
+        pspec = self.config.providers.get(provider_id)
+        if pspec is None:
+            return False
+        if pspec.type in self._custom_adapters:
+            return True
+        if not pspec.api_key_env.strip():
+            # Keyless local OpenAI-compatible server (e.g., local Ollama)
+            return bool(pspec.base_url.strip())
+        return bool(resolve_api_key(pspec, self._env))
+
+    def has_configured_credentials(self, pool: str | None = None) -> bool:
+        """Return True if at least one provider referenced by `pool` (or any pool) has credentials."""
+        if pool is not None:
+            pool_names = self._pool_chain(pool)
+        else:
+            pool_names = list(self.config.pools.keys())
+        for pname in pool_names:
+            pspec = self.config.pools.get(pname)
+            if pspec is None:
+                continue
+            for mid in pspec.models:
+                mspec = self.config.models.get(mid)
+                if mspec is not None and self._provider_has_credentials(mspec.provider):
+                    return True
+        return False
+
+    def _pool_chain(self, start_pool: str) -> list[str]:
+        if start_pool not in self.config.pools:
+            raise KeyError(f"Unknown LLM router pool: {start_pool!r}")
+        chain: list[str] = []
+        seen: set[str] = set()
+        cur: str | None = start_pool
+        while cur is not None and cur not in seen:
+            seen.add(cur)
+            chain.append(cur)
+            cur = self.config.pools[cur].fallback_pool
+        return chain
+
+    @staticmethod
+    def _build_weighted_ring(pool_spec: PoolSpec) -> list[str]:
+        ring: list[str] = []
+        for mid in pool_spec.models:
+            weight = max(1, int(pool_spec.weights.get(mid, 1)))
+            ring.extend([mid] * weight)
+        return ring
+
+    def _ordered_pool_candidates(self, pool_name: str) -> list[tuple[str, int]]:
+        """Return deduplicated `(model_id, next_cursor)` pairs in round-robin order for `pool_name`."""
+        pool_spec = self.config.pools[pool_name]
+        ring = self._build_weighted_ring(pool_spec)
+        n = len(ring)
+        if n == 0:
+            return []
+        start = self.state.get_pool_cursor(pool_name) % n
+        ordered: list[tuple[str, int]] = []
+        seen: set[str] = set()
+        for offset in range(n):
+            idx = (start + offset) % n
+            mid = ring[idx]
+            if mid not in seen:
+                seen.add(mid)
+                ordered.append((mid, (idx + 1) % n))
+        return ordered
+
+    def _check_model_eligibility(
+        self,
+        model_id: str,
+        mspec: ModelSpec,
+        *,
+        est_tokens: int,
+        now_utc: datetime,
+    ) -> str | None:
+        """Return skip reason string if `model_id` cannot serve this request right now, else None."""
+        if not self._provider_has_credentials(mspec.provider):
+            return f"missing credentials ({self.config.providers[mspec.provider].api_key_env})"
+
+        policy = self.config.effective_reset_policy(mspec.provider)
+        if self.state.is_exhausted(model_id, rpd_limit=mspec.rpd, now_utc=now_utc, policy=policy):
+            until = self.state.exhausted_until_iso(model_id, now_utc, policy) or "next reset"
+            return f"RPD exhausted until {until}"
+
+        if self.state.is_in_cooldown(model_id, now_utc, policy):
+            rem = self.state.cooldown_remaining_sec(model_id, now_utc, policy)
+            return f"in cooldown ({rem}s remaining)"
+
+        max_in = mspec.effective_max_input_tokens()
+        if est_tokens > max_in:
+            return f"estimated input {est_tokens} tokens exceeds limit {max_in} (tpm={mspec.tpm})"
+
+        # Proactive 60s sliding TPM guard when recent minute volume + this request would breach TPM
+        req_m, tok_m = self.state.minute_usage(model_id, now_utc)
+        if req_m >= mspec.rpm:
+            return f"local RPM cap reached ({req_m}/{mspec.rpm} in last 60s)"
+        if tok_m > 0 and (tok_m + est_tokens) > mspec.tpm:
+            return f"local TPM cap reached ({tok_m}+{est_tokens}/{mspec.tpm} in last 60s)"
+
+        return None
+
+    async def generate(
+        self,
+        prompt: str,
+        *,
+        pool: str,
+        system_prompt: str = "",
+        temperature: float = 0.85,
+        max_output_tokens: int = 260,
+        image_bytes: bytes | None = None,
+        image_mime: str = "image/png",
+        response_schema: dict[str, Any] | None = None,
+        timeout_sec: float | None = None,
+        **kwargs: Any,
+    ) -> RouterResponse:
+        """Route a prompt through `pool` (with round-robin, TPM guard, 429 breaker & fallback pools)."""
+        pool_chain = self._pool_chain(pool)
+        est_tokens = estimate_input_tokens(prompt, system_prompt, image_bytes=image_bytes)
+        attempted_models: set[str] = set()
+        errors: list[str] = []
+
+        for pool_idx, current_pool in enumerate(pool_chain):
+            if pool_idx > 0:
+                logger.info(
+                    "LLMRouter fallback transition: pool '%s' -> '%s' (requested='%s')",
+                    pool_chain[pool_idx - 1],
+                    current_pool,
+                    pool,
+                )
+
+            candidates = self._ordered_pool_candidates(current_pool)
+            for model_id, next_cursor in candidates:
+                if model_id in attempted_models:
+                    continue
+
+                mspec = self.config.models[model_id]
+                pspec = self.config.providers[mspec.provider]
+                policy = self.config.effective_reset_policy(mspec.provider)
+                now_utc = self._now_utc()
+
+                skip_reason = self._check_model_eligibility(
+                    model_id, mspec, est_tokens=est_tokens, now_utc=now_utc
+                )
+                if skip_reason is not None:
+                    logger.debug(
+                        "LLMRouter skipping model '%s' (%s) in pool '%s': %s",
+                        model_id,
+                        mspec.provider,
+                        current_pool,
+                        skip_reason,
+                    )
+                    errors.append(f"{model_id}: skipped ({skip_reason})")
+                    continue
+
+                attempted_models.add(model_id)
+                # Advance round-robin cursor immediately so consecutive calls rotate evenly
+                self.state.set_pool_cursor(current_pool, next_cursor)
+
+                adapter = self._adapters[mspec.provider]
+                eff_timeout = float(timeout_sec) if timeout_sec is not None else pspec.timeout_sec
+                t0 = time.perf_counter()
+                try:
+                    raw_text = await adapter.generate(
+                        prompt,
+                        system_prompt,
+                        mspec,
+                        temperature=temperature,
+                        max_output_tokens=max_output_tokens,
+                        timeout_sec=eff_timeout,
+                        image_bytes=image_bytes,
+                        image_mime=image_mime,
+                        response_schema=response_schema,
+                        **kwargs,
+                    )
+                except MissingCredentialsError as exc:
+                    errors.append(f"{model_id}: {exc}")
+                    logger.debug("LLMRouter missing credentials for '%s': %s", model_id, exc)
+                    continue
+                except Exception as exc:
+                    err_str = f"{type(exc).__name__}: {exc}"
+                    errors.append(f"{model_id}: {err_str}")
+                    now_fail = self._now_utc()
+                    if isinstance(exc, RateLimitError) or is_rate_limit_exception(exc):
+                        if isinstance(exc, RateLimitError):
+                            kind = exc.kind
+                            retry_sec = exc.retry_after_sec
+                        else:
+                            retry_sec = parse_retry_after_seconds(None, err_str)
+                            kind = classify_rate_limit_kind(err_str, retry_sec)
+
+                        if kind == "rpd":
+                            until_dt = self.state.mark_exhausted_until_reset(
+                                model_id, error=err_str, now_utc=now_fail, policy=policy
+                            )
+                            logger.warning(
+                                "LLMRouter 429 RPD exhausted: pool='%s' provider='%s' model='%s' -> disabled until %s",
+                                current_pool,
+                                mspec.provider,
+                                model_id,
+                                until_dt.isoformat(timespec="seconds"),
+                            )
+                        else:
+                            cd_sec = (
+                                float(retry_sec)
+                                if retry_sec is not None
+                                else float(mspec.default_cooldown_sec)
+                            )
+                            self.state.mark_cooldown(
+                                model_id,
+                                cooldown_sec=cd_sec,
+                                error=err_str,
+                                now_utc=now_fail,
+                                policy=policy,
+                            )
+                            logger.warning(
+                                "LLMRouter 429 %s cooldown (%ds): pool='%s' provider='%s' model='%s'",
+                                kind.upper(),
+                                int(cd_sec),
+                                current_pool,
+                                mspec.provider,
+                                model_id,
+                            )
+                    else:
+                        cd_sec = float(mspec.default_cooldown_sec)
+                        self.state.mark_cooldown(
+                            model_id,
+                            cooldown_sec=cd_sec,
+                            error=err_str,
+                            now_utc=now_fail,
+                            policy=policy,
+                        )
+                        logger.warning(
+                            "LLMRouter provider error (%ds cooldown): pool='%s' provider='%s' model='%s': %s",
+                            int(cd_sec),
+                            current_pool,
+                            mspec.provider,
+                            model_id,
+                            err_str[:180],
+                        )
+                    continue
+
+                latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+                now_ok = self._now_utc()
+                total_est = est_tokens + max(1, len(raw_text) // 4)
+                self.state.record_success(
+                    model_id,
+                    estimated_tokens=total_est,
+                    now_utc=now_ok,
+                    policy=policy,
+                )
+                rem_rpd = self.state.remaining_rpd(
+                    model_id, rpd_limit=mspec.rpd, now_utc=now_ok, policy=policy
+                )
+                logger.info(
+                    "LLMRouter OK: pool='%s'%s provider='%s' model='%s' latency=%dms est_remaining_rpd=%d/%d",
+                    current_pool,
+                    f" (fallback from '{pool}')" if current_pool != pool else "",
+                    mspec.provider,
+                    model_id,
+                    latency_ms,
+                    rem_rpd,
+                    mspec.rpd,
+                )
+                return RouterResponse(
+                    text=raw_text,
+                    requested_pool=pool,
+                    resolved_pool=current_pool,
+                    model_id=model_id,
+                    model_name=mspec.model_name,
+                    provider_id=mspec.provider,
+                    provider_type=pspec.type,
+                    latency_ms=latency_ms,
+                    remaining_rpd=rem_rpd,
+                )
+
+        detail = "; ".join(errors[-6:]) if errors else "no models configured"
+        raise RouterExhaustedError(
+            f"All pools exhausted for request pool='{pool}' (chain={' -> '.join(pool_chain)}): {detail}"
+        )
+
+    async def generate_structured(
+        self,
+        schema_cls: type[TModel],
+        *,
+        pool: str,
+        system_instruction: str = "",
+        user_prompt: str,
+        temperature: float = 0.85,
+        max_output_tokens: int = 260,
+        image_bytes: bytes | None = None,
+        image_mime: str = "image/png",
+        timeout_sec: float | None = None,
+        **kwargs: Any,
+    ) -> RouterStructuredResponse:
+        """Route a structured JSON request through `pool` and validate against Pydantic `schema_cls`."""
+        resp = await self.generate(
+            user_prompt,
+            pool=pool,
+            system_prompt=system_instruction,
+            temperature=temperature,
+            max_output_tokens=max_output_tokens,
+            image_bytes=image_bytes,
+            image_mime=image_mime,
+            response_schema=schema_cls.model_json_schema(),
+            timeout_sec=timeout_sec,
+            **kwargs,
+        )
+        data = _extract_json_object(resp.text)
+        parsed = schema_cls.model_validate(data)
+        return RouterStructuredResponse(
+            parsed=parsed,
+            text=resp.text,
+            requested_pool=resp.requested_pool,
+            resolved_pool=resp.resolved_pool,
+            model_id=resp.model_id,
+            model_name=resp.model_name,
+            provider_id=resp.provider_id,
+            provider_type=resp.provider_type,
+            latency_ms=resp.latency_ms,
+            remaining_rpd=resp.remaining_rpd,
+        )
+
+    def get_status_payload(self) -> dict[str, Any]:
+        """Return lightweight status telemetry for all configured pools and models."""
+        now_utc = self._now_utc()
+        models_status: dict[str, Any] = {}
+        for mid, mspec in self.config.models.items():
+            policy = self.config.effective_reset_policy(mspec.provider)
+            st = self.state.get_model_status(
+                mid, rpd_limit=mspec.rpd, now_utc=now_utc, policy=policy
+            )
+            models_status[mid] = {
+                "provider": mspec.provider,
+                "provider_type": self.config.providers[mspec.provider].type,
+                "model_name": mspec.model_name,
+                "credentials_ready": self._provider_has_credentials(mspec.provider),
+                "limits": {
+                    "rpm": mspec.rpm,
+                    "tpm": mspec.tpm,
+                    "rpd": mspec.rpd,
+                    "effective_max_input_tokens": mspec.effective_max_input_tokens(),
+                },
+                **st,
+            }
+
+        pools_status: dict[str, Any] = {}
+        for pname, pspec in self.config.pools.items():
+            ready_count = sum(
+                1
+                for mid in pspec.models
+                if models_status[mid]["credentials_ready"] and models_status[mid]["status"] == "ready"
+            )
+            pools_status[pname] = {
+                "models": list(pspec.models),
+                "fallback_pool": pspec.fallback_pool,
+                "description": pspec.description,
+                "cursor": self.state.get_pool_cursor(pname),
+                "ready_models": ready_count,
+                "total_models": len(pspec.models),
+            }
+
+        return {
+            "reset_policy": self.config.reset_policy.model_dump(),
+            "scheduler": self.config.scheduler.model_dump(),
+            "pools": pools_status,
+            "models": models_status,
+        }

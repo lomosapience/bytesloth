@@ -27,8 +27,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
        fi \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy application code plus default plugins & local hub registry (volume-mountable at runtime)
+# Copy application code plus default config, plugins & local hub registry (volume-mountable at runtime)
 COPY app/ ./app/
+COPY config/ ./config/
 COPY plugins/ ./plugins/
 COPY hub_registry/ ./hub_registry/
 

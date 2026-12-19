@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 import uuid
@@ -17,6 +18,7 @@ import httpx
 from pydantic import BaseModel
 
 from app.config import Settings
+from app.core.llm_router import LLMRouter, RouterExhaustedError
 from app.core.persistence import atomic_write_json
 from app.models import (
     ModelProviderConfig,
@@ -293,6 +295,7 @@ class ModelRouter:
         cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS,
         probe_timeout_seconds: float = FAST_PROBE_TIMEOUT_SECONDS,
         http_transport: httpx.AsyncBaseTransport | None = None,
+        pool_router: LLMRouter | None = None,
     ) -> None:
         self.settings = settings
         self.chain_path = chain_path or (settings.data_path / "models_chain.json")
@@ -309,7 +312,28 @@ class ModelRouter:
         self._active_model: str = ""
         self._using_fallback: bool = True
 
+        self.pool_router: LLMRouter | None = pool_router or self._init_pool_router()
         self._load_or_seed()
+
+    def _init_pool_router(self) -> LLMRouter | None:
+        if not self.settings.llm_router_enabled:
+            return None
+        cfg_path = self.settings.llm_router_config_path
+        if not cfg_path.is_file():
+            return None
+        try:
+            env_map = dict(os.environ)
+            # Keep Settings.gemini_api_key authoritative so offline tests with gemini_api_key="" stay isolated
+            env_map["GEMINI_API_KEY"] = self.settings.gemini_api_key.strip()
+            return LLMRouter.from_file(
+                cfg_path,
+                state_path=self.settings.data_path / "llm_router_state.json",
+                env=env_map,
+                http_transport=self._http_transport,
+            )
+        except Exception as exc:
+            logger.warning("Failed to initialize config-driven LLMRouter from %s: %s", cfg_path, exc)
+            return None
 
     # ---- Persistence & Zero-Breakage Auto-Seeding ----
 
@@ -415,7 +439,16 @@ class ModelRouter:
         raise KeyError(f"Unknown model provider: {provider_id!r}")
 
     def has_enabled_providers(self) -> bool:
-        return any(p.enabled for p in self._providers)
+        if any(p.enabled for p in self._providers):
+            return True
+        if not self._providers and self.pool_router is not None:
+            return self.pool_router.has_configured_credentials()
+        return False
+
+    def get_pool_router_status(self) -> dict[str, Any] | None:
+        if self.pool_router is None:
+            return None
+        return self.pool_router.get_status_payload()
 
     def add_provider(self, req: ModelProviderCreateRequest) -> ModelProviderConfig:
         slug = re.sub(r"[^a-z0-9]+", "_", req.name.lower()).strip("_")[:24] or "provider"
@@ -681,6 +714,7 @@ class ModelRouter:
                 for k, v in BRAIN_POWER_PROFILES.items()
             },
             "providers": [self.serialize_provider(p) for p in self._providers],
+            "pool_router": self.get_pool_router_status(),
             "fallback_tier": {
                 "name": "On-Device Autonomous Soul",
                 "model": "autonomous-soul",
@@ -1009,7 +1043,94 @@ class ModelRouter:
         data = extract_json_object(str(content))
         return schema_cls.model_validate(data)
 
-    # ---- Unified Priority Failover Entrypoint ----
+    # ---- Unified Pool + Priority Failover Entrypoints ----
+
+    async def generate(
+        self,
+        prompt: str,
+        *,
+        pool: str = "pulse",
+        system_prompt: str = "",
+        temperature: float = 0.85,
+        max_output_tokens: int = 260,
+        timeout_override: float | None = None,
+        image_bytes: bytes | None = None,
+        image_mime: str = "image/png",
+    ) -> str | None:
+        """Plain-text generation routed through the config-driven pool router."""
+        if self.pool_router is None or not self.pool_router.has_configured_credentials(pool):
+            return None
+        try:
+            resp = await self.pool_router.generate(
+                prompt,
+                pool=pool,
+                system_prompt=system_prompt,
+                temperature=temperature,
+                max_output_tokens=max_output_tokens,
+                timeout_sec=timeout_override,
+                image_bytes=image_bytes,
+                image_mime=image_mime,
+            )
+            self._active_provider_id = f"pool:{resp.provider_id}"
+            self._active_provider_name = f"{resp.provider_id} ({resp.resolved_pool})"
+            self._active_model = resp.model_id
+            self._using_fallback = False
+            return resp.text
+        except RouterExhaustedError as exc:
+            logger.warning("Pool router exhausted for plain generate (pool='%s'): %s", pool, exc)
+            return None
+
+    async def _try_pool_router_structured(
+        self,
+        schema_cls: type[TModel],
+        *,
+        pool: str,
+        system_instruction: str,
+        user_prompt: str,
+        temperature: float,
+        max_output_tokens: int,
+        timeout_override: float | None,
+        image_bytes: bytes | None,
+        image_mime: str,
+    ) -> LLMCompletionResult | None:
+        if self.pool_router is None:
+            return None
+        if self._providers and not any(p.enabled for p in self._providers):
+            return None
+        eff_pool = (
+            pool
+            if pool in self.pool_router.config.pools
+            else ("pulse" if "pulse" in self.pool_router.config.pools else next(iter(self.pool_router.config.pools), ""))
+        )
+        if not eff_pool or not self.pool_router.has_configured_credentials(eff_pool):
+            return None
+        try:
+            resp = await self.pool_router.generate_structured(
+                schema_cls,
+                pool=eff_pool,
+                system_instruction=system_instruction,
+                user_prompt=user_prompt,
+                temperature=temperature,
+                max_output_tokens=max_output_tokens,
+                timeout_sec=timeout_override,
+                image_bytes=image_bytes,
+                image_mime=image_mime,
+            )
+            self._active_provider_id = f"pool:{resp.provider_id}"
+            self._active_provider_name = f"{resp.provider_id} ({resp.resolved_pool})"
+            self._active_model = resp.model_id
+            self._using_fallback = False
+            return LLMCompletionResult(
+                parsed=resp.parsed,
+                provider_id=f"pool:{resp.provider_id}",
+                provider_name=f"{resp.provider_id} ({resp.resolved_pool})",
+                provider_type=resp.provider_type,
+                model=resp.model_id,
+                latency_ms=resp.latency_ms,
+            )
+        except RouterExhaustedError as exc:
+            logger.warning("Config-driven LLMRouter exhausted for pool '%s': %s", eff_pool, exc)
+            return None
 
     async def generate_structured(
         self,
@@ -1022,17 +1143,74 @@ class ModelRouter:
         timeout_override: float | None = None,
         image_bytes: bytes | None = None,
         image_mime: str = "image/png",
+        pool: str | None = None,
     ) -> LLMCompletionResult | None:
-        """Iterate enabled providers in ascending priority (1..N) with circuit-breaker failover."""
+        """Route across local/priority providers and the config-driven pool router with circuit-breaker failover."""
         ordered = sorted(
             (p for p in self._providers if p.enabled),
             key=lambda p: (p.priority, p.id),
         )
-        if not ordered:
-            self.mark_fallback_active()
-            return None
+        local_openai = [p for p in ordered if p.provider_type == "openai_compat"]
+        other_providers = [p for p in ordered if p.provider_type != "openai_compat"]
 
-        for provider in ordered:
+        # 1. Try any enabled local/custom OpenAI-compatible providers in models_chain.json first
+        for provider in local_openai:
+            if self.is_in_cooldown(provider.id):
+                continue
+            eff_timeout = float(
+                min(provider.timeout_sec, timeout_override)
+                if timeout_override is not None
+                else provider.timeout_sec
+            )
+            t0 = time.perf_counter()
+            try:
+                parsed = await self._invoke_openai_compat(
+                    provider,
+                    schema_cls,
+                    system_instruction=system_instruction,
+                    user_prompt=user_prompt,
+                    temperature=temperature,
+                    max_output_tokens=max_output_tokens,
+                    timeout_sec=eff_timeout,
+                )
+                latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+                self._mark_success(provider, latency_ms)
+                return LLMCompletionResult(
+                    parsed=parsed,
+                    provider_id=provider.id,
+                    provider_name=provider.name,
+                    provider_type=provider.provider_type,
+                    model=provider.model,
+                    latency_ms=latency_ms,
+                )
+            except Exception as exc:
+                err_msg = f"{type(exc).__name__}: {exc}"
+                logger.warning(
+                    "Provider '%s' (%s, priority %d) failed; entering cooldown: %s",
+                    provider.name,
+                    provider.model,
+                    provider.priority,
+                    err_msg,
+                )
+                self._mark_failure(provider, err_msg, cooldown=True)
+
+        # 2. Route through the config-driven pool router (round-robin, TPM guard, 429 RPD/RPM breaker, fallback_pool)
+        pool_result = await self._try_pool_router_structured(
+            schema_cls,
+            pool=pool or "pulse",
+            system_instruction=system_instruction,
+            user_prompt=user_prompt,
+            temperature=temperature,
+            max_output_tokens=max_output_tokens,
+            timeout_override=timeout_override,
+            image_bytes=image_bytes,
+            image_mime=image_mime,
+        )
+        if pool_result is not None:
+            return pool_result
+
+        # 3. Fallback to any remaining legacy chain providers (if pool router was disabled or unconfigured)
+        for provider in other_providers:
             if self.is_in_cooldown(provider.id):
                 logger.debug(
                     "Skipping provider '%s' (priority %d): in cooldown for %ds",
@@ -1049,28 +1227,17 @@ class ModelRouter:
             )
             t0 = time.perf_counter()
             try:
-                if provider.provider_type == "gemini_native":
-                    parsed = await self._invoke_gemini_native(
-                        provider,
-                        schema_cls,
-                        system_instruction=system_instruction,
-                        user_prompt=user_prompt,
-                        temperature=temperature,
-                        max_output_tokens=max_output_tokens,
-                        timeout_sec=eff_timeout,
-                        image_bytes=image_bytes,
-                        image_mime=image_mime,
-                    )
-                else:
-                    parsed = await self._invoke_openai_compat(
-                        provider,
-                        schema_cls,
-                        system_instruction=system_instruction,
-                        user_prompt=user_prompt,
-                        temperature=temperature,
-                        max_output_tokens=max_output_tokens,
-                        timeout_sec=eff_timeout,
-                    )
+                parsed = await self._invoke_gemini_native(
+                    provider,
+                    schema_cls,
+                    system_instruction=system_instruction,
+                    user_prompt=user_prompt,
+                    temperature=temperature,
+                    max_output_tokens=max_output_tokens,
+                    timeout_sec=eff_timeout,
+                    image_bytes=image_bytes,
+                    image_mime=image_mime,
+                )
                 latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
                 self._mark_success(provider, latency_ms)
                 return LLMCompletionResult(

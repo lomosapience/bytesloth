@@ -1,0 +1,432 @@
+"""Provider abstraction layer and built-in LLM adapters (Gemini + OpenAI-compatible)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+from collections.abc import Mapping
+from typing import Any, Literal, Protocol, runtime_checkable
+
+import httpx
+
+from app.core.llm_router.config import ModelSpec, ProviderSpec
+
+RateLimitKind = Literal["rpm", "tpm", "rpd", "unknown"]
+
+_RETRY_AFTER_RE = re.compile(r"retry\s*(?:in|after)?\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(s|sec|seconds|m|min|h|hr)?", re.I)
+
+
+class ProviderError(RuntimeError):
+    """Base error raised by any LLM provider adapter."""
+
+
+class MissingCredentialsError(ProviderError):
+    """Raised when a provider's required `api_key_env` environment variable is unset/empty."""
+
+
+class RateLimitError(ProviderError):
+    """Generic 429 / quota-limit error normalized across all provider adapters."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: RateLimitKind = "unknown",
+        retry_after_sec: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.kind: RateLimitKind = kind
+        self.retry_after_sec: float | None = retry_after_sec
+
+
+def parse_retry_after_seconds(raw_header: str | None, error_text: str = "") -> float | None:
+    """Extract Retry-After duration in seconds from HTTP header or error body."""
+    if raw_header:
+        val = str(raw_header).strip()
+        try:
+            return max(1.0, float(val))
+        except ValueError:
+            pass
+    m = _RETRY_AFTER_RE.search(error_text or "")
+    if m:
+        num = float(m.group(1))
+        unit = (m.group(2) or "s").lower()
+        if unit.startswith("h"):
+            return max(1.0, num * 3600.0)
+        if unit.startswith("m"):
+            return max(1.0, num * 60.0)
+        return max(1.0, num)
+    return None
+
+
+def classify_rate_limit_kind(
+    error_text: str, retry_after_sec: float | None = None
+) -> RateLimitKind:
+    """Distinguish daily quota exhaustion (RPD) from per-minute limits (RPM / TPM)."""
+    low = (error_text or "").lower()
+    if any(
+        tok in low
+        for tok in (
+            "per day",
+            "per_day",
+            "requestsperday",
+            "generaterequestsperday",
+            "daily limit",
+            "daily quota",
+            "daily request",
+            "rpd",
+            "quota exceeded for metric",
+            "free_tier_requests",
+            "limit_rpd",
+        )
+    ):
+        # Distinguish minute-level metric names that also contain "quota exceeded for metric"
+        if "perminute" in low or "per_minute" in low or "per minute" in low:
+            return "tpm" if "token" in low else "rpm"
+        return "rpd"
+
+    if retry_after_sec is not None and retry_after_sec >= 1800.0:
+        return "rpd"
+
+    if any(
+        tok in low
+        for tok in (
+            "tokens per minute",
+            "tokens_per_minute",
+            "input_token_count",
+            "tokensperminute",
+            "tpm",
+            "token limit",
+        )
+    ):
+        return "tpm"
+
+    if any(
+        tok in low
+        for tok in (
+            "per minute",
+            "per_minute",
+            "requestsperminute",
+            "rpm",
+            "rate limit",
+            "rate_limit",
+            "too many requests",
+            "429",
+            "resource_exhausted",
+        )
+    ):
+        return "rpm"
+
+    return "unknown"
+
+
+def is_rate_limit_exception(exc: BaseException) -> bool:
+    if isinstance(exc, RateLimitError):
+        return True
+    status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    if status == 429:
+        return True
+    low = f"{type(exc).__name__}: {exc}".lower()
+    return any(
+        tok in low
+        for tok in (
+            "429",
+            "resource_exhausted",
+            "rate limit",
+            "rate_limit",
+            "too many requests",
+            "quota exceeded",
+            "insufficient_quota",
+        )
+    )
+
+
+def resolve_api_key(
+    provider: ProviderSpec,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve a provider's API key strictly from its configured `api_key_env` variable."""
+    env_var = (provider.api_key_env or "").strip()
+    if not env_var:
+        return ""
+    source = env if env is not None else os.environ
+    return str(source.get(env_var, "") or "").strip()
+
+
+def normalize_base_url(raw_url: str) -> str:
+    url = (raw_url or "").strip().rstrip("/")
+    for suffix in ("/chat/completions", "/models"):
+        if url.endswith(suffix):
+            url = url[: -len(suffix)].rstrip("/")
+    return url
+
+
+@runtime_checkable
+class LLMProviderAdapter(Protocol):
+    """Minimal provider-agnostic interface implemented by every LLM backend adapter."""
+
+    async def generate(
+        self,
+        prompt: str,
+        system_prompt: str,
+        model_config: ModelSpec,
+        **kwargs: Any,
+    ) -> str:
+        """Generate a raw text (or JSON text) completion for `prompt` using `model_config`."""
+        ...
+
+
+class GeminiAdapter:
+    """Google AI Studio (`google-genai` SDK) adapter resolving credentials from `api_key_env`."""
+
+    def __init__(
+        self,
+        provider_spec: ProviderSpec,
+        *,
+        env: Mapping[str, str] | None = None,
+    ) -> None:
+        self.provider_spec = provider_spec
+        self._env = env
+        self._clients: dict[str, Any] = {}
+
+    def _get_client(self, api_key: str) -> Any:
+        if api_key not in self._clients:
+            from google import genai
+
+            self._clients[api_key] = genai.Client(api_key=api_key)
+        return self._clients[api_key]
+
+    @staticmethod
+    def _clean_schema(node: Any) -> Any:
+        if isinstance(node, dict):
+            return {
+                k: GeminiAdapter._clean_schema(v)
+                for k, v in node.items()
+                if k not in {"default", "additionalProperties", "additional_properties"}
+            }
+        if isinstance(node, list):
+            return [GeminiAdapter._clean_schema(item) for item in node]
+        return node
+
+    async def generate(
+        self,
+        prompt: str,
+        system_prompt: str,
+        model_config: ModelSpec,
+        **kwargs: Any,
+    ) -> str:
+        api_key = resolve_api_key(self.provider_spec, self._env)
+        if not api_key:
+            raise MissingCredentialsError(
+                f"Environment variable '{self.provider_spec.api_key_env}' is not set for Gemini provider."
+            )
+
+        from google.genai import types
+
+        client = self._get_client(api_key)
+        temperature = float(kwargs.get("temperature", 0.85))
+        max_output_tokens = int(kwargs.get("max_output_tokens", 260))
+        timeout_sec = float(kwargs.get("timeout_sec") or self.provider_spec.timeout_sec)
+        image_bytes: bytes | None = kwargs.get("image_bytes")
+        image_mime: str = str(kwargs.get("image_mime") or "image/png")
+        response_schema: dict[str, Any] | None = kwargs.get("response_schema")
+
+        contents: Any = prompt
+        if image_bytes is not None and model_config.supports_vision:
+            contents = [prompt, types.Part.from_bytes(data=image_bytes, mime_type=image_mime)]
+
+        cfg_kwargs: dict[str, Any] = {
+            "temperature": temperature,
+            "max_output_tokens": max_output_tokens,
+        }
+        # Some Gemma models reject system_instruction; prepend safely if needed or pass normally
+        is_gemma = model_config.model_name.lower().startswith("gemma-")
+        if system_prompt.strip():
+            if is_gemma:
+                prefix = f"Instructions:\n{system_prompt.strip()}\n\nUser Request:\n"
+                if isinstance(contents, list):
+                    contents = [prefix + str(contents[0]), *contents[1:]]
+                else:
+                    contents = prefix + str(contents)
+            else:
+                cfg_kwargs["system_instruction"] = system_prompt.strip()
+
+        if response_schema is not None and not is_gemma:
+            cfg_kwargs["response_mime_type"] = "application/json"
+            cfg_kwargs["response_schema"] = self._clean_schema(response_schema)
+        elif response_schema is not None and is_gemma:
+            schema_note = (
+                "\n\nIMPORTANT: Reply ONLY with one valid JSON object matching this JSON Schema:\n"
+                + json.dumps(response_schema, ensure_ascii=True)
+            )
+            if isinstance(contents, list):
+                contents = [str(contents[0]) + schema_note, *contents[1:]]
+            else:
+                contents = str(contents) + schema_note
+
+        try:
+            coro = asyncio.to_thread(
+                client.models.generate_content,
+                model=model_config.model_name,
+                contents=contents,
+                config=types.GenerateContentConfig(**cfg_kwargs),
+            )
+            response = await asyncio.wait_for(coro, timeout=timeout_sec)
+        except Exception as exc:
+            err_str = f"{type(exc).__name__}: {exc}"
+            if is_rate_limit_exception(exc):
+                retry_sec = parse_retry_after_seconds(None, err_str)
+                kind = classify_rate_limit_kind(err_str, retry_sec)
+                raise RateLimitError(err_str, kind=kind, retry_after_sec=retry_sec) from exc
+            raise ProviderError(err_str) from exc
+
+        text = (getattr(response, "text", None) or "").strip()
+        if not text:
+            parsed = getattr(response, "parsed", None)
+            if parsed is not None:
+                if hasattr(parsed, "model_dump_json"):
+                    return str(parsed.model_dump_json())
+                return json.dumps(parsed, ensure_ascii=True)
+            raise ProviderError(f"Gemini model '{model_config.model_name}' returned empty text.")
+        return text
+
+
+class OpenAICompatibleAdapter:
+    """Generic HTTP OpenAI-compatible adapter (OpenRouter, Groq, DeepSeek, Ollama, LM Studio, etc.)."""
+
+    def __init__(
+        self,
+        provider_spec: ProviderSpec,
+        *,
+        env: Mapping[str, str] | None = None,
+        http_transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self.provider_spec = provider_spec
+        self._env = env
+        self._http_transport = http_transport
+
+    def _make_client(self, timeout_sec: float) -> httpx.AsyncClient:
+        if self._http_transport is not None:
+            return httpx.AsyncClient(timeout=timeout_sec, transport=self._http_transport)
+        return httpx.AsyncClient(timeout=timeout_sec)
+
+    async def generate(
+        self,
+        prompt: str,
+        system_prompt: str,
+        model_config: ModelSpec,
+        **kwargs: Any,
+    ) -> str:
+        base_url = normalize_base_url(self.provider_spec.base_url)
+        if not base_url:
+            raise ProviderError("OpenAI-compatible provider requires a non-empty `base_url`.")
+
+        api_key = resolve_api_key(self.provider_spec, self._env)
+        if self.provider_spec.api_key_env.strip() and not api_key:
+            raise MissingCredentialsError(
+                f"Environment variable '{self.provider_spec.api_key_env}' is not set."
+            )
+
+        temperature = float(kwargs.get("temperature", 0.85))
+        max_output_tokens = int(kwargs.get("max_output_tokens", 260))
+        timeout_sec = float(kwargs.get("timeout_sec") or self.provider_spec.timeout_sec)
+        response_schema: dict[str, Any] | None = kwargs.get("response_schema")
+
+        sys_text = system_prompt.strip()
+        if response_schema is not None:
+            schema_json = json.dumps(response_schema, ensure_ascii=True)
+            sys_text = (
+                f"{sys_text}\n\n"
+                f"IMPORTANT: Respond ONLY with a single valid JSON object matching this JSON Schema "
+                f"(no markdown fences, no commentary):\n{schema_json}"
+            ).strip()
+
+        messages: list[dict[str, str]] = []
+        if sys_text:
+            messages.append({"role": "system", "content": sys_text})
+        messages.append({"role": "user", "content": prompt})
+
+        headers: dict[str, str] = {"Content-Type": "application/json", "Accept": "application/json"}
+        headers.update(self.provider_spec.extra_headers)
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        payload: dict[str, Any] = {
+            "model": model_config.model_name,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_output_tokens,
+        }
+        if response_schema is not None:
+            payload["response_format"] = {"type": "json_object"}
+
+        try:
+            async with self._make_client(timeout_sec) as client:
+                resp = await client.post(
+                    f"{base_url}/chat/completions", headers=headers, json=payload
+                )
+                if resp.status_code in (400, 422) and "response_format" in payload:
+                    retry_payload = dict(payload)
+                    retry_payload.pop("response_format", None)
+                    resp = await client.post(
+                        f"{base_url}/chat/completions", headers=headers, json=retry_payload
+                    )
+        except Exception as exc:
+            raise ProviderError(f"{type(exc).__name__}: {exc}") from exc
+
+        if resp.status_code == 429:
+            body_text = resp.text[:400]
+            retry_sec = parse_retry_after_seconds(resp.headers.get("Retry-After"), body_text)
+            kind = classify_rate_limit_kind(body_text, retry_sec)
+            raise RateLimitError(
+                f"HTTP 429 from {base_url} ({model_config.model_name}): {body_text}",
+                kind=kind,
+                retry_after_sec=retry_sec,
+            )
+
+        if resp.status_code >= 400:
+            raise ProviderError(
+                f"HTTP {resp.status_code} from {base_url} ({model_config.model_name}): {resp.text[:300]}"
+            )
+
+        body = resp.json()
+        choices = body.get("choices") or []
+        if not choices:
+            raise ProviderError("OpenAI-compatible response contained no choices.")
+        msg = choices[0].get("message") or {}
+        content = msg.get("content") or ""
+        if isinstance(content, list):
+            content = "".join(
+                str(part.get("text", "")) for part in content if isinstance(part, dict)
+            )
+        text = str(content).strip()
+        if not text:
+            raise ProviderError("OpenAI-compatible response returned empty message content.")
+        return text
+
+
+def create_adapter(
+    provider_spec: ProviderSpec,
+    *,
+    env: Mapping[str, str] | None = None,
+    http_transport: httpx.AsyncBaseTransport | None = None,
+    custom_adapters: Mapping[str, LLMProviderAdapter] | None = None,
+    provider_id: str = "",
+) -> LLMProviderAdapter:
+    """Instantiate or resolve an adapter cleanly by provider_id or `provider_spec.type`."""
+    if custom_adapters:
+        if provider_id and provider_id in custom_adapters:
+            return custom_adapters[provider_id]
+        if provider_spec.type in custom_adapters:
+            return custom_adapters[provider_spec.type]
+
+    if provider_spec.type == "gemini":
+        return GeminiAdapter(provider_spec, env=env)
+    if provider_spec.type in {"openai_compatible", "openai_compat"}:
+        return OpenAICompatibleAdapter(provider_spec, env=env, http_transport=http_transport)
+    raise ValueError(
+        f"Unsupported LLM provider type '{provider_spec.type}'. "
+        "Use 'gemini', 'openai_compatible', or register a custom adapter."
+    )

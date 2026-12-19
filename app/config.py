@@ -29,6 +29,8 @@ class Settings(BaseSettings):
     llm_provider_name: str = "Local LLM"
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash-lite"
+    llm_router_config: str = "config/llm_router.yaml"
+    llm_router_enabled: bool = True
 
     # Local clock, AI brain refresh, animation ticker, daily evolution & sleep schedule (24h HH:MM)
     timezone: str = "Europe/Stockholm"
@@ -90,6 +92,10 @@ class Settings(BaseSettings):
     @property
     def hub_registry_path(self) -> Path:
         return self.resolve_path(self.hub_registry_dir)
+
+    @property
+    def llm_router_config_path(self) -> Path:
+        return self.resolve_path(self.llm_router_config)
 
 
 @lru_cache(maxsize=1)
