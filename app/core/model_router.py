@@ -18,7 +18,12 @@ import httpx
 from pydantic import BaseModel
 
 from app.config import Settings
-from app.core.llm_router import LLMRouter, RouterExhaustedError
+from app.core.llm_router import (
+    DEFAULT_POOL_BUDGETS,
+    LLMRouter,
+    PoolBudget,
+    RouterExhaustedError,
+)
 from app.core.persistence import atomic_write_json
 from app.models import (
     ModelProviderConfig,
@@ -37,90 +42,6 @@ TRANSIENT_COOLDOWN_STEPS = (60.0, 120.0, 300.0)
 QUOTA_COOLDOWN_STEPS = (900.0, 1800.0, 3600.0)  # 15m -> 30m -> 60m for 429/quota exhaustion
 FAST_PROBE_TIMEOUT_SECONDS = 1.5
 PROBE_CACHE_TTL_SECONDS = 25.0
-
-
-@dataclass(frozen=True)
-class BrainPowerProfile:
-    """Resource/cadence profile controlling how deeply & frequently ByteSloth thinks and evolves."""
-
-    level: str  # "eco" | "balanced" | "turbo"
-    label: str
-    refresh_interval_minutes: int | None  # None = use Settings.refresh_interval_minutes
-    memory_limit: int
-    recent_log_limit: int
-    brain_max_output_tokens: int
-    reflection_interval: int
-    deck_refresh_hours: int
-    deck_items_per_bucket: int
-    evolution_interval_hours: int
-    evolution_max_output_tokens: int
-
-    def effective_refresh_minutes(self, configured_default: int = 15) -> int:
-        if self.refresh_interval_minutes is None:
-            return max(1, int(configured_default))
-        return max(1, int(self.refresh_interval_minutes))
-
-    def to_dict(self, configured_default: int = 15) -> dict[str, Any]:
-        return {
-            "level": self.level,
-            "label": self.label,
-            "refresh_interval_minutes": self.effective_refresh_minutes(configured_default),
-            "memory_limit": self.memory_limit,
-            "recent_log_limit": self.recent_log_limit,
-            "brain_max_output_tokens": self.brain_max_output_tokens,
-            "reflection_interval": self.reflection_interval,
-            "deck_refresh_hours": self.deck_refresh_hours,
-            "deck_items_per_bucket": self.deck_items_per_bucket,
-            "evolution_interval_hours": self.evolution_interval_hours,
-            "evolution_max_output_tokens": self.evolution_max_output_tokens,
-        }
-
-
-BRAIN_POWER_PROFILES: dict[str, BrainPowerProfile] = {
-    "eco": BrainPowerProfile(
-        level="eco",
-        label="Eco (Minimal Tokens)",
-        refresh_interval_minutes=None,
-        memory_limit=6,
-        recent_log_limit=8,
-        brain_max_output_tokens=260,
-        reflection_interval=6,
-        deck_refresh_hours=6,
-        deck_items_per_bucket=5,
-        evolution_interval_hours=24,
-        evolution_max_output_tokens=800,
-    ),
-    "balanced": BrainPowerProfile(
-        level="balanced",
-        label="Balanced",
-        refresh_interval_minutes=10,
-        memory_limit=12,
-        recent_log_limit=14,
-        brain_max_output_tokens=360,
-        reflection_interval=4,
-        deck_refresh_hours=3,
-        deck_items_per_bucket=8,
-        evolution_interval_hours=12,
-        evolution_max_output_tokens=1000,
-    ),
-    "turbo": BrainPowerProfile(
-        level="turbo",
-        label="Turbo (Local / Unlimited)",
-        refresh_interval_minutes=5,
-        memory_limit=20,
-        recent_log_limit=20,
-        brain_max_output_tokens=512,
-        reflection_interval=2,
-        deck_refresh_hours=1,
-        deck_items_per_bucket=12,
-        evolution_interval_hours=6,
-        evolution_max_output_tokens=1200,
-    ),
-}
-
-
-def get_brain_power_profile(level: str | None) -> BrainPowerProfile:
-    return BRAIN_POWER_PROFILES.get(str(level or "eco").strip().lower(), BRAIN_POWER_PROFILES["eco"])
 
 
 def classify_failure_cooldown(
@@ -315,11 +236,21 @@ class ModelRouter:
         self.pool_router: LLMRouter | None = pool_router or self._init_pool_router()
         self._load_or_seed()
 
+    def _resolve_pool_config_path(self) -> Path | None:
+        """Prefer git-ignored `./data/config/llm_router.yaml` live override, else `LLM_ROUTER_CONFIG`."""
+        data_override = self.settings.data_path / "config" / "llm_router.yaml"
+        if data_override.is_file():
+            return data_override
+        cfg_path = self.settings.llm_router_config_path
+        if cfg_path.is_file():
+            return cfg_path
+        return None
+
     def _init_pool_router(self) -> LLMRouter | None:
         if not self.settings.llm_router_enabled:
             return None
-        cfg_path = self.settings.llm_router_config_path
-        if not cfg_path.is_file():
+        cfg_path = self._resolve_pool_config_path()
+        if cfg_path is None:
             return None
         try:
             env_map = dict(os.environ)
@@ -334,6 +265,24 @@ class ModelRouter:
         except Exception as exc:
             logger.warning("Failed to initialize config-driven LLMRouter from %s: %s", cfg_path, exc)
             return None
+
+    def reload_pool_router(self) -> dict[str, Any] | None:
+        """Hot-reload `llm_router.yaml` (preserving persistent RPD/cursor state in `./data/`)."""
+        if not self.settings.llm_router_enabled:
+            self.pool_router = None
+            return None
+        cfg_path = self._resolve_pool_config_path()
+        if cfg_path is None:
+            raise FileNotFoundError("No llm_router.yaml configuration file found.")
+        env_map = dict(os.environ)
+        env_map["GEMINI_API_KEY"] = self.settings.gemini_api_key.strip()
+        self.pool_router = LLMRouter.from_file(
+            cfg_path,
+            state_path=self.settings.data_path / "llm_router_state.json",
+            env=env_map,
+            http_transport=self._http_transport,
+        )
+        return self.pool_router.get_status_payload()
 
     # ---- Persistence & Zero-Breakage Auto-Seeding ----
 
@@ -505,7 +454,6 @@ class ModelRouter:
             timeout_sec=float(req.timeout_sec),
             enabled=bool(req.enabled),
             priority=max(1, target_prio),
-            brain_power=req.brain_power,
         )
         insert_idx = min(len(self._providers), max(0, provider.priority - 1))
         self._providers.insert(insert_idx, provider)
@@ -535,8 +483,6 @@ class ModelRouter:
             prov.timeout_sec = float(req.timeout_sec)
         if req.enabled is not None:
             prov.enabled = bool(req.enabled)
-        if req.brain_power is not None:
-            prov.brain_power = req.brain_power
 
         if prov.provider_type == "openai_compat" and not prov.base_url:
             raise ValueError("Base URL is required for OpenAI-compatible providers.")
@@ -674,36 +620,34 @@ class ModelRouter:
         )
         return ordered[0] if ordered else None
 
-    def get_active_brain_power(self) -> BrainPowerProfile:
-        """Resolve the active BrainPowerProfile from the active (or next ready) provider."""
-        prov = self.get_active_provider()
-        if prov is None:
-            return BRAIN_POWER_PROFILES["eco"]
-        return get_brain_power_profile(prov.brain_power)
+    def get_pool_budget(self, pool: str = "pulse") -> PoolBudget:
+        """Return configured per-pool prompt/token budget (single source of truth)."""
+        if self.pool_router is not None:
+            return self.pool_router.get_pool_budget(pool)
+        return DEFAULT_POOL_BUDGETS.get(pool, PoolBudget())
+
+    def get_evolution_interval_hours(self) -> int:
+        if self.pool_router is not None:
+            return int(self.pool_router.config.scheduler.evolution_interval_hours)
+        return 24
 
     def get_active_brain_info(self) -> dict[str, Any]:
-        profile = self.get_active_brain_power()
+        cadence_min = self.get_pool_refresh_minutes() or int(self.settings.refresh_interval_minutes)
         if not self._using_fallback and self._active_provider_name:
             return {
                 "mode": "llm",
                 "provider_id": self._active_provider_id,
                 "provider_name": self._active_provider_name,
                 "model": self._active_model,
-                "brain_power": profile.level,
-                "brain_power_label": profile.label,
-                "brain_power_profile": profile.to_dict(self.settings.refresh_interval_minutes),
-                "banner": f"Active Brain: {self._active_provider_name} [{self._active_model}] ({profile.level.upper()})",
+                "cadence_minutes": cadence_min,
+                "banner": f"Active Brain: {self._active_provider_name} [{self._active_model}] ({cadence_min}m)",
             }
         return {
             "mode": "fallback",
             "provider_id": None,
             "provider_name": "On-Device Autonomous Soul",
             "model": self._active_model or "autonomous-soul",
-            "brain_power": "eco",
-            "brain_power_label": "On-Device Autonomous Soul",
-            "brain_power_profile": BRAIN_POWER_PROFILES["eco"].to_dict(
-                self.settings.refresh_interval_minutes
-            ),
+            "cadence_minutes": int(self.settings.refresh_interval_minutes),
             "banner": "Fallback: On-Device Autonomous Soul",
         }
 
@@ -728,8 +672,6 @@ class ModelRouter:
             "timeout_sec": provider.timeout_sec,
             "enabled": provider.enabled,
             "priority": provider.priority,
-            "brain_power": provider.brain_power,
-            "brain_power_label": get_brain_power_profile(provider.brain_power).label,
             "status": effective_status,
             "cooldown_remaining_sec": rem,
             "last_latency_ms": h.last_latency_ms,
@@ -742,10 +684,6 @@ class ModelRouter:
         return {
             "active_brain": self.get_active_brain_info(),
             "cooldown_seconds": int(self.cooldown_seconds),
-            "brain_power_profiles": {
-                k: v.to_dict(self.settings.refresh_interval_minutes)
-                for k, v in BRAIN_POWER_PROFILES.items()
-            },
             "providers": [self.serialize_provider(p) for p in self._providers],
             "pool_router": self.get_pool_router_status(),
             "fallback_tier": {

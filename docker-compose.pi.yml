@@ -23,6 +23,7 @@ services:
       - /dev/spidev0.0:/dev/spidev0.0
       - /dev/gpiochip0:/dev/gpiochip0
     volumes:
+      - ./config:/app/config:ro
       - ./plugins:/app/plugins
       - ./data:/app/data
       - ./hub_registry:/app/hub_registry

@@ -181,12 +181,12 @@ class ByteSlothService:
         task.add_done_callback(self._bg_tasks.discard)
 
     def _schedule_soul_maintenance(self, *, context_summary: str) -> None:
-        """Schedule autonomous reflection or offline caption deck caching using active Brain Power."""
+        """Schedule autonomous reflection or offline caption deck caching using pool budgets."""
         if not self._bg_maintenance_enabled or not self.model_router.has_enabled_providers():
             return
-        power = self.model_router.get_active_brain_power()
+        smart_budget = self.model_router.get_pool_budget("smart")
         reflection_cycles = self.model_router.get_pool_reflection_cycles(
-            self._effective_refresh_minutes(), power.reflection_interval
+            self._effective_refresh_minutes(), 6
         )
         if self.soul.should_reflect(reflection_interval=reflection_cycles):
             async def _run_reflect() -> None:
@@ -196,13 +196,13 @@ class ByteSlothService:
                     logger.warning("Background soul reflection failed: %s", exc)
 
             self._spawn_bg(_run_reflect(), name="bytesloth-soul-reflection")
-        elif self.soul.needs_deck_refresh(refresh_hours=power.deck_refresh_hours):
+        elif self.soul.needs_deck_refresh(refresh_hours=smart_budget.deck_refresh_hours):
             async def _run_deck() -> None:
                 try:
                     await self.soul.refresh_offline_deck(
                         self.model_router,
                         recent_context=context_summary,
-                        items_per_bucket=power.deck_items_per_bucket,
+                        items_per_bucket=smart_budget.deck_items_per_bucket,
                     )
                 except Exception as exc:
                     logger.warning("Background offline deck refresh failed: %s", exc)
@@ -406,14 +406,13 @@ class ByteSlothService:
         payload["soul"] = self.soul.get_soul_payload()
         return payload
 
-    # ---- Loop 1: Slow AI Brain Loop (scales dynamically with active Brain Power) ----
+    # ---- Loop 1: Slow AI Brain Loop (driven by LLM router pulse cadence or Settings default) ----
 
     def _effective_refresh_minutes(self) -> int:
         pool_minutes = self.model_router.get_pool_refresh_minutes()
         if pool_minutes is not None:
             return max(1, int(pool_minutes))
-        power = self.model_router.get_active_brain_power()
-        return power.effective_refresh_minutes(self.settings.refresh_interval_minutes)
+        return max(1, int(self.settings.refresh_interval_minutes))
 
     async def _brain_loop(self) -> None:
         while True:
@@ -429,14 +428,14 @@ class ByteSlothService:
                 logger.exception("Scheduled AI brain cycle failed: %s", exc)
 
     async def _maybe_run_daily_evolution(self) -> None:
-        """Run daily at `EVOLUTION_HOUR` in eco mode, or every 6h/12h when local turbo/balanced LLM is active."""
+        """Run daily at `scheduler.evolution_window` (or `EVOLUTION_HOUR`), or every N hours when configured."""
         if not self.settings.evolution_enabled:
             return
         now_local = datetime.now(self.plugin_manager._tz)
         day_key = now_local.date().isoformat()
-        power = self.model_router.get_active_brain_power()
+        evo_interval_h = self.model_router.get_evolution_interval_hours()
 
-        if power.evolution_interval_hours >= 24:
+        if evo_interval_h >= 24:
             pool_time = self.model_router.get_pool_evolution_time(self.plugin_manager._tz)
             evo_hour, evo_minute = (
                 pool_time if pool_time is not None else (self.settings.evolution_hour, 0)
@@ -446,7 +445,7 @@ class ByteSlothService:
             if self.runtime_store.state.last_evolution_date == day_key:
                 return
         else:
-            # Skip quiet sleep hours for faster turbo/balanced evolution cycles
+            # Skip quiet sleep hours when running sub-daily evolution cadences
             if self._current_frame and self._current_frame.is_sleep:
                 return
             last_iso = self.runtime_store.state.last_evolution_at_iso
@@ -456,7 +455,7 @@ class ByteSlothService:
                     if last_dt.tzinfo is None:
                         last_dt = last_dt.replace(tzinfo=timezone.utc)
                     elapsed_h = (datetime.now(timezone.utc) - last_dt.astimezone(timezone.utc)).total_seconds() / 3600.0
-                    if elapsed_h < float(power.evolution_interval_hours):
+                    if elapsed_h < float(evo_interval_h):
                         return
                 except ValueError:
                     pass
@@ -496,14 +495,13 @@ class ByteSlothService:
         ]
         metrics = compute_daily_metrics(entries, day_key, installed_plugins=plugins_info)
         snapshots = self.evolution.sampler.list_day_snapshots(day_key)
-        power = self.model_router.get_active_brain_power()
         return {
             "enabled": self.settings.evolution_enabled,
             "scheduled_hour": self.settings.evolution_hour,
             "last_evolution_date": self.runtime_store.state.last_evolution_date,
             "last_evolution_at_iso": self.runtime_store.state.last_evolution_at_iso,
-            "brain_power": power.level,
-            "evolution_interval_hours": power.evolution_interval_hours,
+            "evolution_interval_hours": self.model_router.get_evolution_interval_hours(),
+            "evolution_budget": self.model_router.get_pool_budget("evolution").model_dump(),
             "today_metrics": metrics,
             "memories_fed": len(self.soul.memories),
             "snapshots_today": len(snapshots),
@@ -956,9 +954,9 @@ class ByteSlothService:
                     return reconn_payload
 
             active_lp = self.plugin_manager.get_plugin(resolved.active_plugin_id)
-            power = self.model_router.get_active_brain_power()
+            pulse_budget = self.model_router.get_pool_budget("pulse")
             recent_captions = self.history.get_recent_captions(limit=12)
-            recent_log_json = self.history.format_recent_for_llm(limit=power.recent_log_limit)
+            recent_log_json = self.history.format_recent_for_llm(limit=pulse_budget.recent_log_limit)
             result: BrainResult = await self.brain.decide(
                 resolved,
                 active_lp,

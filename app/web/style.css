@@ -1223,6 +1223,13 @@ textarea:focus {
   color: #f85149;
 }
 
+.router-model-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
 .memory-add-row {
   display: grid;
   grid-template-columns: 150px 1fr auto;

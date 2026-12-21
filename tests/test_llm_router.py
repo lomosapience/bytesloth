@@ -105,12 +105,16 @@ def test_default_and_example_yaml_configs_and_validation() -> None:
     ]
     assert cfg.pools["pulse"].fallback_pool is None
 
-    # Exact quota checks including 16K TPM guard on Gemma models
+    # Exact quota checks including 16K TPM guard on Gemma models + per-pool budgets
     assert (cfg.models["gemini-4-hydrogen"].rpm, cfg.models["gemini-4-hydrogen"].tpm, cfg.models["gemini-4-hydrogen"].rpd) == (5, 250000, 20)
     assert (cfg.models["gemini-3.5-flash-lite"].rpm, cfg.models["gemini-3.5-flash-lite"].tpm, cfg.models["gemini-3.5-flash-lite"].rpd) == (15, 250000, 500)
     assert (cfg.models["gemma-4-31b-it"].rpm, cfg.models["gemma-4-31b-it"].tpm, cfg.models["gemma-4-31b-it"].rpd) == (30, 16000, 14400)
     assert cfg.models["gemma-4-31b-it"].effective_max_input_tokens() <= 13600
     assert cfg.models["gemma-4-26b-a4b-it"].effective_max_input_tokens() <= 13600
+    assert cfg.scheduler.evolution_interval_hours == 24
+    assert cfg.effective_pool_budget("evolution").max_output_tokens == 1200
+    assert cfg.effective_pool_budget("smart").max_output_tokens == 480
+    assert cfg.effective_pool_budget("pulse").max_output_tokens == 260
 
     # 2. Multi-provider example config also validates cleanly
     ex_cfg = load_router_config(PROJECT_ROOT / "config" / "llm_router.example.yaml")
@@ -473,3 +477,62 @@ def test_mixing_two_distinct_providers_in_one_pool_and_model_router_integration(
     assert wrapped is not None
     assert wrapped.model == "alpha-1"
     assert mr.get_pool_router_status() is not None
+
+
+def test_llm_router_api_and_reload_endpoint(tmp_path: Path) -> None:
+    import shutil
+    from fastapi.testclient import TestClient
+    from app.core.plugin_manager import PluginManager
+    from app.core.service import ByteSlothService
+    from app.main import create_app
+
+    plugins_dir = tmp_path / "plugins"
+    shutil.copytree(PROJECT_ROOT / "plugins", plugins_dir)
+    data_dir = tmp_path / "data"
+    cfg = Settings(
+        display_backend="mock",
+        gemini_api_key="test-key",
+        plugins_dir=str(plugins_dir),
+        data_dir=str(data_dir),
+        hub_registry_dir=str(PROJECT_ROOT / "hub_registry"),
+    )
+    pm = PluginManager(cfg)
+    pm.update_plugin("weather_outfits", enabled=False)
+    pm.update_plugin("system_vitals", new_settings={"check_connectivity": False})
+    pm.update_plugin("swedish_fika", new_settings={"enable_winter_blues": False})
+    pm.update_plugin("jewish_holidays", new_settings={"use_live_hebcal": False})
+    pm.update_plugin("biathlon", new_settings={"use_live_ical": False})
+
+    app = create_app(cfg, service=ByteSlothService(cfg, plugin_manager=pm), run_scheduler=False)
+    with TestClient(app) as client:
+        r_status = client.get("/api/llm-router")
+        assert r_status.status_code == 200
+        body = r_status.json()
+        assert body["enabled"] is True
+        assert body["pools"]["pulse"]["budget"]["max_output_tokens"] == 260
+
+        # Place live override in ./data/config/llm_router.yaml and hot-reload via API
+        override_dir = data_dir / "config"
+        override_dir.mkdir(parents=True, exist_ok=True)
+        (override_dir / "llm_router.yaml").write_text(
+            "version: 1\n"
+            "providers:\n"
+            "  gemini_free:\n"
+            "    type: gemini\n"
+            "    api_key_env: GEMINI_API_KEY\n"
+            "models:\n"
+            "  m1:\n"
+            "    provider: gemini_free\n"
+            "    model_name: gemini-3.5-flash-lite\n"
+            "pools:\n"
+            "  pulse:\n"
+            "    models: [m1]\n"
+            "    budget:\n"
+            "      max_output_tokens: 777\n",
+            encoding="utf-8",
+        )
+        r_reload = client.post("/api/llm-router/reload")
+        assert r_reload.status_code == 200
+        rel_body = r_reload.json()
+        assert rel_body["ok"] is True
+        assert rel_body["pool_router"]["pools"]["pulse"]["budget"]["max_output_tokens"] == 777

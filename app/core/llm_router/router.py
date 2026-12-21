@@ -25,7 +25,13 @@ from app.core.llm_router.adapters import (
     parse_retry_after_seconds,
     resolve_api_key,
 )
-from app.core.llm_router.config import LLMRouterConfig, ModelSpec, PoolSpec, load_router_config
+from app.core.llm_router.config import (
+    LLMRouterConfig,
+    ModelSpec,
+    PoolBudget,
+    PoolSpec,
+    load_router_config,
+)
 from app.core.llm_router.state import RouterStateStore
 
 logger = logging.getLogger(__name__)
@@ -142,6 +148,7 @@ class LLMRouter:
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.config = config
+        self.config_path: Path | None = None
         self.state = RouterStateStore(state_path=state_path)
         self._env = env
         self._clock = clock or (lambda: datetime.now(timezone.utc))
@@ -169,7 +176,7 @@ class LLMRouter:
         clock: Callable[[], datetime] | None = None,
     ) -> "LLMRouter":
         cfg = load_router_config(config_path)
-        return cls(
+        inst = cls(
             cfg,
             state_path=state_path,
             adapters=adapters,
@@ -177,6 +184,11 @@ class LLMRouter:
             http_transport=http_transport,
             clock=clock,
         )
+        inst.config_path = config_path
+        return inst
+
+    def get_pool_budget(self, pool: str) -> PoolBudget:
+        return self.config.effective_pool_budget(pool)
 
     def _now_utc(self) -> datetime:
         dt = self._clock()
@@ -591,12 +603,19 @@ class LLMRouter:
                 "models": list(pspec.models),
                 "fallback_pool": pspec.fallback_pool,
                 "description": pspec.description,
+                "budget": self.get_pool_budget(pname).model_dump(),
                 "cursor": self.state.get_pool_cursor(pname),
                 "ready_models": ready_count,
                 "total_models": len(pspec.models),
             }
 
         return {
+            "config_path": str(self.config_path) if self.config_path else None,
+            "effective_pulse_interval_minutes": (
+                self.suggested_pulse_interval_minutes("pulse")
+                if "pulse" in self.config.pools
+                else int(self.config.scheduler.pulse_interval_minutes)
+            ),
             "reset_policy": self.config.reset_policy.model_dump(),
             "scheduler": self.config.scheduler.model_dump(),
             "pools": pools_status,

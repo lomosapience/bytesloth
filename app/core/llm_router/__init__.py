@@ -11,8 +11,10 @@ from app.core.llm_router.adapters import (
     classify_rate_limit_kind,
 )
 from app.core.llm_router.config import (
+    DEFAULT_POOL_BUDGETS,
     LLMRouterConfig,
     ModelSpec,
+    PoolBudget,
     PoolSpec,
     ProviderSpec,
     ResetPolicy,
@@ -29,6 +31,7 @@ from app.core.llm_router.router import (
 from app.core.llm_router.state import RouterStateStore, compute_reset_window
 
 __all__ = [
+    "DEFAULT_POOL_BUDGETS",
     "GeminiAdapter",
     "LLMProviderAdapter",
     "LLMRouter",
@@ -36,6 +39,7 @@ __all__ = [
     "MissingCredentialsError",
     "ModelSpec",
     "OpenAICompatibleAdapter",
+    "PoolBudget",
     "PoolSpec",
     "ProviderError",
     "ProviderSpec",

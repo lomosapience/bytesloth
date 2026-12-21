@@ -17,6 +17,7 @@ scheduler:
   timezone: "America/Los_Angeles"
   evolution_window: "00:05"        # Run daily Evolution shortly after quota reset (00:05 PT)
   evolution_cron: "5 0 * * *"
+  evolution_interval_hours: 24     # 24 = once daily after evolution_window (lower e.g. 6 for local Ollama)
   smart_interval_minutes: 15
   pulse_interval_minutes: 5        # Routine e-ink refresh cadence driven by the `pulse` pool
   reflection_target_minutes: 90    # Soul reflection ~every 90 min regardless of cadence (protects `smart` RPD)
@@ -158,6 +159,13 @@ pools:
       - gemini-helium
       - gemini-3.8-flash
     fallback_pool: smart
+    budget:
+      memory_limit: 20
+      recent_log_limit: 20
+      max_output_tokens: 1200
+      shared_sprite_limit: 32
+      deck_refresh_hours: 6
+      deck_items_per_bucket: 8
 
   smart:
     description: "Direct chat / Telegram conversations and deeper thoughts every 15-20 min"
@@ -168,6 +176,13 @@ pools:
       - gemini-helium
       - gemini-4-hydrogen
     fallback_pool: pulse
+    budget:
+      memory_limit: 14
+      recent_log_limit: 16
+      max_output_tokens: 480
+      shared_sprite_limit: 32
+      deck_refresh_hours: 4
+      deck_items_per_bucket: 8
 
   pulse:
     description: "Frequent e-ink status updates, news, transit, and weather quips"
@@ -177,3 +192,10 @@ pools:
       - gemma-4-31b-it
       - gemma-4-26b-a4b-it
     fallback_pool: null
+    budget:
+      memory_limit: 8
+      recent_log_limit: 10
+      max_output_tokens: 260
+      shared_sprite_limit: 24
+      deck_refresh_hours: 6
+      deck_items_per_bucket: 6

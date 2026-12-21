@@ -1,8 +1,9 @@
-"""Tests for Autonomous Soul v2, Per-Provider Brain Power Profiles, Smart Backoff & Soul Evolution."""
+"""Tests for Autonomous Soul v2, Pool Budgets & Overrides, Smart Backoff & Soul Evolution."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -16,72 +17,95 @@ from app.core.model_router import (
     DEFAULT_COOLDOWN_SECONDS,
     ModelRouter,
     classify_failure_cooldown,
-    get_brain_power_profile,
 )
 from app.core.soul import LOCAL_BRAIN_MAX_CABIN_FEVER, SoulEngine
 from app.models import (
     BehaviorSnapshot,
     BehaviorTransition,
     HistoryEntry,
-    ModelProviderCreateRequest,
-    ModelProviderUpdateRequest,
 )
 
 
-def test_brain_power_profiles_and_per_provider_switching(tmp_path: Path) -> None:
+def test_pool_budgets_live_config_override_and_legacy_chain_compat(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True)
+
+    # Legacy models_chain.json entries carrying retired `brain_power` must still load cleanly
+    (data_dir / "models_chain.json").write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "providers": [
+                    {
+                        "id": "legacy_ollama",
+                        "name": "Legacy Ollama",
+                        "provider_type": "openai_compat",
+                        "base_url": "http://192.168.0.50:11434/v1",
+                        "api_key": "",
+                        "model": "qwen2.5:7b",
+                        "timeout_sec": 10.0,
+                        "enabled": True,
+                        "priority": 1,
+                        "brain_power": "turbo",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
     cfg = Settings(
-        data_dir=str(tmp_path / "data"),
-        gemini_api_key="",
+        data_dir=str(data_dir),
+        gemini_api_key="test-key",
         llm_base_url="",
         llm_model="",
         refresh_interval_minutes=15,
     )
     router = ModelRouter(cfg)
+    assert len(router.list_providers()) == 1
+    assert router.list_providers()[0].id == "legacy_ollama"
 
-    local_p = router.add_provider(
-        ModelProviderCreateRequest(
-            name="Pi 5 Local Ollama",
-            provider_type="openai_compat",
-            base_url="http://192.168.0.50:11434/v1",
-            model="qwen2.5:7b",
-            brain_power="turbo",
-        )
+    # Built-in per-pool budgets replace BrainPowerProfile cleanly
+    evo_b = router.get_pool_budget("evolution")
+    smart_b = router.get_pool_budget("smart")
+    pulse_b = router.get_pool_budget("pulse")
+    assert evo_b.max_output_tokens == 1200 and evo_b.memory_limit == 20
+    assert smart_b.max_output_tokens == 480 and smart_b.memory_limit == 14
+    assert pulse_b.max_output_tokens == 260 and pulse_b.memory_limit == 8
+    assert router.get_evolution_interval_hours() == 24
+
+    # Live override in ./data/config/llm_router.yaml takes precedence on reload_pool_router()
+    override_dir = data_dir / "config"
+    override_dir.mkdir(parents=True)
+    (override_dir / "llm_router.yaml").write_text(
+        "version: 1\n"
+        "scheduler:\n"
+        "  evolution_interval_hours: 6\n"
+        "  pulse_interval_minutes: 3\n"
+        "providers:\n"
+        "  gemini_free:\n"
+        "    type: gemini\n"
+        "    api_key_env: GEMINI_API_KEY\n"
+        "models:\n"
+        "  fast-m:\n"
+        "    provider: gemini_free\n"
+        "    model_name: gemini-3.5-flash-lite\n"
+        "pools:\n"
+        "  pulse:\n"
+        "    models: [fast-m]\n"
+        "    budget:\n"
+        "      memory_limit: 16\n"
+        "      recent_log_limit: 18\n"
+        "      max_output_tokens: 512\n"
+        "      shared_sprite_limit: 40\n",
+        encoding="utf-8",
     )
-    cloud_p = router.add_provider(
-        ModelProviderCreateRequest(
-            name="Gemini Free Cloud",
-            provider_type="gemini_native",
-            api_key="demo-key",
-            model="gemini-2.5-flash-lite",
-            brain_power="eco",
-        )
-    )
-
-    # Priority 1 is local turbo -> fast refresh, reflection, deck & evolution cadences
-    active_power = router.get_active_brain_power()
-    assert active_power.level == "turbo"
-    assert active_power.effective_refresh_minutes(15) == 5
-    assert active_power.reflection_interval == 2
-    assert active_power.deck_refresh_hours == 1
-    assert active_power.deck_items_per_bucket == 12
-    assert active_power.evolution_interval_hours == 6
-    assert active_power.memory_limit == 20
-
-    # If local provider fails into cooldown -> automatically throttles down to Priority 2 cloud eco!
-    router._mark_failure(local_p, "TimeoutException: connect timed out", cooldown=True)
-    fallback_power = router.get_active_brain_power()
-    assert fallback_power.level == "eco"
-    assert fallback_power.effective_refresh_minutes(15) == 15
-    assert fallback_power.reflection_interval == 6
-    assert fallback_power.evolution_interval_hours == 24
-
-    # Updating provider brain_power persists across router reload
-    router.update_provider(cloud_p.id, ModelProviderUpdateRequest(brain_power="balanced"))
-    reloaded = ModelRouter(cfg)
-    by_id = {p.id: p for p in reloaded.list_providers()}
-    assert by_id[local_p.id].brain_power == "turbo"
-    assert by_id[cloud_p.id].brain_power == "balanced"
-    assert get_brain_power_profile("balanced").effective_refresh_minutes(15) == 10
+    status = router.reload_pool_router()
+    assert status is not None
+    assert router.get_pool_budget("pulse").max_output_tokens == 512
+    assert router.get_pool_budget("pulse").memory_limit == 16
+    assert router.get_pool_budget("pulse").shared_sprite_limit == 40
+    assert router.get_evolution_interval_hours() == 6
 
 
 def test_error_aware_circuit_breaker_backoff() -> None:
