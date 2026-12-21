@@ -34,6 +34,58 @@ MAX_CORE_MEMORIES = 40
 MAX_EPISODIC_ENTRIES = 250
 MAX_CAPTIONS_PER_BUCKET = 12
 LOCAL_BRAIN_MAX_CABIN_FEVER = 30
+LOCAL_VITAL_MAPPINGS_MAX_BYTES = 64 * 1024
+
+LOCAL_CUSTOM_STAT_SPECS: dict[str, dict[str, Any]] = {
+    "network_curiosity": {
+        "label": "Network Curiosity",
+        "kind": "vital",
+        "default": 55,
+        "decay_per_day": -3,
+        "description": "Curiosity about home LAN arrivals, departures, and mysterious Wi-Fi devices.",
+    },
+    "shabbat_serenity": {
+        "label": "Shabbat Serenity",
+        "kind": "vital",
+        "default": 60,
+        "decay_per_day": -2,
+        "description": "Peaceful festive calm during Shabbat, Hanukkah, and Jewish holiday evenings.",
+    },
+}
+
+DEFAULT_PLUGIN_VITAL_MAPPINGS: dict[str, dict[str, Any]] = {
+    "lan_radar": {
+        "custom_stats": ["network_curiosity"],
+        "emotions": {
+            "newcomer": {"network_curiosity": 10, "curiosity": 2, "morale": 3, "stress": 2, "restfulness": 2},
+            "welcome_home": {"network_curiosity": 5, "social": 8, "morale": 6, "stress": -5, "restfulness": 3},
+            "see_you_later": {"network_curiosity": 4, "social": -1, "morale": 2, "coziness": 1, "restfulness": 2},
+            "radar_scan": {"network_curiosity": 5, "curiosity": 1, "focus": 3, "restfulness": 2},
+            "default": {"network_curiosity": 4, "curiosity": 1, "morale": 2, "restfulness": 2},
+        },
+    },
+    "lan_gossip": {
+        "custom_stats": ["network_curiosity"],
+        "emotions": {
+            "device_detected": {"network_curiosity": 9, "curiosity": 2, "morale": 3, "restfulness": 2},
+            "farewell_wave": {"network_curiosity": 4, "morale": 2, "coziness": 1, "restfulness": 2},
+            "default": {"network_curiosity": 5, "curiosity": 1, "morale": 2, "restfulness": 2},
+        },
+    },
+    "jewish_holidays": {
+        "custom_stats": ["shabbat_serenity"],
+        "emotions": {
+            "shabbat_kiddush": {"shabbat_serenity": 10, "restfulness": 6, "satiety": 6, "stress": -8, "morale": 5, "coziness": 1},
+            "shabbat": {"shabbat_serenity": 10, "restfulness": 6, "satiety": 6, "stress": -8, "morale": 5, "coziness": 1},
+            "hanukkah_menorah": {"shabbat_serenity": 7, "restfulness": 4, "satiety": 5, "stress": -5, "morale": 5, "coziness": 1},
+            "hanukkah_dreidel": {"shabbat_serenity": 6, "restfulness": 4, "satiety": 4, "stress": -5, "morale": 6, "coziness": 1},
+            "hanukkah": {"shabbat_serenity": 7, "restfulness": 4, "satiety": 5, "stress": -5, "morale": 5, "coziness": 1},
+            "passover_matzah": {"shabbat_serenity": 6, "restfulness": 4, "satiety": 5, "stress": -4, "morale": 4, "coziness": 1},
+            "passover": {"shabbat_serenity": 6, "restfulness": 4, "satiety": 5, "stress": -4, "morale": 4, "coziness": 1},
+            "default": {"shabbat_serenity": 6, "restfulness": 4, "satiety": 4, "stress": -4, "morale": 4},
+        },
+    },
+}
 
 STREAK_BREAK_THRESHOLD = 20
 BOREDOM_BREAK_THRESHOLD = 80
@@ -542,6 +594,7 @@ class SoulEngine:
         self.memories_path = self.soul_dir / "core_memories.json"
         self.episodic_path = self.soul_dir / "episodic_log.jsonl"
         self.deck_path = self.soul_dir / "offline_deck.json"
+        self.local_mappings_path = self.soul_dir.parent / "local_plugins" / "vital_mappings.json"
 
         self.identity: SoulIdentity = self._load_identity(birth_date_iso)
         self.memories: list[CoreMemory] = self._load_memories()
@@ -549,6 +602,8 @@ class SoulEngine:
         self._episodic_lines: int = 0
         self._episodic: list[EpisodicEntry] = self._load_episodic()
         self._last_deck_attempt_utc: datetime | None = None
+        self._local_mappings_mtime: float | None = None
+        self._local_mappings_cache: dict[str, dict[str, Any]] = {}
 
         self.sync_days_alive()
 
@@ -802,6 +857,133 @@ class SoulEngine:
         self.identity.last_stat_deltas.pop(clean_key, None)
         self._save_identity()
 
+    def _load_local_vital_mappings(self) -> dict[str, dict[str, Any]]:
+        """Read git-ignored `./data/local_plugins/vital_mappings.json` with mtime caching."""
+        path = self.local_mappings_path
+        if not path.is_file():
+            self._local_mappings_mtime = None
+            self._local_mappings_cache = {}
+            return {}
+        try:
+            st = path.stat()
+            if st.st_size <= 0 or st.st_size > LOCAL_VITAL_MAPPINGS_MAX_BYTES:
+                return {}
+            if self._local_mappings_mtime == st.st_mtime and self._local_mappings_cache:
+                return self._local_mappings_cache
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                self._local_mappings_mtime = st.st_mtime
+                self._local_mappings_cache = {
+                    "custom_stats": dict(raw.get("custom_stats") or {})
+                    if isinstance(raw.get("custom_stats"), dict)
+                    else {},
+                    "plugins": dict(raw.get("plugins") or {})
+                    if isinstance(raw.get("plugins"), dict)
+                    else {},
+                }
+                return self._local_mappings_cache
+        except Exception as exc:
+            logger.debug("Failed to load local vital mappings %s: %s", path, exc)
+        return {}
+
+    def _merged_custom_stat_specs(self) -> dict[str, dict[str, Any]]:
+        specs = {k: dict(v) for k, v in LOCAL_CUSTOM_STAT_SPECS.items()}
+        local_custom = self._load_local_vital_mappings().get("custom_stats") or {}
+        for k, spec in local_custom.items():
+            if isinstance(spec, dict):
+                specs[str(k)] = dict(spec)
+        return specs
+
+    def _merged_plugin_vital_mappings(self) -> dict[str, dict[str, Any]]:
+        merged = {k: dict(v) for k, v in DEFAULT_PLUGIN_VITAL_MAPPINGS.items()}
+        local_plugins = self._load_local_vital_mappings().get("plugins") or {}
+        for pid, cfg in local_plugins.items():
+            if isinstance(cfg, dict):
+                merged[str(pid)] = dict(cfg)
+        return merged
+
+    def ensure_custom_stats_for_plugin(self, plugin_id: str) -> list[str]:
+        """Idempotently register custom stats needed by `plugin_id` via `register_custom_stat()`."""
+        plugin_cfg = self._merged_plugin_vital_mappings().get(plugin_id)
+        if not isinstance(plugin_cfg, dict):
+            return []
+        stat_keys = plugin_cfg.get("custom_stats") or ()
+        specs = self._merged_custom_stat_specs()
+        created: list[str] = []
+        for raw_key in stat_keys:
+            clean_key = self._canonical_stat_key(str(raw_key))
+            if not clean_key or clean_key in self.identity.custom_stats or clean_key in BUILTIN_STAT_KEYS:
+                continue
+            spec = specs.get(clean_key) or {}
+            kind = str(spec.get("kind") or "vital")
+            if kind not in {"vital", "pressure", "trait"}:
+                kind = "vital"
+            self.register_custom_stat(
+                clean_key,
+                str(spec.get("label") or clean_key.replace("_", " ").title()),
+                kind=kind,  # type: ignore[arg-type]
+                default=int(spec.get("default", 50)),
+                value=None,
+                decay_per_day=int(spec.get("decay_per_day", 0)),
+                description=str(spec.get("description") or ""),
+            )
+            created.append(clean_key)
+        return created
+
+    def register_local_evolution_stats(self) -> dict[str, CustomStat]:
+        """Register `'network_curiosity'`, `'shabbat_serenity'`, and local custom stats idempotently."""
+        specs = self._merged_custom_stat_specs()
+        out: dict[str, CustomStat] = {}
+        for raw_key, spec in specs.items():
+            clean_key = self._canonical_stat_key(raw_key)
+            if not clean_key or clean_key in BUILTIN_STAT_KEYS:
+                continue
+            existing = self.identity.custom_stats.get(clean_key)
+            kind = str(spec.get("kind") or "vital")
+            if kind not in {"vital", "pressure", "trait"}:
+                kind = "vital"
+            stat = self.register_custom_stat(
+                clean_key,
+                str(spec.get("label") or clean_key.replace("_", " ").title()),
+                kind=kind,  # type: ignore[arg-type]
+                default=int(spec.get("default", 50)),
+                value=existing.value if existing is not None else None,
+                decay_per_day=int(spec.get("decay_per_day", 0)),
+                description=str(spec.get("description") or ""),
+            )
+            out[clean_key] = stat
+        return out
+
+    @staticmethod
+    def _lookup_mapped_plugin_deltas(
+        plugin_cfg: dict[str, Any] | None, emotion: str
+    ) -> dict[str, int]:
+        if not isinstance(plugin_cfg, dict):
+            return {}
+        emotions_map = plugin_cfg.get("emotions")
+        if not isinstance(emotions_map, dict):
+            return {}
+        em = str(emotion or "").split(":", 1)[-1].lower().strip()
+        raw: Any = None
+        if em in emotions_map:
+            raw = emotions_map[em]
+        else:
+            for key, val in emotions_map.items():
+                if key != "default" and (em.startswith(str(key).lower()) or str(key).lower() in em):
+                    raw = val
+                    break
+        if raw is None:
+            raw = emotions_map.get("default")
+        if not isinstance(raw, dict):
+            return {}
+        cleaned: dict[str, int] = {}
+        for k, v in raw.items():
+            try:
+                cleaned[str(k)] = int(v)
+            except (TypeError, ValueError):
+                continue
+        return cleaned
+
     def _apply_delta_map(self, raw_deltas: dict[str, int], *, cap: int = 25) -> dict[str, int]:
         """Apply bounded deltas across built-in and custom stats; return actual non-zero changes."""
         actual: dict[str, int] = {}
@@ -905,38 +1087,104 @@ class SoulEngine:
                     _add(ckey, cs.decay_per_day)
         self.identity.last_daily_decay_date = today_iso
 
-        # 2. Circadian / sleep baseline physics
+        # 2. Circadian / sleep baseline physics (tapered at low vitals so restfulness & satiety never pin at 0)
         if is_sleep or emotion == "sleep":
-            _add("restfulness", 10)
+            _add("restfulness", 14 if self.identity.restfulness < 20 else 10)
             _add("stress", -8)
-            _add("satiety", -2)
+            if self.identity.satiety > 30:
+                _add("satiety", -2)
+            elif self.identity.satiety > 20:
+                _add("satiety", -1)
             _add("caffeine_need", -4)
             if self.identity.restfulness >= 85:
                 _add("discipline", 1)
         else:
-            _add("restfulness", -2)
-            _add("satiety", -2)
+            if self.identity.restfulness > 45:
+                _add("restfulness", -2)
+            elif self.identity.restfulness > 25:
+                _add("restfulness", -1)
+
+            if self.identity.satiety > 45:
+                _add("satiety", -2)
+            elif self.identity.satiety > 25:
+                _add("satiety", -1)
+
             if 8 <= hour <= 11 or 13 <= hour <= 15:
                 _add("caffeine_need", 2)
             elif hour >= 22 or hour < 5:
-                _add("restfulness", -2)
+                if self.identity.restfulness > 30:
+                    _add("restfulness", -2)
+                elif self.identity.restfulness > 18:
+                    _add("restfulness", -1)
 
-        # 3. Action-specific deltas: explicit plugin declaration OR automatic emotion/tag physics
+        # 3. Action-specific deltas: explicit plugin declaration, local plugin mapping, or automatic physics
+        em_clean = str(emotion or "").split(":", 1)[-1].lower()
+        if not is_sleep:
+            self.ensure_custom_stats_for_plugin(plugin_id)
+        plugin_cfg = self._merged_plugin_vital_mappings().get(plugin_id)
+        mapped_deltas = self._lookup_mapped_plugin_deltas(plugin_cfg, em_clean)
+
         if plugin_deltas:
+            supplied_keys: set[str] = set()
             for k, v in plugin_deltas.items():
                 try:
                     _add(k, int(v))
+                    supplied_keys.add(self._canonical_stat_key(k))
                 except (TypeError, ValueError):
                     continue
+            if mapped_deltas and isinstance(plugin_cfg, dict):
+                custom_keys = {self._canonical_stat_key(str(c)) for c in (plugin_cfg.get("custom_stats") or ())}
+                for mk, mv in mapped_deltas.items():
+                    cmk = self._canonical_stat_key(mk)
+                    if cmk in custom_keys and cmk not in supplied_keys:
+                        _add(cmk, mv)
+        elif mapped_deltas:
+            for k, v in mapped_deltas.items():
+                _add(k, v)
+            cpu_temp = (ambient_data or {}).get("cpu_temp_c")
+            if isinstance(cpu_temp, (int, float)) and cpu_temp >= 70:
+                _add("stress", 6)
+                _add("restfulness", -3)
         else:
             inferred = self.infer_emotion_stat_deltas(
                 plugin_id, emotion, is_sleep=is_sleep, ambient_data=ambient_data
             )
-            for k, v in inferred.items():
-                _add(k, v)
+            if inferred:
+                for k, v in inferred.items():
+                    _add(k, v)
+            elif not is_sleep and plugin_id != "core_hoodie":
+                # Keep unmapped active plugins engaging vitals instead of letting them drift flat
+                _add("morale", 2)
+                _add("curiosity", 1)
+                _add("restfulness", 2)
+                _add("satiety", 2)
 
-        # 4. Realistic cross-vital couplings (exhaustion/stress/hunger affect focus & mood)
+        # 4. Realistic cross-vital couplings + gentle low-vital micro-recovery (anti-pin guard)
         if not is_sleep:
+            is_strenuous = any(
+                k in em_clean
+                for k in (
+                    "running",
+                    "boxing",
+                    "workout",
+                    "gym",
+                    "cycling",
+                    "biathlon",
+                    "panic",
+                    "alert",
+                    "overheat",
+                    "low_memory",
+                    "outage",
+                    "shocked",
+                    "intruder",
+                )
+            )
+            if not is_strenuous:
+                if hour in {8, 12, 13, 18, 19} and self.identity.satiety <= 35 and combined.get("satiety", 0) <= 0:
+                    _add("satiety", 5)
+                if self.identity.restfulness <= 30 and combined.get("restfulness", 0) <= 0:
+                    _add("restfulness", 4)
+
             if self.identity.restfulness <= 20:
                 _add("focus", -2)
                 _add("morale", -1)

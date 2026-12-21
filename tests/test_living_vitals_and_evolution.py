@@ -190,3 +190,123 @@ def test_vitals_telemetry_and_vitals_evolution_proposal(tmp_path: Path) -> None:
     )
     assert proposal.category == "vitals_evolution"
     assert "tarantino_fan" in " ".join(proposal.inspired_by) or "vitals" in proposal.title.lower()
+
+
+def test_local_plugin_mappings_custom_stats_and_tapered_recovery_curves(tmp_path: Path) -> None:
+    # Isolate soul under tmp_path/data/soul so local_plugins/vital_mappings.json resolves cleanly
+    data_dir = tmp_path / "data"
+    soul = SoulEngine(data_dir / "soul")
+
+    # 1. Explicit idempotent registration of network_curiosity and shabbat_serenity via register_custom_stat()
+    registered = soul.register_local_evolution_stats()
+    assert "network_curiosity" in registered
+    assert "shabbat_serenity" in registered
+    assert soul.identity.custom_stats["network_curiosity"].value == 55
+    assert soul.identity.custom_stats["shabbat_serenity"].value == 60
+
+    soul.identity.custom_stats["network_curiosity"].value = 68
+    soul.register_local_evolution_stats()
+    assert soul.identity.custom_stats["network_curiosity"].value == 68  # preserves existing value
+
+    reloaded = SoulEngine(data_dir / "soul")
+    assert "network_curiosity" in reloaded.identity.custom_stats
+    assert "shabbat_serenity" in reloaded.identity.custom_stats
+    assert reloaded.identity.custom_stats["network_curiosity"].value == 68
+
+    # 2. Automatic registration + vital deltas for lan_radar & jewish_holidays
+    fresh = SoulEngine(tmp_path / "fresh_data" / "soul")
+    d_newcomer = fresh.apply_action_effects(
+        plugin_id="lan_radar",
+        emotion="newcomer",
+        hour=14,
+        now_utc=datetime(2026, 12, 21, 13, 0, tzinfo=timezone.utc),
+    )
+    assert "network_curiosity" in fresh.identity.custom_stats
+    assert d_newcomer["network_curiosity"] == 10
+    assert fresh.identity.custom_stats["network_curiosity"].value == 65
+
+    d_welcome = fresh.apply_action_effects(
+        plugin_id="lan_radar",
+        emotion="welcome_home",
+        hour=17,
+        now_utc=datetime(2026, 12, 21, 16, 0, tzinfo=timezone.utc),
+    )
+    assert d_welcome["network_curiosity"] == 5
+    assert d_welcome["social"] > 0
+
+    fresh.identity.stress = 45
+    d_shabbat = fresh.apply_action_effects(
+        plugin_id="jewish_holidays",
+        emotion="shabbat_kiddush",
+        hour=18,
+        now_utc=datetime(2026, 12, 21, 17, 0, tzinfo=timezone.utc),
+    )
+    assert "shabbat_serenity" in fresh.identity.custom_stats
+    assert d_shabbat["shabbat_serenity"] == 10
+    assert d_shabbat["stress"] < 0
+    assert d_shabbat["restfulness"] > 0
+    assert d_shabbat["satiety"] > 0
+
+    d_hanukkah = fresh.apply_action_effects(
+        plugin_id="jewish_holidays",
+        emotion="hanukkah_menorah",
+        hour=19,
+        now_utc=datetime(2026, 12, 21, 18, 0, tzinfo=timezone.utc),
+    )
+    assert d_hanukkah["shabbat_serenity"] == 7
+
+    # 3. Runtime override from ./data/local_plugins/vital_mappings.json
+    local_dir = tmp_path / "fresh_data" / "local_plugins"
+    local_dir.mkdir(parents=True, exist_ok=True)
+    (local_dir / "vital_mappings.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "custom_stats": {
+                    "network_curiosity": {
+                        "label": "Network Curiosity",
+                        "kind": "vital",
+                        "default": 55,
+                        "decay_per_day": -3,
+                    }
+                },
+                "plugins": {
+                    "custom_local_sensor": {
+                        "custom_stats": ["network_curiosity"],
+                        "emotions": {
+                            "default": {"network_curiosity": 4, "restfulness": 3, "morale": 2}
+                        },
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    before_nc = fresh.identity.custom_stats["network_curiosity"].value
+    d_custom = fresh.apply_action_effects(
+        plugin_id="custom_local_sensor",
+        emotion="ping",
+        hour=15,
+        now_utc=datetime(2026, 12, 21, 14, 0, tzinfo=timezone.utc),
+    )
+    assert d_custom["network_curiosity"] == 4
+    assert fresh.identity.custom_stats["network_curiosity"].value == before_nc + 4
+
+    # 4. Tapered decay + low-vital micro-recovery + unmapped active nudge prevent pinning at 0
+    endurance = SoulEngine(tmp_path / "endurance_data" / "soul")
+    endurance.identity.restfulness = 20
+    endurance.identity.satiety = 20
+    for step in range(60):
+        # Mix unmapped active plugin and core_hoodie passive cycles across awake hours
+        pid = "unmapped_active_gadget" if step % 3 == 0 else "core_hoodie"
+        endurance.apply_action_effects(
+            plugin_id=pid,
+            emotion="ambient_tick",
+            hour=(9 + step) % 24,
+            now_utc=datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc),
+        )
+        assert endurance.identity.restfulness > 0
+        assert endurance.identity.satiety > 0
+
+    assert endurance.identity.restfulness > 0
+    assert endurance.identity.satiety > 0
