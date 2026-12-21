@@ -297,3 +297,9 @@ class PluginActionRequest(BaseModel):
     """Generic JSON payload dispatched to `POST /api/plugins/{plugin_id}/action/{action}`."""
 
     payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class RotationConfigRequest(BaseModel):
+    """Configure how often all-day high-priority spotlight plugins win over rotating plugins."""
+
+    spotlight_every_n_cycles: int = Field(ge=1, le=20)

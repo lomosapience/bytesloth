@@ -28,6 +28,7 @@ from app.models import (
     PluginUpdateRequest,
     PreviewRequest,
     ProposalStatusRequest,
+    RotationConfigRequest,
     SimulateIsolationRequest,
     SimulateReconnectionRequest,
 )
@@ -216,6 +217,16 @@ def create_app(
             enabled=req.enabled,
             interval_seconds=req.interval_seconds,
             cadence_mode=req.cadence_mode,
+        )
+
+    @app.get("/api/rotation")
+    async def get_rotation() -> dict[str, Any]:
+        return app.state.service.plugin_manager.get_rotation_status()
+
+    @app.post("/api/rotation")
+    async def configure_rotation(req: RotationConfigRequest) -> dict[str, Any]:
+        return await app.state.service.configure_rotation(
+            spotlight_every_n_cycles=req.spotlight_every_n_cycles,
         )
 
     # ---- Plugin Manager & Local Hub Registry ----

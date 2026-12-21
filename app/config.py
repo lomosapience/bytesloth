@@ -35,6 +35,7 @@ class Settings(BaseSettings):
     # Local clock, AI brain refresh, animation ticker, daily evolution & sleep schedule (24h HH:MM)
     timezone: str = "Europe/Stockholm"
     refresh_interval_minutes: int = Field(default=15, ge=1, le=1440)
+    spotlight_every_n_cycles: int = Field(default=4, ge=1, le=20)
     mock_anim_interval_sec: float = Field(default=0.33, ge=0.2, le=60.0)
     eink_anim_interval_sec: float = Field(default=3.5, ge=0.5, le=300.0)
     animation_interval_seconds: float | None = Field(default=None, ge=0.0, le=3600.0)

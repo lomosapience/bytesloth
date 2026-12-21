@@ -556,6 +556,23 @@ textarea:focus {
   cursor: pointer;
 }
 
+.rotation-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.8rem;
+}
+
+.compact-select {
+  width: auto;
+  padding: 5px 8px;
+  font-size: 0.78rem;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+}
+
 /* Plugin Hub Cards */
 .plugin-cards {
   display: flex;

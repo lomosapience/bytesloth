@@ -81,6 +81,8 @@
   const btnRefresh = document.getElementById("btn-refresh");
   const btnReloadHistory = document.getElementById("btn-reload-history");
   const btnReloadPlugins = document.getElementById("btn-reload-plugins");
+  const spotlightCadenceSelect = document.getElementById("spotlight-cadence-select");
+  const rotationSlotTag = document.getElementById("rotation-slot-tag");
   const btnToggleMotion = document.getElementById("btn-toggle-motion");
   const frameIndicator = document.getElementById("frame-indicator");
   const speedSlider = document.getElementById("anim-speed-slider");
@@ -649,6 +651,23 @@
     pluginsCache = state.plugins || [];
     pluginCountBadge.textContent = String(pluginsCache.length);
     populatePluginDropdowns(pluginsCache);
+    if (state.rotation) {
+      const rot = state.rotation;
+      const n = Number(rot.spotlight_every_n_cycles || 4);
+      if (spotlightCadenceSelect && document.activeElement !== spotlightCadenceSelect) {
+        const strN = String(n);
+        if (!Array.from(spotlightCadenceSelect.options).some((o) => o.value === strN)) {
+          const opt = document.createElement("option");
+          opt.value = strN;
+          opt.textContent = `Every ${n} cycles`;
+          spotlightCadenceSelect.appendChild(opt);
+        }
+        spotlightCadenceSelect.value = strN;
+      }
+      if (rotationSlotTag) {
+        rotationSlotTag.textContent = n <= 1 ? "Always" : `Slot ${rot.next_slot || 1}/${n}`;
+      }
+    }
     const pluginsSig = JSON.stringify(pluginsCache);
     const shouldRenderPlugins =
       forceDomRefresh ||
@@ -2604,6 +2623,23 @@
       { button: btnReloadPlugins, busyLabel: "Reloading..." }
     );
   });
+
+  if (spotlightCadenceSelect) {
+    spotlightCadenceSelect.addEventListener("change", () => {
+      const val = Math.max(1, Number(spotlightCadenceSelect.value || 4));
+      runAction(
+        () =>
+          apiJson("/api/rotation", {
+            method: "POST",
+            body: JSON.stringify({ spotlight_every_n_cycles: val }),
+          }),
+        val === 1
+          ? "Spotlight rotation disabled (top priority always wins)"
+          : `Spotlight cadence set to every ${val} cycles!`,
+        { button: rotationSlotTag }
+      );
+    });
+  }
 
   if (btnCheckRegistry) {
     btnCheckRegistry.addEventListener("click", () => {

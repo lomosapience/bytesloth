@@ -126,6 +126,10 @@ class ByteSlothService:
             if saved_rt.cadence_mode
             else ("web" if settings.display_backend == "mock" else "eink")
         )
+        if saved_rt.spotlight_every_n_cycles is not None:
+            self.plugin_manager.set_spotlight_every_n_cycles(saved_rt.spotlight_every_n_cycles)
+        else:
+            self.plugin_manager.set_spotlight_every_n_cycles(settings.spotlight_every_n_cycles)
 
     async def start(self, run_scheduler: bool = True) -> None:
         self._bg_maintenance_enabled = run_scheduler
@@ -791,6 +795,15 @@ class ByteSlothService:
             "frame_label": f"Frame {self._frame_index + 1}/{self._frame_count}",
         }
 
+    async def configure_rotation(self, *, spotlight_every_n_cycles: int) -> dict[str, Any]:
+        """Update and persist all-day Spotlight Cadence (`spotlight_every_n_cycles`)."""
+        async with self._lock:
+            status = self.plugin_manager.set_spotlight_every_n_cycles(spotlight_every_n_cycles)
+            self.runtime_store.state.spotlight_every_n_cycles = status["spotlight_every_n_cycles"]
+            self.runtime_store.save()
+        await self._notify_frame_updated()
+        return status
+
     async def stream_frames(self) -> AsyncIterator[bytes]:
         """Yield live PNG frames as soon as the Animation Ticker or AI Brain renders a new frame."""
         last_seen = -1
@@ -924,6 +937,7 @@ class ByteSlothService:
             "context": resolved.model_dump(),
             "display": display_status.model_dump(),
             "animation": self.get_animation_status(),
+            "rotation": self.plugin_manager.get_rotation_status(),
             "active_brain": self.model_router.get_active_brain_info(),
             "history_entry": entry.model_dump(by_alias=True),
             "stat_deltas": applied_deltas,
@@ -934,7 +948,8 @@ class ByteSlothService:
         """Slow AI Brain refresh: polls plugins, routes through model chain, handles isolation & reconnection."""
         async with self._lock:
             resolved = await self.plugin_manager.poll_and_resolve(
-                force=(source in {"manual_refresh", "startup"})
+                force=(source in {"manual_refresh", "startup"}),
+                advance_rotation=True,
             )
             self._attach_sloth_identity(resolved)
 
@@ -1905,6 +1920,7 @@ class ByteSlothService:
             "refresh_interval_minutes": self.settings.refresh_interval_minutes,
             "next_refresh_seconds": next_refresh_seconds,
             "animation": self.get_animation_status(),
+            "rotation": self.plugin_manager.get_rotation_status(),
             "scenarios": [s.model_dump() for s in self.plugin_manager.get_all_scenarios()],
             "plugins": [
                 self.plugin_manager.serialize_plugin(lp, active_plugin_id=active_pid)

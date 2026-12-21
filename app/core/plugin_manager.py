@@ -101,6 +101,10 @@ class PluginManager:
 
         self._plugins: dict[str, LoadedPlugin] = {}
         self._state: dict[str, dict[str, Any]] = {}
+        self.spotlight_every_n_cycles: int = max(1, int(settings.spotlight_every_n_cycles))
+        self._rotation_cycle: int = 0
+        self._seen_spotlight_sigs: set[str] = set()
+        self._last_spotlight_plugin: str | None = None
         self.sprite_registry = SpriteRegistry(
             assets_sprites_dir=self.assets_sprites_dir,
             local_sprites_dir=self.local_sprites_dir,
@@ -400,10 +404,43 @@ class PluginManager:
             logger.warning("Plugin '%s' fetch_context failed: %s", lp.manifest.id, exc)
             return lp, lp.cached_context
 
+    def set_spotlight_every_n_cycles(self, every_n: int) -> dict[str, Any]:
+        """Configure how often all-day spotlight plugins win vs. rotating secondary/desk plugins."""
+        self.spotlight_every_n_cycles = max(1, min(20, int(every_n)))
+        return self.get_rotation_status()
+
+    def get_rotation_status(self) -> dict[str, Any]:
+        every_n = max(1, int(self.spotlight_every_n_cycles))
+        return {
+            "spotlight_every_n_cycles": every_n,
+            "cycle_index": self._rotation_cycle,
+            "next_slot": (self._rotation_cycle % every_n) + 1,
+            "last_spotlight_plugin": self._last_spotlight_plugin,
+        }
+
+    def _build_desk_fallback(self) -> tuple[LoadedPlugin, PluginContext]:
+        fallback_pid = "core_hoodie" if "core_hoodie" in self._plugins else next(iter(self._plugins))
+        desk_lp = self._plugins[fallback_pid]
+        desk_ctx = PluginContext(
+            badge="DESK",
+            summary="Regular desk day in cyber-hoodie.",
+            details="No urgent holidays or alerts. Pure coding & caffeine vibes.",
+            preferred_emotion=next(iter(desk_lp.manifest.sprites)),
+            fallback_captions=[
+                "Works on my desk. Ship it before the sloth naps.",
+                "Green tests, warm hoodie, zero pager alerts.",
+            ],
+        )
+        return desk_lp, desk_ctx
+
     async def poll_and_resolve(
-        self, now: datetime | None = None, *, force: bool = False
+        self,
+        now: datetime | None = None,
+        *,
+        force: bool = False,
+        advance_rotation: bool = False,
     ) -> ResolvedContext:
-        """Poll enabled plugins concurrently and resolve the highest-priority active costume."""
+        """Poll enabled plugins concurrently and resolve the active costume (with Spotlight Cadence)."""
         now_local = now.astimezone(self._tz) if now else datetime.now(self._tz)
         is_sleep = is_time_in_sleep_window(now_local.time(), self._sleep_start, self._sleep_end)
 
@@ -465,22 +502,52 @@ class PluginManager:
         if active_costumes:
             # Highest priority wins; remaining active contexts become secondary LLM context
             active_costumes.sort(key=lambda pair: (-pair[0].manifest.priority, pair[0].manifest.id))
-            winner_lp, winner_ctx = active_costumes[0]
-            for other_lp, other_ctx in active_costumes[1:]:
-                secondary_summaries.append(f"{other_lp.manifest.name}: {other_ctx.summary}")
+
+            if advance_rotation and self.spotlight_every_n_cycles > 1:
+                interrupts = [
+                    (lp, ctx)
+                    for lp, ctx in active_costumes
+                    if ctx.autonomous or ctx.override_sleep or ctx.live_poll_seconds is not None
+                ]
+                if interrupts:
+                    winner_lp, winner_ctx = interrupts[0]
+                    for other_lp, other_ctx in active_costumes:
+                        if other_lp.manifest.id != winner_lp.manifest.id:
+                            secondary_summaries.append(f"{other_lp.manifest.name}: {other_ctx.summary}")
+                else:
+                    top_lp, top_ctx = active_costumes[0]
+                    sig_key = f"{top_lp.manifest.id}:{top_ctx.event_signature or top_ctx.badge}"
+                    if sig_key not in self._seen_spotlight_sigs:
+                        if len(self._seen_spotlight_sigs) >= 32:
+                            self._seen_spotlight_sigs.clear()
+                        self._seen_spotlight_sigs.add(sig_key)
+                        self._rotation_cycle = 0
+
+                    slot = self._rotation_cycle % self.spotlight_every_n_cycles
+                    if slot == 0:
+                        winner_lp, winner_ctx = top_lp, top_ctx
+                        self._last_spotlight_plugin = top_lp.manifest.id
+                    else:
+                        non_spotlight_pool = list(active_costumes[1:])
+                        if "core_hoodie" in self._plugins and top_lp.manifest.id != "core_hoodie":
+                            if not any(lp.manifest.id == "core_hoodie" for lp, _ in non_spotlight_pool):
+                                non_spotlight_pool.append(self._build_desk_fallback())
+                        if non_spotlight_pool:
+                            winner_lp, winner_ctx = non_spotlight_pool[(slot - 1) % len(non_spotlight_pool)]
+                        else:
+                            winner_lp, winner_ctx = top_lp, top_ctx
+                            self._last_spotlight_plugin = top_lp.manifest.id
+
+                    for other_lp, other_ctx in active_costumes:
+                        if other_lp.manifest.id != winner_lp.manifest.id:
+                            secondary_summaries.append(f"{other_lp.manifest.name}: {other_ctx.summary}")
+                    self._rotation_cycle += 1
+            else:
+                winner_lp, winner_ctx = active_costumes[0]
+                for other_lp, other_ctx in active_costumes[1:]:
+                    secondary_summaries.append(f"{other_lp.manifest.name}: {other_ctx.summary}")
         else:
-            fallback_pid = "core_hoodie" if "core_hoodie" in self._plugins else next(iter(self._plugins))
-            winner_lp = self._plugins[fallback_pid]
-            winner_ctx = PluginContext(
-                badge="DESK",
-                summary="Regular desk day in cyber-hoodie.",
-                details="No urgent holidays or alerts. Pure coding & caffeine vibes.",
-                preferred_emotion=next(iter(winner_lp.manifest.sprites)),
-                fallback_captions=[
-                    "Works on my desk. Ship it before the sloth naps.",
-                    "Green tests, warm hoodie, zero pager alerts.",
-                ],
-            )
+            winner_lp, winner_ctx = self._build_desk_fallback()
 
         return ResolvedContext(
             timestamp_iso=now_local.isoformat(timespec="seconds"),
