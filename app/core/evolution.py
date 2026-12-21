@@ -541,10 +541,10 @@ class EvolutionEngine:
             "core_memories": memories,
             "recent_memory_notes": recent_notes,
             "autonomous_soul_health": self.soul.get_autonomous_health_summary(),
-            "brain_power": (
-                self.model_router.get_active_brain_power().level
-                if self.model_router is not None
-                else "eco"
+            "router_pools": (
+                self.model_router.get_pool_router_status().get("pools")
+                if self.model_router is not None and self.model_router.get_pool_router_status() is not None
+                else {}
             ),
         }
 
@@ -741,13 +741,13 @@ class EvolutionEngine:
         parsed: EvolutionProposalOutput | None = None
 
         if self.model_router is not None and self.model_router.has_enabled_providers():
-            power = self.model_router.get_active_brain_power()
+            evo_budget = self.model_router.get_pool_budget("evolution")
             res = await self.model_router.generate_structured(
                 EvolutionProposalOutput,
                 system_instruction=EVOLUTION_SYSTEM_PROMPT,
                 user_prompt=prompt_text,
                 temperature=0.88,
-                max_output_tokens=power.evolution_max_output_tokens,
+                max_output_tokens=evo_budget.max_output_tokens,
                 image_bytes=sheet_png,
                 image_mime="image/png",
                 pool="evolution",

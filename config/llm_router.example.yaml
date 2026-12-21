@@ -15,6 +15,7 @@ scheduler:
   timezone: "Europe/Stockholm"
   evolution_window: "09:05"
   evolution_cron: "5 9 * * *"
+  evolution_interval_hours: 6
   smart_interval_minutes: 15
   pulse_interval_minutes: 2
 

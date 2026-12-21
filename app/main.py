@@ -431,6 +431,21 @@ def create_app(
             return {"enabled": False, "pools": {}, "models": {}}
         return {"enabled": True, **status}
 
+    @app.post("/api/llm-router/reload")
+    async def reload_llm_router() -> dict[str, Any]:
+        router = app.state.service.model_router
+        try:
+            status = router.reload_pool_router()
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid LLM router config: {exc}") from exc
+        return {
+            "ok": True,
+            "pool_router": status,
+            "chain": router.get_chain_payload(),
+        }
+
     @app.post("/api/models")
     async def create_model_provider(req: ModelProviderCreateRequest) -> dict[str, Any]:
         router = app.state.service.model_router

@@ -23,6 +23,9 @@
   // Models / Brain Chain DOM
   const modelsChainList = document.getElementById("models-chain-list");
   const modelsActivePill = document.getElementById("models-active-pill");
+  const llmRouterMeta = document.getElementById("llm-router-meta");
+  const llmRouterPools = document.getElementById("llm-router-pools");
+  const btnReloadLlmRouter = document.getElementById("btn-reload-llm-router");
   const modelProviderForm = document.getElementById("model-provider-form");
   const modelFormTitle = document.getElementById("model-form-title");
   const btnCancelEditModel = document.getElementById("btn-cancel-edit-model");
@@ -34,7 +37,6 @@
   const mpApiKeyInput = document.getElementById("mp-api-key");
   const mpModelInput = document.getElementById("mp-model");
   const mpTimeoutInput = document.getElementById("mp-timeout");
-  const mpBrainPowerSelect = document.getElementById("mp-brain-power");
   const btnFetchModels = document.getElementById("btn-fetch-models");
   const mpFetchedSelect = document.getElementById("mp-fetched-select");
 
@@ -1280,7 +1282,6 @@
     mpApiKeyInput.value = "";
     mpModelInput.value = "";
     mpTimeoutInput.value = "10";
-    if (mpBrainPowerSelect) mpBrainPowerSelect.value = "eco";
     mpFetchedSelect.style.display = "none";
     mpFetchedSelect.innerHTML = "";
     modelFormTitle.textContent = "Add New Model Provider";
@@ -1301,7 +1302,6 @@
       : "Optional for local Ollama";
     mpModelInput.value = p.model || "";
     mpTimeoutInput.value = String(p.timeout_sec ?? 10);
-    if (mpBrainPowerSelect) mpBrainPowerSelect.value = p.brain_power || "eco";
     mpFetchedSelect.style.display = "none";
     modelFormTitle.textContent = `Edit Provider: ${p.name}`;
     btnSaveModel.textContent = "Save Provider Changes";
@@ -1309,8 +1309,94 @@
     modelProviderForm.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
 
+  function renderPoolRouter(poolRouter) {
+    if (!llmRouterPools) return;
+    if (!poolRouter || !poolRouter.pools) {
+      if (llmRouterMeta) {
+        llmRouterMeta.textContent = "Config-driven LLM Pool Router is disabled or no config file was found.";
+      }
+      llmRouterPools.innerHTML =
+        '<p class="muted">Mount or edit <code>./config/llm_router.yaml</code> (or <code>./data/config/llm_router.yaml</code>) to enable pool routing.</p>';
+      return;
+    }
+
+    const sched = poolRouter.scheduler || {};
+    const reset = poolRouter.reset_policy || {};
+    const effMin = poolRouter.effective_pulse_interval_minutes ?? sched.pulse_interval_minutes ?? 5;
+    if (llmRouterMeta) {
+      llmRouterMeta.innerHTML = `
+        <span><strong>Config:</strong> <code>${escapeHtml(poolRouter.config_path || "config/llm_router.yaml")}</code></span>
+        <span><strong>Pulse Cadence:</strong> ${escapeHtml(effMin)}m ${sched.adaptive_cadence ? "(adaptive)" : "(fixed)"}</span>
+        <span><strong>Reflection Target:</strong> ~${escapeHtml(sched.reflection_target_minutes ?? 90)}m</span>
+        <span><strong>Evolution Window:</strong> ${escapeHtml(sched.evolution_window || "00:05")} ${escapeHtml(sched.timezone || "")} (every ${escapeHtml(sched.evolution_interval_hours ?? 24)}h)</span>
+        <span><strong>Quota Reset:</strong> ${escapeHtml(reset.reset_time || "00:00")} ${escapeHtml(reset.timezone || "")} (+${escapeHtml(reset.buffer_minutes ?? 1)}m)</span>
+      `;
+    }
+
+    const modelsMap = poolRouter.models || {};
+    const pools = Object.entries(poolRouter.pools);
+    if (!pools.length) {
+      llmRouterPools.innerHTML = '<p class="muted">No pools configured in llm_router.yaml.</p>';
+      return;
+    }
+
+    llmRouterPools.innerHTML = pools
+      .map(([name, pool]) => {
+        const budget = pool.budget || {};
+        const fallbackBadge = pool.fallback_pool
+          ? `<span class="tag">&rarr; ${escapeHtml(pool.fallback_pool)}</span>`
+          : '<span class="tag">terminal pool</span>';
+        const chips = (pool.models || [])
+          .map((mid) => {
+            const m = modelsMap[mid] || {};
+            const st = m.credentials_ready === false ? "no-key" : m.status || "ready";
+            const statusCls =
+              st === "ready"
+                ? "status-online"
+                : st === "cooldown"
+                  ? "status-cooldown"
+                  : st === "exhausted" || st === "no-key"
+                    ? "status-disabled"
+                    : "";
+            const lim = m.limits || {};
+            const tpmTag = lim.tpm && lim.tpm <= 32000 ? ` &middot; ${Math.round(lim.tpm / 1000)}K TPM` : "";
+            const rpdStr =
+              m.remaining_rpd != null && lim.rpd != null
+                ? `${m.remaining_rpd}/${lim.rpd} RPD`
+                : "";
+            const note =
+              st === "no-key"
+                ? "no key"
+                : st === "cooldown" && m.cooldown_remaining_sec > 0
+                  ? `${m.cooldown_remaining_sec}s cd`
+                  : st;
+            return `<span class="tag ${statusCls}" title="${escapeHtml(m.provider || "")} (${escapeHtml(m.model_name || mid)})">${escapeHtml(mid)} &middot; ${escapeHtml(rpdStr)}${tpmTag} [${escapeHtml(note)}]</span>`;
+          })
+          .join("");
+
+        return `
+          <article class="plugin-card">
+            <div class="plugin-card-top">
+              <div>
+                <div class="plugin-title-row">
+                  <h3><code>${escapeHtml(name)}</code></h3>
+                  <span class="tag tag-active">${escapeHtml(pool.ready_models ?? 0)}/${escapeHtml(pool.total_models ?? 0)} ready</span>
+                  ${fallbackBadge}
+                  <span class="tag">${escapeHtml(budget.memory_limit ?? 10)} mem &middot; ${escapeHtml(budget.max_output_tokens ?? 320)} tok &middot; ${escapeHtml(budget.shared_sprite_limit ?? 24)} sprites</span>
+                </div>
+                ${pool.description ? `<p class="plugin-desc">${escapeHtml(pool.description)}</p>` : ""}
+                <div class="router-model-chips">${chips}</div>
+              </div>
+            </div>
+          </article>
+        `;
+      })
+      .join("");
+  }
+
   function renderModelsChain(chain) {
     if (!chain || !modelsChainList) return;
+    renderPoolRouter(chain.pool_router);
     const providers = chain.providers || [];
     modelsCache = providers;
     if (modelCountBadge) modelCountBadge.textContent = String(providers.length);
@@ -1320,7 +1406,7 @@
 
     if (!providers.length) {
       modelsChainList.innerHTML =
-        '<p class="muted">No network or cloud model providers configured. ByteSloth is running on the built-in On-Device Autonomous Soul Engine. Add Ollama, OpenRouter, or Gemini below.</p>';
+        '<p class="muted">No local/custom priority overrides configured. ByteSloth is routing through the LLM Pools above (and falls back to the On-Device Autonomous Soul Engine). Add local Ollama or custom servers below.</p>';
       return;
     }
 
@@ -1334,13 +1420,6 @@
           .filter(Boolean)
           .join(" ");
         const typeLabel = p.provider_type === "gemini_native" ? "Gemini Native" : "OpenAI-Compat";
-        const powerLevel = (p.brain_power || "eco").toLowerCase();
-        const powerBadge =
-          powerLevel === "turbo"
-            ? '<span class="tag tag-active">TURBO</span>'
-            : powerLevel === "balanced"
-              ? '<span class="tag tag-llm">BALANCED</span>'
-              : '<span class="tag">ECO</span>';
         const activeTag = p.is_active ? '<span class="tag tag-active">ACTIVE BRAIN</span>' : "";
         const keyInfo = p.has_api_key ? `Key: ${escapeHtml(p.api_key_masked)}` : "No API Key";
         const errLine = p.last_error
@@ -1356,7 +1435,6 @@
                   <h3>${escapeHtml(p.name)}</h3>
                   <span class="tag">${escapeHtml(typeLabel)}</span>
                   <span class="tag tag-frame">${escapeHtml(p.model)}</span>
-                  ${powerBadge}
                   ${formatProviderStatusBadge(p)}
                   ${activeTag}
                 </div>
@@ -2633,20 +2711,11 @@
     });
   }
 
-  if (mpBaseUrlInput && mpBrainPowerSelect) {
-    mpBaseUrlInput.addEventListener("blur", () => {
-      if (mpIdInput.value.trim()) return;
-      const u = mpBaseUrlInput.value.trim().toLowerCase();
-      if (
-        u &&
-        (u.includes("localhost") ||
-          u.includes("127.0.0.1") ||
-          u.includes("host.docker.internal") ||
-          u.includes(".local") ||
-          /\/\/(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(u))
-      ) {
-        mpBrainPowerSelect.value = "turbo";
-      }
+  if (btnReloadLlmRouter) {
+    btnReloadLlmRouter.addEventListener("click", () => {
+      runAction(async () => {
+        await apiJson("/api/llm-router/reload", { method: "POST" });
+      }, "Reloaded llm_router.yaml pools & budgets!");
     });
   }
 
@@ -2668,7 +2737,6 @@
         base_url: mpBaseUrlInput.value.trim(),
         model: mpModelInput.value.trim(),
         timeout_sec: Number(mpTimeoutInput.value || 10),
-        brain_power: mpBrainPowerSelect ? mpBrainPowerSelect.value : "eco",
       };
       const rawKey = mpApiKeyInput.value.trim();
       if (rawKey || !editId) {

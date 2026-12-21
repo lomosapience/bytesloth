@@ -193,7 +193,22 @@
       <div class="card">
         <div class="card-header">
           <div>
-            <h2>Priority Model Chain <span class="muted">(persisted in ./data/models_chain.json &middot; error-aware circuit breaker)</span></h2>
+            <h2>LLM Router Pools &amp; Live Quotas <span class="muted">(single source of truth &middot; <code>./config/llm_router.yaml</code> or <code>./data/config/llm_router.yaml</code>)</span></h2>
+          </div>
+          <div class="btn-row">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-reload-llm-router">Reload Config</button>
+          </div>
+        </div>
+        <div class="context-strip" id="llm-router-meta">Loading LLM router pools...</div>
+        <div id="llm-router-pools" class="plugin-cards" style="margin-top:12px;">
+          <p class="muted">Loading router pools...</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Local / Custom Priority Model Chain <span class="muted">(optional overrides in ./data/models_chain.json)</span></h2>
           </div>
           <span class="tag tag-llm" id="models-active-pill">Active: --</span>
         </div>
@@ -255,15 +270,6 @@
               <label for="mp-timeout">Timeout (seconds)</label>
               <input type="number" id="mp-timeout" min="1" max="120" step="1" value="10" required />
               <span class="setting-help">Fast <code>GET /models</code> probe fails sleeping hosts in 1.5s.</span>
-            </div>
-            <div class="form-row">
-              <label for="mp-brain-power">Brain Power Profile</label>
-              <select id="mp-brain-power">
-                <option value="eco">Eco (Minimal Tokens &middot; 15m refresh, 1x/day evolution)</option>
-                <option value="balanced">Balanced (10m refresh, 4-cycle reflection, 2x/day evolution)</option>
-                <option value="turbo">Turbo (Local / Unlimited &middot; 5m refresh, 2-cycle reflection, 4x/day evolution)</option>
-              </select>
-              <span class="setting-help">Use <strong>Turbo</strong> for your local Ollama / Pi 5 so ByteSloth learns &amp; evolves faster at zero cloud cost.</span>
             </div>
           </div>
           <div class="btn-row">

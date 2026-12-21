@@ -134,8 +134,49 @@ class ModelSpec(BaseModel):
         return tpm_guard
 
 
+class PoolBudget(BaseModel):
+    """Per-pool prompt context & output token budget (single source of truth replacing BrainPowerProfile)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    memory_limit: int = Field(default=10, ge=1, le=40)
+    recent_log_limit: int = Field(default=12, ge=1, le=40)
+    max_output_tokens: int = Field(default=320, ge=64, le=4096)
+    shared_sprite_limit: int = Field(default=24, ge=4, le=64)
+    deck_refresh_hours: int = Field(default=6, ge=1, le=24)
+    deck_items_per_bucket: int = Field(default=6, ge=3, le=12)
+
+
+DEFAULT_POOL_BUDGETS: dict[str, PoolBudget] = {
+    "evolution": PoolBudget(
+        memory_limit=20,
+        recent_log_limit=20,
+        max_output_tokens=1200,
+        shared_sprite_limit=32,
+        deck_refresh_hours=6,
+        deck_items_per_bucket=8,
+    ),
+    "smart": PoolBudget(
+        memory_limit=14,
+        recent_log_limit=16,
+        max_output_tokens=480,
+        shared_sprite_limit=32,
+        deck_refresh_hours=4,
+        deck_items_per_bucket=8,
+    ),
+    "pulse": PoolBudget(
+        memory_limit=8,
+        recent_log_limit=10,
+        max_output_tokens=260,
+        shared_sprite_limit=24,
+        deck_refresh_hours=6,
+        deck_items_per_bucket=6,
+    ),
+}
+
+
 class PoolSpec(BaseModel):
-    """Named capability tier containing round-robin models and optional fallback_pool pointer."""
+    """Named capability tier containing round-robin models, context budget, and optional fallback_pool."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -147,6 +188,10 @@ class PoolSpec(BaseModel):
     fallback_pool: str | None = Field(
         default=None,
         description="Optional next pool name if all models in this pool are unavailable/exhausted.",
+    )
+    budget: PoolBudget | None = Field(
+        default=None,
+        description="Optional per-pool prompt depth & token budget overriding built-in tier defaults.",
     )
     description: str = Field(default="")
 
@@ -175,6 +220,12 @@ class SchedulerHints(BaseModel):
     evolution_cron: str = Field(
         default="5 0 * * *",
         description="Optional cron hint for daily evolution reflection.",
+    )
+    evolution_interval_hours: int = Field(
+        default=24,
+        ge=1,
+        le=168,
+        description="Hours between evolution runs (24 = daily at evolution_window; <24 for local/unlimited setups).",
     )
     smart_interval_minutes: int = Field(default=15, ge=1, le=1440)
     pulse_interval_minutes: int = Field(
@@ -254,6 +305,12 @@ class LLMRouterConfig(BaseModel):
         if pspec is not None and pspec.reset_policy is not None:
             return pspec.reset_policy
         return self.reset_policy
+
+    def effective_pool_budget(self, pool_name: str) -> PoolBudget:
+        pspec = self.pools.get(pool_name)
+        if pspec is not None and pspec.budget is not None:
+            return pspec.budget
+        return DEFAULT_POOL_BUDGETS.get(pool_name, PoolBudget())
 
 
 def load_router_config(path: Path) -> LLMRouterConfig:

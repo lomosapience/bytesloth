@@ -157,11 +157,6 @@ class SlothBrain:
     _SHARED_POOL_EXCLUDED_NAMESPACES: frozenset[str] = frozenset(
         {"system_vitals", "perimeter_defender"}
     )
-    _SHARED_POOL_LIMITS: dict[str, int] = {
-        "eco": 16,
-        "balanced": 28,
-        "turbo": 48,
-    }
 
     def __init__(
         self,
@@ -180,7 +175,7 @@ class SlothBrain:
         self,
         *,
         active_plugin_id: str,
-        power_level: str,
+        shared_sprite_limit: int = 24,
         details: str,
         is_sleep: bool,
         query_text: str = "",
@@ -194,7 +189,7 @@ class SlothBrain:
         ):
             return ""
 
-        limit = self._SHARED_POOL_LIMITS.get(power_level, 16)
+        limit = max(4, int(shared_sprite_limit))
         excluded = set(self._SHARED_POOL_EXCLUDED_NAMESPACES) | {active_plugin_id}
         selected = self.sprite_registry.rank_sprites(
             query_text=query_text,
@@ -265,8 +260,13 @@ class SlothBrain:
             "ambient": resolved.ambient_data,
             "secondary_contexts": resolved.secondary_summaries,
         }
-        power = self.router.get_active_brain_power()
-        soul_obj = self.soul.format_soul_context_for_prompt(memory_limit=power.memory_limit)
+        target_pool = (
+            "smart"
+            if trigger in {"RECONNECTED_AFTER_ISOLATION", "manual_refresh"}
+            else "pulse"
+        )
+        budget = self.router.get_pool_budget(target_pool)
+        soul_obj = self.soul.format_soul_context_for_prompt(memory_limit=budget.memory_limit)
         directive_parts: list[str] = []
         if extra_directive:
             directive_parts.append(extra_directive)
@@ -293,7 +293,7 @@ class SlothBrain:
         )
         shared_pool_block = self._format_shared_sprite_pool(
             active_plugin_id=active_lp.manifest.id,
-            power_level=power.level,
+            shared_sprite_limit=budget.shared_sprite_limit,
             details=resolved.active_context.details,
             is_sleep=resolved.is_sleep_time,
             query_text=pool_query,
@@ -509,7 +509,6 @@ class SlothBrain:
                 previous_state=previous_state,
             )
 
-        power = self.router.get_active_brain_power()
         prompt = self._build_prompt(
             resolved,
             active_lp,
@@ -525,12 +524,13 @@ class SlothBrain:
             if trigger in {"RECONNECTED_AFTER_ISOLATION", "manual_refresh"}
             else "pulse"
         )
+        budget = self.router.get_pool_budget(target_pool)
         res = await self.router.generate_structured(
             BrainOutput,
             system_instruction=SYSTEM_INSTRUCTION,
             user_prompt=prompt,
             temperature=0.9,
-            max_output_tokens=power.brain_max_output_tokens,
+            max_output_tokens=budget.max_output_tokens,
             timeout_override=6.0 if is_autonomous else None,
             pool=target_pool,
         )
