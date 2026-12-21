@@ -1,6 +1,7 @@
 """Provider-agnostic, config-driven LLM router package for ByteSloth."""
 
 from app.core.llm_router.adapters import (
+    AnthropicCompatibleAdapter,
     GeminiAdapter,
     LLMProviderAdapter,
     MissingCredentialsError,
@@ -20,6 +21,7 @@ from app.core.llm_router.config import (
     ResetPolicy,
     SchedulerHints,
     load_router_config,
+    save_router_config,
 )
 from app.core.llm_router.router import (
     LLMRouter,
@@ -31,6 +33,7 @@ from app.core.llm_router.router import (
 from app.core.llm_router.state import RouterStateStore, compute_reset_window
 
 __all__ = [
+    "AnthropicCompatibleAdapter",
     "DEFAULT_POOL_BUDGETS",
     "GeminiAdapter",
     "LLMProviderAdapter",
@@ -55,4 +58,5 @@ __all__ = [
     "compute_reset_window",
     "estimate_input_tokens",
     "load_router_config",
+    "save_router_config",
 ]

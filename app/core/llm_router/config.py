@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -81,6 +83,10 @@ class ProviderSpec(BaseModel):
         default=None,
         description="Optional provider-specific reset policy overriding the global reset_policy.",
     )
+    enabled: bool = Field(
+        default=True,
+        description="Disable a provider temporarily without deleting its configuration.",
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -101,19 +107,19 @@ class ProviderSpec(BaseModel):
 
 
 class ModelSpec(BaseModel):
-    """Single model definition with rate limits and input token safety cap."""
+    """Single model definition with optional rate limits and input token safety cap."""
 
     model_config = ConfigDict(extra="forbid")
 
     provider: str = Field(min_length=1, description="Key inside `providers`.")
     model_name: str = Field(min_length=1, description="Exact model identifier expected by the provider.")
-    rpm: int = Field(default=15, ge=1, description="Requests per minute limit.")
-    tpm: int = Field(default=250000, ge=1000, description="Tokens per minute limit.")
-    rpd: int = Field(default=1000, ge=1, description="Requests per day limit.")
+    rpm: int | None = Field(default=None, ge=1, description="Optional requests per minute limit (None = unlimited).")
+    tpm: int | None = Field(default=None, ge=1000, description="Optional tokens per minute limit (None = unlimited).")
+    rpd: int | None = Field(default=None, ge=1, description="Optional requests per day limit (None = unlimited).")
     max_input_tokens: int | None = Field(
         default=None,
         ge=100,
-        description="Optional explicit input token safety cap (defaults to 85% of TPM).",
+        description="Optional explicit input token safety cap (bounded by 85% of TPM if TPM is set).",
     )
     supports_vision: bool = Field(
         default=True,
@@ -125,13 +131,21 @@ class ModelSpec(BaseModel):
         le=3600.0,
         description="Cooldown seconds after a per-minute 429 (RPM/TPM) error when Retry-After is absent.",
     )
+    enabled: bool = Field(
+        default=True,
+        description="Disable a model temporarily without removing it from pools.",
+    )
 
-    def effective_max_input_tokens(self) -> int:
+    def effective_max_input_tokens(self) -> int | None:
         """Compute strict input-token guard (leaves headroom under TPM for response tokens)."""
-        tpm_guard = max(256, int(self.tpm * 0.85))
+        if self.tpm is not None:
+            tpm_guard = max(256, int(self.tpm * 0.85))
+            if self.max_input_tokens is not None:
+                return min(int(self.max_input_tokens), tpm_guard)
+            return tpm_guard
         if self.max_input_tokens is not None:
-            return min(int(self.max_input_tokens), tpm_guard)
-        return tpm_guard
+            return int(self.max_input_tokens)
+        return None
 
 
 class PoolBudget(BaseModel):
@@ -180,7 +194,7 @@ class PoolSpec(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    models: list[str] = Field(min_length=1, description="Ordered list of model IDs from `models`.")
+    models: list[str] = Field(default_factory=list, description="Ordered list of model IDs from `models`.")
     weights: dict[str, int] = Field(
         default_factory=dict,
         description="Optional positive integer weights per model ID for weighted round-robin.",
@@ -325,3 +339,29 @@ def load_router_config(path: Path) -> LLMRouterConfig:
     if not isinstance(raw, dict):
         raise ValueError(f"LLM router config must be a mapping, got {type(raw).__name__}")
     return LLMRouterConfig.model_validate(raw)
+
+
+def save_router_config(config: LLMRouterConfig, path: Path) -> None:
+    """Validate and atomically write an `LLMRouterConfig` to a YAML or JSON file."""
+    payload = config.model_dump(mode="json", exclude_none=True)
+    validated = LLMRouterConfig.model_validate(payload)
+    clean_payload = validated.model_dump(mode="json", exclude_none=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.suffix.lower() == ".json":
+        text = json.dumps(clean_payload, indent=2, ensure_ascii=True) + "\n"
+    else:
+        text = yaml.safe_dump(clean_payload, sort_keys=False, allow_unicode=False)
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise

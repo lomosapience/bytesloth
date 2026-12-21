@@ -21,14 +21,26 @@ from app.config import Settings
 from app.core.llm_router import (
     DEFAULT_POOL_BUDGETS,
     LLMRouter,
+    LLMRouterConfig,
+    ModelSpec,
     PoolBudget,
+    PoolSpec,
+    ProviderSpec,
+    ResetPolicy,
     RouterExhaustedError,
+    load_router_config,
+    save_router_config,
 )
+from app.core.llm_router.adapters import ANTHROPIC_DEFAULT_BASE_URL, normalize_base_url
 from app.core.persistence import atomic_write_json
 from app.models import (
     ModelProviderConfig,
     ModelProviderCreateRequest,
     ModelProviderUpdateRequest,
+    RouterFetchModelsRequest,
+    RouterModelUpsertRequest,
+    RouterPoolUpsertRequest,
+    RouterProviderUpsertRequest,
 )
 
 logger = logging.getLogger(__name__)
@@ -37,6 +49,7 @@ TModel = TypeVar("TModel", bound=BaseModel)
 
 GEMINI_OPENAI_COMPAT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 GEMINI_NATIVE_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
+ROUTER_SLUG_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 DEFAULT_COOLDOWN_SECONDS = 300.0  # 5-minute default circuit-breaker backoff
 TRANSIENT_COOLDOWN_STEPS = (60.0, 120.0, 300.0)
 QUOTA_COOLDOWN_STEPS = (900.0, 1800.0, 3600.0)  # 15m -> 30m -> 60m for 429/quota exhaustion
@@ -236,9 +249,18 @@ class ModelRouter:
         self.pool_router: LLMRouter | None = pool_router or self._init_pool_router()
         self._load_or_seed()
 
+    def _env_map(self) -> dict[str, str]:
+        env_map = dict(os.environ)
+        # Keep Settings.gemini_api_key authoritative so offline tests with gemini_api_key="" stay isolated
+        env_map["GEMINI_API_KEY"] = self.settings.gemini_api_key.strip()
+        return env_map
+
+    def _writable_pool_config_path(self) -> Path:
+        return self.settings.data_path / "config" / "llm_router.yaml"
+
     def _resolve_pool_config_path(self) -> Path | None:
         """Prefer git-ignored `./data/config/llm_router.yaml` live override, else `LLM_ROUTER_CONFIG`."""
-        data_override = self.settings.data_path / "config" / "llm_router.yaml"
+        data_override = self._writable_pool_config_path()
         if data_override.is_file():
             return data_override
         cfg_path = self.settings.llm_router_config_path
@@ -253,13 +275,10 @@ class ModelRouter:
         if cfg_path is None:
             return None
         try:
-            env_map = dict(os.environ)
-            # Keep Settings.gemini_api_key authoritative so offline tests with gemini_api_key="" stay isolated
-            env_map["GEMINI_API_KEY"] = self.settings.gemini_api_key.strip()
             return LLMRouter.from_file(
                 cfg_path,
                 state_path=self.settings.data_path / "llm_router_state.json",
-                env=env_map,
+                env=self._env_map(),
                 http_transport=self._http_transport,
             )
         except Exception as exc:
@@ -274,15 +293,13 @@ class ModelRouter:
         cfg_path = self._resolve_pool_config_path()
         if cfg_path is None:
             raise FileNotFoundError("No llm_router.yaml configuration file found.")
-        env_map = dict(os.environ)
-        env_map["GEMINI_API_KEY"] = self.settings.gemini_api_key.strip()
         self.pool_router = LLMRouter.from_file(
             cfg_path,
             state_path=self.settings.data_path / "llm_router_state.json",
-            env=env_map,
+            env=self._env_map(),
             http_transport=self._http_transport,
         )
-        return self.pool_router.get_status_payload()
+        return self.get_pool_router_status()
 
     # ---- Persistence & Zero-Breakage Auto-Seeding ----
 
@@ -397,7 +414,323 @@ class ModelRouter:
     def get_pool_router_status(self) -> dict[str, Any] | None:
         if self.pool_router is None:
             return None
-        return self.pool_router.get_status_payload()
+        payload = self.pool_router.get_status_payload()
+        override_path = self._writable_pool_config_path()
+        is_override = bool(
+            self.pool_router.config_path is not None
+            and self.pool_router.config_path.resolve() == override_path.resolve()
+        )
+        payload["is_override"] = is_override
+        payload["override_path"] = str(override_path)
+        payload["has_legacy_chain_overrides"] = any(
+            p.enabled and p.provider_type == "openai_compat" for p in self._providers
+        )
+        return payload
+
+    # ---- Unified Pool Router Config Management (`./data/config/llm_router.yaml`) ----
+
+    @staticmethod
+    def _validate_router_slug(identifier: str, label: str = "ID") -> str:
+        clean = (identifier or "").strip()
+        if not ROUTER_SLUG_RE.match(clean):
+            raise ValueError(
+                f"Invalid {label} '{identifier}'. Use 1-64 chars: letters, digits, '.', '_', '-'."
+            )
+        return clean
+
+    def _clone_pool_router_config(self) -> LLMRouterConfig:
+        if self.pool_router is not None:
+            src = self.pool_router.config
+        else:
+            cfg_path = self._resolve_pool_config_path()
+            if cfg_path is not None:
+                src = load_router_config(cfg_path)
+            else:
+                src = LLMRouterConfig(pools={"pulse": PoolSpec(description="Default pulse pool")})
+        return LLMRouterConfig.model_validate(src.model_dump(mode="json", exclude_none=True))
+
+    def _save_and_reload_pool_router(self, config: LLMRouterConfig) -> dict[str, Any]:
+        target = self._writable_pool_config_path()
+        save_router_config(config, target)
+        status = self.reload_pool_router()
+        assert status is not None
+        return status
+
+    def upsert_router_provider(
+        self, provider_id: str, req: RouterProviderUpsertRequest
+    ) -> dict[str, Any]:
+        pid = self._validate_router_slug(provider_id, "provider ID")
+        cfg = self._clone_pool_router_config()
+        reset_pol = (
+            ResetPolicy.model_validate(req.reset_policy.model_dump())
+            if req.reset_policy is not None
+            else None
+        )
+        spec = ProviderSpec(
+            type=req.type,
+            base_url=req.base_url.strip(),
+            api_key_env=req.api_key_env.strip(),
+            timeout_sec=req.timeout_sec,
+            extra_headers={str(k).strip(): str(v).strip() for k, v in req.extra_headers.items() if str(k).strip()},
+            reset_policy=reset_pol,
+            enabled=req.enabled,
+        )
+        cfg.providers[pid] = spec
+        return self._save_and_reload_pool_router(cfg)
+
+    def delete_router_provider(self, provider_id: str) -> dict[str, Any]:
+        cfg = self._clone_pool_router_config()
+        if provider_id not in cfg.providers:
+            raise KeyError(f"Unknown router provider: {provider_id!r}")
+        cfg.providers.pop(provider_id)
+        removed_models = {mid for mid, m in cfg.models.items() if m.provider == provider_id}
+        for mid in removed_models:
+            cfg.models.pop(mid, None)
+        for pspec in cfg.pools.values():
+            pspec.models = [m for m in pspec.models if m not in removed_models]
+            pspec.weights = {k: v for k, v in pspec.weights.items() if k not in removed_models}
+        return self._save_and_reload_pool_router(cfg)
+
+    def upsert_router_model(
+        self, model_id: str, req: RouterModelUpsertRequest
+    ) -> dict[str, Any]:
+        mid = self._validate_router_slug(model_id, "model ID")
+        cfg = self._clone_pool_router_config()
+        if req.provider not in cfg.providers:
+            raise ValueError(f"Unknown provider '{req.provider}'. Create the provider first.")
+        cfg.models[mid] = ModelSpec(
+            provider=req.provider,
+            model_name=req.model_name.strip(),
+            rpm=req.rpm,
+            tpm=req.tpm,
+            rpd=req.rpd,
+            max_input_tokens=req.max_input_tokens,
+            supports_vision=req.supports_vision,
+            default_cooldown_sec=req.default_cooldown_sec,
+            enabled=req.enabled,
+        )
+        if req.pools is not None:
+            wanted = set()
+            for pname in req.pools:
+                if pname not in cfg.pools:
+                    raise ValueError(f"Unknown router pool '{pname}'.")
+                wanted.add(pname)
+            for pname, pspec in cfg.pools.items():
+                if pname in wanted:
+                    if mid not in pspec.models:
+                        pspec.models.append(mid)
+                else:
+                    pspec.models = [m for m in pspec.models if m != mid]
+                    pspec.weights.pop(mid, None)
+        return self._save_and_reload_pool_router(cfg)
+
+    def delete_router_model(self, model_id: str) -> dict[str, Any]:
+        cfg = self._clone_pool_router_config()
+        if model_id not in cfg.models:
+            raise KeyError(f"Unknown router model: {model_id!r}")
+        cfg.models.pop(model_id)
+        for pspec in cfg.pools.values():
+            pspec.models = [m for m in pspec.models if m != model_id]
+            pspec.weights.pop(model_id, None)
+        return self._save_and_reload_pool_router(cfg)
+
+    def upsert_router_pool(
+        self, pool_name: str, req: RouterPoolUpsertRequest
+    ) -> dict[str, Any]:
+        pname = self._validate_router_slug(pool_name, "pool name")
+        cfg = self._clone_pool_router_config()
+        existing_budget = cfg.pools[pname].budget if pname in cfg.pools else None
+        dedup_models = list(dict.fromkeys(m.strip() for m in req.models if m and m.strip()))
+        fb = req.fallback_pool.strip() if req.fallback_pool else None
+        if fb == "":
+            fb = None
+        cfg.pools[pname] = PoolSpec(
+            models=dedup_models,
+            weights=dict(req.weights),
+            fallback_pool=fb,
+            budget=existing_budget,
+            description=req.description.strip(),
+        )
+        return self._save_and_reload_pool_router(cfg)
+
+    def delete_router_pool(self, pool_name: str) -> dict[str, Any]:
+        cfg = self._clone_pool_router_config()
+        if pool_name not in cfg.pools:
+            raise KeyError(f"Unknown router pool: {pool_name!r}")
+        if len(cfg.pools) <= 1:
+            raise ValueError("Cannot delete the last remaining router pool.")
+        cfg.pools.pop(pool_name)
+        for pspec in cfg.pools.values():
+            if pspec.fallback_pool == pool_name:
+                pspec.fallback_pool = None
+        return self._save_and_reload_pool_router(cfg)
+
+    def get_router_yaml_text(self) -> tuple[str, str]:
+        cfg_path = self._resolve_pool_config_path()
+        if cfg_path is not None and cfg_path.is_file():
+            return str(cfg_path), cfg_path.read_text(encoding="utf-8")
+        cfg = self._clone_pool_router_config()
+        import yaml
+
+        yaml_text = yaml.safe_dump(
+            cfg.model_dump(mode="json", exclude_none=True),
+            sort_keys=False,
+            allow_unicode=False,
+        )
+        return str(self._writable_pool_config_path()), yaml_text
+
+    def save_router_yaml_text(self, yaml_text: str) -> dict[str, Any]:
+        import yaml
+
+        raw = yaml.safe_load(yaml_text)
+        if not isinstance(raw, dict):
+            raise ValueError(f"Router config YAML must be a mapping, got {type(raw).__name__}.")
+        cfg = LLMRouterConfig.model_validate(raw)
+        return self._save_and_reload_pool_router(cfg)
+
+    def reset_pool_router_override(self) -> dict[str, Any] | None:
+        override = self._writable_pool_config_path()
+        if override.is_file():
+            override.unlink()
+        if self._resolve_pool_config_path() is None:
+            self.pool_router = None
+            return None
+        return self.reload_pool_router()
+
+    async def ping_router_provider(self, provider_id: str) -> dict[str, Any]:
+        """Actively test reachability for one provider configured in `llm_router.yaml`."""
+        cfg = self._clone_pool_router_config()
+        pspec = cfg.providers.get(provider_id)
+        if pspec is None:
+            raise KeyError(f"Unknown router provider: {provider_id!r}")
+
+        env_map = self._env_map()
+        env_var = pspec.api_key_env.strip()
+        api_key = env_map.get(env_var, "").strip() if env_var else ""
+        if env_var and not api_key:
+            return {
+                "ok": False,
+                "latency_ms": 0,
+                "status_code": None,
+                "models_count": 0,
+                "error": f"Environment variable '{env_var}' is not set.",
+            }
+
+        ptype = pspec.type
+        timeout_sec = min(6.0, float(pspec.timeout_sec))
+        t0 = time.perf_counter()
+        try:
+            async with self._make_async_client(timeout_sec) as client:
+                if ptype == "gemini":
+                    resp = await client.get(
+                        f"{GEMINI_NATIVE_API_BASE}/models",
+                        params={"key": api_key},
+                    )
+                    status_code = resp.status_code
+                    resp.raise_for_status()
+                    data = resp.json()
+                    count = len(data.get("models", [])) if isinstance(data, dict) else 0
+                elif ptype in {"anthropic_compatible", "anthropic"}:
+                    base = normalize_base_url(pspec.base_url) or ANTHROPIC_DEFAULT_BASE_URL
+                    headers = {
+                        "Accept": "application/json",
+                        "anthropic-version": "2023-06-01",
+                        **pspec.extra_headers,
+                    }
+                    if api_key:
+                        headers["x-api-key"] = api_key
+                    resp = await client.get(f"{base}/models", headers=headers)
+                    status_code = resp.status_code
+                    resp.raise_for_status()
+                    data = resp.json()
+                    count = len(data.get("data", [])) if isinstance(data, dict) else 0
+                elif ptype in {"openai_compatible", "openai_compat"}:
+                    base = normalize_base_url(pspec.base_url)
+                    if not base:
+                        raise ValueError("Base URL is required for openai_compatible providers.")
+                    headers = {"Accept": "application/json", **pspec.extra_headers}
+                    if api_key:
+                        headers["Authorization"] = f"Bearer {api_key}"
+                    resp = await client.get(f"{base}/models", headers=headers)
+                    if resp.status_code == 404 and not base.endswith("/v1"):
+                        alt = await client.get(f"{base}/v1/models", headers=headers)
+                        resp = alt if alt.is_success else resp
+                    status_code = resp.status_code
+                    resp.raise_for_status()
+                    data = resp.json()
+                    count = len(data.get("data", data.get("models", []))) if isinstance(data, dict) else 0
+                else:
+                    raise ValueError(f"Unsupported provider protocol '{ptype}'.")
+
+            latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+            return {
+                "ok": True,
+                "latency_ms": latency_ms,
+                "status_code": status_code,
+                "models_count": count,
+                "error": None,
+            }
+        except Exception as exc:
+            latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+            return {
+                "ok": False,
+                "latency_ms": latency_ms,
+                "status_code": getattr(getattr(exc, "response", None), "status_code", None),
+                "models_count": 0,
+                "error": f"{type(exc).__name__}: {exc}"[:220],
+            }
+
+    async def fetch_router_provider_models(
+        self, req: RouterFetchModelsRequest, *, timeout_sec: float = 6.0
+    ) -> list[str]:
+        """Discover models from any configured/draft Pool Router provider using `api_key_env`."""
+        cfg = self._clone_pool_router_config()
+        pspec = cfg.providers.get(req.provider_id) if req.provider_id else None
+
+        ptype = (req.provider_type or (pspec.type if pspec else "openai_compatible")).strip().lower()
+        base_url = req.base_url.strip() or (pspec.base_url if pspec else "")
+        api_key_env = req.api_key_env.strip() or (pspec.api_key_env if pspec else "")
+        extra_headers = dict(pspec.extra_headers) if pspec else {}
+        extra_headers.update(req.extra_headers or {})
+
+        api_key = self._env_map().get(api_key_env, "").strip() if api_key_env else ""
+        if api_key_env and not api_key:
+            raise ValueError(f"Environment variable '{api_key_env}' is empty or not set on this host.")
+
+        if ptype == "gemini":
+            if not api_key:
+                raise ValueError("Set `api_key_env` with a valid API key env var to fetch Gemini models.")
+            return await self.fetch_available_models(
+                provider_type="gemini_native",
+                api_key=api_key,
+                timeout_sec=timeout_sec,
+            )
+
+        if ptype in {"anthropic_compatible", "anthropic"}:
+            norm_base = normalize_base_url(base_url) or ANTHROPIC_DEFAULT_BASE_URL
+            headers: dict[str, str] = {
+                "Accept": "application/json",
+                "anthropic-version": "2023-06-01",
+                **extra_headers,
+            }
+            if api_key:
+                headers["x-api-key"] = api_key
+            async with self._make_async_client(timeout_sec) as client:
+                resp = await client.get(f"{norm_base}/models", headers=headers)
+                resp.raise_for_status()
+                payload = resp.json()
+            return self._parse_models_list_payload(payload)
+
+        if ptype in {"openai_compatible", "openai_compat"}:
+            return await self.fetch_available_models(
+                provider_type="openai_compat",
+                base_url=base_url,
+                api_key=api_key,
+                extra_headers=extra_headers,
+                timeout_sec=timeout_sec,
+            )
+
+        raise ValueError(f"Unsupported provider protocol '{ptype}'.")
 
     # ---- Pool-driven cadence (only when no local OpenAI-compatible provider is enabled) ----
 
@@ -702,6 +1035,26 @@ class ModelRouter:
 
     # ---- Discovery & Ping Probes ----
 
+    @staticmethod
+    def _parse_models_list_payload(payload: Any) -> list[str]:
+        models: list[str] = []
+        if isinstance(payload, dict):
+            for entry in payload.get("data", []):
+                if isinstance(entry, dict) and entry.get("id"):
+                    models.append(str(entry["id"]).strip())
+            for entry in payload.get("models", []):
+                if isinstance(entry, dict):
+                    mid = entry.get("id") or entry.get("name")
+                    if mid:
+                        models.append(str(mid).strip())
+        elif isinstance(payload, list):
+            for entry in payload:
+                if isinstance(entry, dict) and entry.get("id"):
+                    models.append(str(entry["id"]).strip())
+                elif isinstance(entry, str):
+                    models.append(entry.strip())
+        return sorted({m for m in models if m})
+
     async def fetch_available_models(
         self,
         *,
@@ -709,6 +1062,7 @@ class ModelRouter:
         base_url: str = "",
         api_key: str = "",
         provider_id: str | None = None,
+        extra_headers: dict[str, str] | None = None,
         timeout_sec: float = 5.0,
     ) -> list[str]:
         """Query `<base_url>/models` (or Gemini native models list) to populate UI dropdowns."""
@@ -743,7 +1097,7 @@ class ModelRouter:
         if not norm_base:
             raise ValueError("Base URL is required to fetch OpenAI-compatible models.")
 
-        headers: dict[str, str] = {"Accept": "application/json"}
+        headers: dict[str, str] = {"Accept": "application/json", **(extra_headers or {})}
         if effective_key:
             headers["Authorization"] = f"Bearer {effective_key}"
 
@@ -768,24 +1122,7 @@ class ModelRouter:
             resp.raise_for_status()
             payload = resp.json()
 
-        models: list[str] = []
-        if isinstance(payload, dict):
-            for entry in payload.get("data", []):
-                if isinstance(entry, dict) and entry.get("id"):
-                    models.append(str(entry["id"]).strip())
-            for entry in payload.get("models", []):
-                if isinstance(entry, dict):
-                    mid = entry.get("id") or entry.get("name")
-                    if mid:
-                        models.append(str(mid).strip())
-        elif isinstance(payload, list):
-            for entry in payload:
-                if isinstance(entry, dict) and entry.get("id"):
-                    models.append(str(entry["id"]).strip())
-                elif isinstance(entry, str):
-                    models.append(entry.strip())
-
-        return sorted({m for m in models if m})
+        return self._parse_models_list_payload(payload)
 
     async def _fast_probe_openai(self, provider: ModelProviderConfig) -> tuple[bool, int, str | None]:
         """Fast 1.5s GET /models reachability probe so sleeping local hosts never stall the loop."""

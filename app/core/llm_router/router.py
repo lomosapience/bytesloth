@@ -55,7 +55,7 @@ class RouterResponse:
     provider_id: str
     provider_type: str
     latency_ms: int
-    remaining_rpd: int
+    remaining_rpd: int | None
 
 
 @dataclass
@@ -71,7 +71,7 @@ class RouterStructuredResponse:
     provider_id: str
     provider_type: str
     latency_ms: int
-    remaining_rpd: int
+    remaining_rpd: int | None
 
 
 def estimate_input_tokens(
@@ -210,7 +210,7 @@ class LLMRouter:
         return bool(resolve_api_key(pspec, self._env))
 
     def has_configured_credentials(self, pool: str | None = None) -> bool:
-        """Return True if at least one provider referenced by `pool` (or any pool) has credentials."""
+        """Return True if at least one enabled provider referenced by `pool` (or any pool) has credentials."""
         if pool is not None:
             pool_names = self._pool_chain(pool)
         else:
@@ -221,12 +221,15 @@ class LLMRouter:
                 continue
             for mid in pspec.models:
                 mspec = self.config.models.get(mid)
-                if mspec is not None and self._provider_has_credentials(mspec.provider):
+                if mspec is None or not mspec.enabled:
+                    continue
+                prov = self.config.providers.get(mspec.provider)
+                if prov is not None and prov.enabled and self._provider_has_credentials(mspec.provider):
                     return True
         return False
 
     def pool_quota_ratio(self, pool: str) -> float:
-        """Fraction (0..1) of daily RPD still available across credentialed models in `pool`."""
+        """Fraction (0..1) of daily RPD still available across enabled credentialed models in `pool`."""
         pspec = self.config.pools.get(pool)
         if pspec is None:
             return 0.0
@@ -235,13 +238,21 @@ class LLMRouter:
         remaining = 0
         for mid in pspec.models:
             mspec = self.config.models.get(mid)
-            if mspec is None or not self._provider_has_credentials(mspec.provider):
+            if mspec is None or not mspec.enabled:
+                continue
+            prov = self.config.providers.get(mspec.provider)
+            if prov is None or not prov.enabled or not self._provider_has_credentials(mspec.provider):
                 continue
             policy = self.config.effective_reset_policy(mspec.provider)
+            if mspec.rpd is None:
+                if not self.state.is_exhausted(mid, rpd_limit=None, now_utc=now_utc, policy=policy):
+                    return 1.0
+                continue
             total += mspec.rpd
-            remaining += self.state.remaining_rpd(
+            rem = self.state.remaining_rpd(
                 mid, rpd_limit=mspec.rpd, now_utc=now_utc, policy=policy
             )
+            remaining += int(rem or 0)
         if total <= 0:
             return 0.0
         return max(0.0, min(1.0, remaining / total))
@@ -323,8 +334,13 @@ class LLMRouter:
         now_utc: datetime,
     ) -> str | None:
         """Return skip reason string if `model_id` cannot serve this request right now, else None."""
+        pspec = self.config.providers[mspec.provider]
+        if not pspec.enabled:
+            return f"provider '{mspec.provider}' disabled"
+        if not mspec.enabled:
+            return "model disabled"
         if not self._provider_has_credentials(mspec.provider):
-            return f"missing credentials ({self.config.providers[mspec.provider].api_key_env})"
+            return f"missing credentials ({pspec.api_key_env})"
 
         policy = self.config.effective_reset_policy(mspec.provider)
         if self.state.is_exhausted(model_id, rpd_limit=mspec.rpd, now_utc=now_utc, policy=policy):
@@ -336,14 +352,14 @@ class LLMRouter:
             return f"in cooldown ({rem}s remaining)"
 
         max_in = mspec.effective_max_input_tokens()
-        if est_tokens > max_in:
+        if max_in is not None and est_tokens > max_in:
             return f"estimated input {est_tokens} tokens exceeds limit {max_in} (tpm={mspec.tpm})"
 
-        # Proactive 60s sliding TPM guard when recent minute volume + this request would breach TPM
+        # Proactive 60s sliding RPM/TPM guard when configured on the model
         req_m, tok_m = self.state.minute_usage(model_id, now_utc)
-        if req_m >= mspec.rpm:
+        if mspec.rpm is not None and req_m >= mspec.rpm:
             return f"local RPM cap reached ({req_m}/{mspec.rpm} in last 60s)"
-        if tok_m > 0 and (tok_m + est_tokens) > mspec.tpm:
+        if mspec.tpm is not None and tok_m > 0 and (tok_m + est_tokens) > mspec.tpm:
             return f"local TPM cap reached ({tok_m}+{est_tokens}/{mspec.tpm} in last 60s)"
 
         return None
@@ -500,15 +516,15 @@ class LLMRouter:
                 rem_rpd = self.state.remaining_rpd(
                     model_id, rpd_limit=mspec.rpd, now_utc=now_ok, policy=policy
                 )
+                rpd_disp = f"{rem_rpd}/{mspec.rpd}" if mspec.rpd is not None else "unlimited"
                 logger.info(
-                    "LLMRouter OK: pool='%s'%s provider='%s' model='%s' latency=%dms est_remaining_rpd=%d/%d",
+                    "LLMRouter OK: pool='%s'%s provider='%s' model='%s' latency=%dms est_remaining_rpd=%s",
                     current_pool,
                     f" (fallback from '{pool}')" if current_pool != pool else "",
                     mspec.provider,
                     model_id,
                     latency_ms,
-                    rem_rpd,
-                    mspec.rpd,
+                    rpd_disp,
                 )
                 return RouterResponse(
                     text=raw_text,
@@ -570,23 +586,48 @@ class LLMRouter:
         )
 
     def get_status_payload(self) -> dict[str, Any]:
-        """Return lightweight status telemetry for all configured pools and models."""
+        """Return lightweight status telemetry for all configured providers, models, and pools."""
         now_utc = self._now_utc()
+        providers_status: dict[str, Any] = {}
+        for pid, pspec in self.config.providers.items():
+            providers_status[pid] = {
+                "id": pid,
+                "type": pspec.type,
+                "base_url": pspec.base_url,
+                "api_key_env": pspec.api_key_env,
+                "timeout_sec": pspec.timeout_sec,
+                "extra_headers": dict(pspec.extra_headers),
+                "reset_policy": pspec.reset_policy.model_dump() if pspec.reset_policy else None,
+                "enabled": pspec.enabled,
+                "credentials_ready": self._provider_has_credentials(pid),
+                "model_count": sum(1 for m in self.config.models.values() if m.provider == pid),
+            }
+
         models_status: dict[str, Any] = {}
         for mid, mspec in self.config.models.items():
+            pspec = self.config.providers[mspec.provider]
             policy = self.config.effective_reset_policy(mspec.provider)
             st = self.state.get_model_status(
                 mid, rpd_limit=mspec.rpd, now_utc=now_utc, policy=policy
             )
+            eff_enabled = bool(mspec.enabled and pspec.enabled)
+            if not eff_enabled:
+                st["status"] = "disabled"
             models_status[mid] = {
                 "provider": mspec.provider,
-                "provider_type": self.config.providers[mspec.provider].type,
+                "provider_type": pspec.type,
                 "model_name": mspec.model_name,
+                "enabled": eff_enabled,
+                "model_enabled": bool(mspec.enabled),
+                "provider_enabled": bool(pspec.enabled),
+                "supports_vision": mspec.supports_vision,
+                "default_cooldown_sec": mspec.default_cooldown_sec,
                 "credentials_ready": self._provider_has_credentials(mspec.provider),
                 "limits": {
                     "rpm": mspec.rpm,
                     "tpm": mspec.tpm,
                     "rpd": mspec.rpd,
+                    "max_input_tokens": mspec.max_input_tokens,
                     "effective_max_input_tokens": mspec.effective_max_input_tokens(),
                 },
                 **st,
@@ -597,10 +638,13 @@ class LLMRouter:
             ready_count = sum(
                 1
                 for mid in pspec.models
-                if models_status[mid]["credentials_ready"] and models_status[mid]["status"] == "ready"
+                if mid in models_status
+                and models_status[mid]["credentials_ready"]
+                and models_status[mid]["status"] == "ready"
             )
             pools_status[pname] = {
                 "models": list(pspec.models),
+                "weights": dict(pspec.weights),
                 "fallback_pool": pspec.fallback_pool,
                 "description": pspec.description,
                 "budget": self.get_pool_budget(pname).model_dump(),
@@ -618,6 +662,7 @@ class LLMRouter:
             ),
             "reset_policy": self.config.reset_policy.model_dump(),
             "scheduler": self.config.scheduler.model_dump(),
+            "providers": providers_status,
             "pools": pools_status,
             "models": models_status,
         }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import re
@@ -157,7 +158,7 @@ def resolve_api_key(
 
 def normalize_base_url(raw_url: str) -> str:
     url = (raw_url or "").strip().rstrip("/")
-    for suffix in ("/chat/completions", "/models"):
+    for suffix in ("/chat/completions", "/messages", "/models"):
         if url.endswith(suffix):
             url = url[: -len(suffix)].rstrip("/")
     return url
@@ -407,6 +408,123 @@ class OpenAICompatibleAdapter:
         return text
 
 
+ANTHROPIC_DEFAULT_BASE_URL = "https://api.anthropic.com/v1"
+
+
+class AnthropicCompatibleAdapter:
+    """Generic HTTP Anthropic-compatible (`/v1/messages`) adapter with configurable `base_url`."""
+
+    def __init__(
+        self,
+        provider_spec: ProviderSpec,
+        *,
+        env: Mapping[str, str] | None = None,
+        http_transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self.provider_spec = provider_spec
+        self._env = env
+        self._http_transport = http_transport
+
+    def _make_client(self, timeout_sec: float) -> httpx.AsyncClient:
+        if self._http_transport is not None:
+            return httpx.AsyncClient(timeout=timeout_sec, transport=self._http_transport)
+        return httpx.AsyncClient(timeout=timeout_sec)
+
+    async def generate(
+        self,
+        prompt: str,
+        system_prompt: str,
+        model_config: ModelSpec,
+        **kwargs: Any,
+    ) -> str:
+        base_url = normalize_base_url(self.provider_spec.base_url) or ANTHROPIC_DEFAULT_BASE_URL
+        api_key = resolve_api_key(self.provider_spec, self._env)
+        if self.provider_spec.api_key_env.strip() and not api_key:
+            raise MissingCredentialsError(
+                f"Environment variable '{self.provider_spec.api_key_env}' is not set."
+            )
+
+        temperature = float(kwargs.get("temperature", 0.85))
+        max_output_tokens = int(kwargs.get("max_output_tokens", 260))
+        timeout_sec = float(kwargs.get("timeout_sec") or self.provider_spec.timeout_sec)
+        image_bytes: bytes | None = kwargs.get("image_bytes")
+        image_mime: str = str(kwargs.get("image_mime") or "image/png")
+        response_schema: dict[str, Any] | None = kwargs.get("response_schema")
+
+        sys_text = system_prompt.strip()
+        if response_schema is not None:
+            schema_json = json.dumps(response_schema, ensure_ascii=True)
+            sys_text = (
+                f"{sys_text}\n\n"
+                f"IMPORTANT: Respond ONLY with a single valid JSON object matching this JSON Schema "
+                f"(no markdown fences, no commentary):\n{schema_json}"
+            ).strip()
+
+        user_content: Any = prompt
+        if image_bytes is not None and model_config.supports_vision:
+            b64 = base64.b64encode(image_bytes).decode("ascii")
+            user_content = [
+                {
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": image_mime, "data": b64},
+                },
+                {"type": "text", "text": prompt},
+            ]
+
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "anthropic-version": "2023-06-01",
+        }
+        headers.update(self.provider_spec.extra_headers)
+        if api_key:
+            headers["x-api-key"] = api_key
+
+        payload: dict[str, Any] = {
+            "model": model_config.model_name,
+            "max_tokens": max_output_tokens,
+            "temperature": temperature,
+            "messages": [{"role": "user", "content": user_content}],
+        }
+        if sys_text:
+            payload["system"] = sys_text
+
+        try:
+            async with self._make_client(timeout_sec) as client:
+                resp = await client.post(
+                    f"{base_url}/messages", headers=headers, json=payload
+                )
+        except Exception as exc:
+            raise ProviderError(f"{type(exc).__name__}: {exc}") from exc
+
+        if resp.status_code == 429:
+            body_text = resp.text[:400]
+            retry_sec = parse_retry_after_seconds(resp.headers.get("Retry-After"), body_text)
+            kind = classify_rate_limit_kind(body_text, retry_sec)
+            raise RateLimitError(
+                f"HTTP 429 from {base_url} ({model_config.model_name}): {body_text}",
+                kind=kind,
+                retry_after_sec=retry_sec,
+            )
+
+        if resp.status_code >= 400:
+            raise ProviderError(
+                f"HTTP {resp.status_code} from {base_url} ({model_config.model_name}): {resp.text[:300]}"
+            )
+
+        body = resp.json()
+        blocks = body.get("content") or []
+        parts = [
+            str(block.get("text", ""))
+            for block in blocks
+            if isinstance(block, dict) and block.get("type") == "text"
+        ]
+        text = "".join(parts).strip()
+        if not text:
+            raise ProviderError("Anthropic-compatible response returned empty content.")
+        return text
+
+
 def create_adapter(
     provider_spec: ProviderSpec,
     *,
@@ -426,7 +544,9 @@ def create_adapter(
         return GeminiAdapter(provider_spec, env=env)
     if provider_spec.type in {"openai_compatible", "openai_compat"}:
         return OpenAICompatibleAdapter(provider_spec, env=env, http_transport=http_transport)
+    if provider_spec.type in {"anthropic_compatible", "anthropic"}:
+        return AnthropicCompatibleAdapter(provider_spec, env=env, http_transport=http_transport)
     raise ValueError(
         f"Unsupported LLM provider type '{provider_spec.type}'. "
-        "Use 'gemini', 'openai_compatible', or register a custom adapter."
+        "Use 'openai_compatible', 'gemini', 'anthropic_compatible', or register a custom adapter."
     )

@@ -15,14 +15,19 @@ from pydantic import BaseModel, ValidationError
 
 from app.config import Settings
 from app.core.llm_router import (
+    AnthropicCompatibleAdapter,
     LLMRouter,
     LLMRouterConfig,
+    MissingCredentialsError,
     ModelSpec,
+    PoolSpec,
+    ProviderSpec,
     RateLimitError,
     ResetPolicy,
     RouterExhaustedError,
     compute_reset_window,
     load_router_config,
+    save_router_config,
 )
 from app.core.model_router import ModelRouter
 
@@ -536,3 +541,342 @@ def test_llm_router_api_and_reload_endpoint(tmp_path: Path) -> None:
         rel_body = r_reload.json()
         assert rel_body["ok"] is True
         assert rel_body["pool_router"]["pools"]["pulse"]["budget"]["max_output_tokens"] == 777
+
+
+def test_anthropic_compatible_adapter_and_router_behavior(tmp_path: Path) -> None:
+    calls: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        calls.append(
+            {
+                "url": str(request.url),
+                "headers": dict(request.headers),
+                "body": body,
+            }
+        )
+        idx = len(calls)
+        if idx == 1:
+            return httpx.Response(
+                200,
+                json={"content": [{"type": "text", "text": "hello from messages endpoint"}]},
+            )
+        if idx == 2:
+            return httpx.Response(
+                200,
+                json={"content": [{"type": "text", "text": '{"reply":"structured-ok"}'}]},
+            )
+        if idx == 3:
+            return httpx.Response(
+                200,
+                json={"content": [{"type": "text", "text": "vision-ok"}]},
+            )
+        if idx == 4:
+            return httpx.Response(
+                429,
+                headers={"Retry-After": "12"},
+                text="Requests per minute rate_limit exceeded",
+            )
+        return httpx.Response(
+            429,
+            text="Daily limit RPD exceeded",
+        )
+
+    pspec = ProviderSpec(
+        type="anthropic_compatible",
+        base_url="https://proxy.example.test/v1/messages",
+        api_key_env="GENERIC_ANTHROPIC_ENV",
+        extra_headers={"X-Custom-Header": "bytesloth-test"},
+    )
+    mspec = ModelSpec(provider="anth", model_name="messages-model-1", supports_vision=True)
+    adapter = AnthropicCompatibleAdapter(
+        pspec,
+        env={"GENERIC_ANTHROPIC_ENV": "tok-123"},
+        http_transport=httpx.MockTransport(handler),
+    )
+
+    # 1. Plain text completion
+    txt = asyncio.run(adapter.generate("hi there", "be concise", mspec))
+    assert txt == "hello from messages endpoint"
+    assert calls[0]["url"] == "https://proxy.example.test/v1/messages"
+    assert calls[0]["headers"]["x-api-key"] == "tok-123"
+    assert calls[0]["headers"]["anthropic-version"] == "2023-06-01"
+    assert calls[0]["headers"]["x-custom-header"] == "bytesloth-test"
+
+    # 2. Structured JSON via full router
+    cfg = LLMRouterConfig(
+        providers={"anth": pspec},
+        models={"anth-m1": mspec},
+        pools={"smart": PoolSpec(models=["anth-m1"])},
+    )
+    router = LLMRouter(
+        cfg,
+        state_path=tmp_path / "anth_state.json",
+        env={"GENERIC_ANTHROPIC_ENV": "tok-123"},
+        http_transport=httpx.MockTransport(handler),
+    )
+    structured = asyncio.run(
+        router.generate_structured(_SimpleOutput, pool="smart", user_prompt="return json")
+    )
+    assert structured.parsed.reply == "structured-ok"
+    assert "JSON Schema" in calls[1]["body"]["system"]
+
+    # 3. Vision attachment (base64 image block)
+    vis = asyncio.run(
+        adapter.generate(
+            "describe image",
+            "sys",
+            mspec,
+            image_bytes=b"\x89PNG\r\n",
+            image_mime="image/png",
+        )
+    )
+    assert vis == "vision-ok"
+    user_blocks = calls[2]["body"]["messages"][0]["content"]
+    assert isinstance(user_blocks, list)
+    assert user_blocks[0]["type"] == "image"
+    assert user_blocks[0]["source"]["media_type"] == "image/png"
+
+    # 4. 429 RPM -> cooldown
+    with pytest.raises(RateLimitError) as exc_rpm:
+        asyncio.run(adapter.generate("p", "s", mspec))
+    assert exc_rpm.value.kind == "rpm"
+    assert exc_rpm.value.retry_after_sec == 12.0
+
+    # 5. 429 RPD -> daily exhaustion
+    with pytest.raises(RateLimitError) as exc_rpd:
+        asyncio.run(adapter.generate("p", "s", mspec))
+    assert exc_rpd.value.kind == "rpd"
+
+    # 6. Missing credentials
+    missing_adapter = AnthropicCompatibleAdapter(pspec, env={})
+    with pytest.raises(MissingCredentialsError):
+        asyncio.run(missing_adapter.generate("p", "s", mspec))
+
+
+def test_unlimited_models_disabled_flags_and_save_roundtrip(tmp_path: Path) -> None:
+    seen_models: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_models.append(body["model"])
+        return httpx.Response(200, json={"choices": [{"message": {"content": f"ok:{body['model']}"}}]})
+
+    cfg = LLMRouterConfig(
+        providers={
+            "local_disabled": ProviderSpec(
+                type="openai_compatible",
+                base_url="http://127.0.0.1:11434/v1",
+                api_key_env="",
+                enabled=False,
+            ),
+            "local_active": ProviderSpec(
+                type="openai_compatible",
+                base_url="http://127.0.0.1:11435/v1",
+                api_key_env="",
+                enabled=True,
+            ),
+        },
+        models={
+            "m_from_disabled_prov": ModelSpec(provider="local_disabled", model_name="skip-prov"),
+            "m_disabled": ModelSpec(provider="local_active", model_name="skip-mod", enabled=False),
+            "m_unlimited": ModelSpec(provider="local_active", model_name="unlimited-7b"),
+        },
+        pools={"pulse": PoolSpec(models=["m_from_disabled_prov", "m_disabled", "m_unlimited"])},
+    )
+
+    cfg_file = tmp_path / "saved_router.yaml"
+    save_router_config(cfg, cfg_file)
+    reloaded = load_router_config(cfg_file)
+    assert reloaded.providers["local_disabled"].enabled is False
+    assert reloaded.models["m_disabled"].enabled is False
+    assert reloaded.models["m_unlimited"].rpm is None
+    assert reloaded.models["m_unlimited"].rpd is None
+
+    router = LLMRouter(
+        reloaded,
+        state_path=tmp_path / "unlim_state.json",
+        http_transport=httpx.MockTransport(handler),
+    )
+    assert router.pool_quota_ratio("pulse") == 1.0
+
+    for _ in range(3):
+        resp = asyncio.run(router.generate("ping", pool="pulse"))
+        assert resp.model_id == "m_unlimited"
+        assert resp.remaining_rpd is None
+
+    assert seen_models == ["unlimited-7b", "unlimited-7b", "unlimited-7b"]
+
+
+def test_unified_llm_router_crud_yaml_and_ping_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import shutil
+    from fastapi.testclient import TestClient
+    from app.core.plugin_manager import PluginManager
+    from app.core.service import ByteSlothService
+    from app.main import create_app
+
+    tracked_default = PROJECT_ROOT / "config" / "llm_router.yaml"
+    default_snapshot = tracked_default.read_text(encoding="utf-8")
+
+    monkeypatch.setenv("CUSTOM_OPENAI_ENV_TOKEN", "secret-openai-token")
+    monkeypatch.setenv("CUSTOM_ANTH_ENV_TOKEN", "secret-anth-token")
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://generic-openai.test/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "generic-fast-1"}, {"id": "generic-smart-2"}]})
+        if url == "https://generic-anth.test/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "anth-model-a"}]})
+        return httpx.Response(404, text="not found")
+
+    plugins_dir = tmp_path / "plugins"
+    shutil.copytree(PROJECT_ROOT / "plugins", plugins_dir)
+    data_dir = tmp_path / "data"
+    cfg = Settings(
+        display_backend="mock",
+        gemini_api_key="",
+        plugins_dir=str(plugins_dir),
+        data_dir=str(data_dir),
+        hub_registry_dir=str(PROJECT_ROOT / "hub_registry"),
+    )
+    pm = PluginManager(cfg)
+    pm.update_plugin("weather_outfits", enabled=False)
+    pm.update_plugin("system_vitals", new_settings={"check_connectivity": False})
+    pm.update_plugin("swedish_fika", new_settings={"enable_winter_blues": False})
+    pm.update_plugin("jewish_holidays", new_settings={"use_live_hebcal": False})
+    pm.update_plugin("biathlon", new_settings={"use_live_ical": False})
+
+    service = ByteSlothService(cfg, plugin_manager=pm)
+    service.model_router._http_transport = httpx.MockTransport(mock_handler)
+    service.model_router.reload_pool_router()
+
+    app = create_app(cfg, service=service, run_scheduler=False)
+    with TestClient(app) as client:
+        # 1. Upsert OpenAI-compatible & Anthropic-compatible generic providers
+        r_p1 = client.put(
+            "/api/llm-router/providers/custom_openai",
+            json={
+                "type": "openai_compatible",
+                "base_url": "https://generic-openai.test/v1",
+                "api_key_env": "CUSTOM_OPENAI_ENV_TOKEN",
+                "timeout_sec": 12,
+                "enabled": True,
+            },
+        )
+        assert r_p1.status_code == 200
+        assert r_p1.json()["pool_router"]["providers"]["custom_openai"]["credentials_ready"] is True
+
+        r_p2 = client.put(
+            "/api/llm-router/providers/custom_anth",
+            json={
+                "type": "anthropic_compatible",
+                "base_url": "https://generic-anth.test/v1",
+                "api_key_env": "CUSTOM_ANTH_ENV_TOKEN",
+                "timeout_sec": 15,
+                "enabled": True,
+            },
+        )
+        assert r_p2.status_code == 200
+        assert (data_dir / "config" / "llm_router.yaml").is_file()
+
+        # Secret rejection
+        r_secret = client.put(
+            "/api/llm-router/providers/bad_secret",
+            json={"type": "openai_compatible", "api_key": "raw-secret-forbidden"},
+        )
+        assert r_secret.status_code == 422
+
+        # 2. Ping & Fetch models for both protocols
+        r_ping = client.post("/api/llm-router/providers/custom_openai/ping")
+        assert r_ping.status_code == 200
+        assert r_ping.json()["ok"] is True
+        assert r_ping.json()["models_count"] == 2
+
+        r_fetch_oai = client.post(
+            "/api/llm-router/providers/fetch-models",
+            json={"provider_id": "custom_openai"},
+        )
+        assert r_fetch_oai.status_code == 200
+        assert r_fetch_oai.json()["models"] == ["generic-fast-1", "generic-smart-2"]
+
+        r_fetch_anth = client.post(
+            "/api/llm-router/providers/fetch-models",
+            json={"provider_id": "custom_anth"},
+        )
+        assert r_fetch_anth.status_code == 200
+        assert r_fetch_anth.json()["models"] == ["anth-model-a"]
+
+        # 3. Upsert unlimited model & assign to pulse pool
+        r_m1 = client.put(
+            "/api/llm-router/models/gen-fast",
+            json={
+                "provider": "custom_openai",
+                "model_name": "generic-fast-1",
+                "supports_vision": False,
+                "pools": ["pulse"],
+            },
+        )
+        assert r_m1.status_code == 200
+        pr_after_m1 = r_m1.json()["pool_router"]
+        assert "gen-fast" in pr_after_m1["pools"]["pulse"]["models"]
+        assert pr_after_m1["models"]["gen-fast"]["limits"]["rpd"] is None
+
+        # 4. Create custom pool + reject fallback cycle
+        r_pool = client.put(
+            "/api/llm-router/pools/local_only",
+            json={"models": ["gen-fast"], "fallback_pool": "pulse", "description": "Local fast tier"},
+        )
+        assert r_pool.status_code == 200
+        assert "local_only" in r_pool.json()["pool_router"]["pools"]
+
+        r_cycle = client.put(
+            "/api/llm-router/pools/pulse",
+            json={"models": ["gen-fast"], "fallback_pool": "local_only"},
+        )
+        assert r_cycle.status_code == 400
+
+        # Delete custom pool
+        r_del_pool = client.delete("/api/llm-router/pools/local_only")
+        assert r_del_pool.status_code == 200
+        assert "local_only" not in r_del_pool.json()["pool_router"]["pools"]
+
+        # Delete model & provider
+        assert client.delete("/api/llm-router/models/gen-fast").status_code == 200
+        assert client.delete("/api/llm-router/providers/custom_openai").status_code == 200
+        assert "custom_openai" not in client.get("/api/llm-router").json()["providers"]
+
+        # 5. Raw YAML GET/PUT validation & secret rejection
+        r_yaml = client.get("/api/llm-router/yaml")
+        assert r_yaml.status_code == 200
+        yaml_text = r_yaml.json()["yaml_text"]
+        assert "custom_anth" in yaml_text
+
+        r_yaml_bad = client.put(
+            "/api/llm-router/yaml",
+            json={
+                "yaml_text": (
+                    "version: 1\n"
+                    "providers:\n"
+                    "  p1:\n"
+                    "    type: openai_compatible\n"
+                    "    api_key: nope\n"
+                    "models: {}\n"
+                    "pools:\n"
+                    "  pulse:\n"
+                    "    models: []\n"
+                )
+            },
+        )
+        assert r_yaml_bad.status_code == 400
+
+        r_yaml_ok = client.put("/api/llm-router/yaml", json={"yaml_text": yaml_text})
+        assert r_yaml_ok.status_code == 200
+
+        # 6. Reset override back to default tracked config
+        r_reset = client.post("/api/llm-router/reset")
+        assert r_reset.status_code == 200
+        assert not (data_dir / "config" / "llm_router.yaml").exists()
+        assert r_reset.json()["pool_router"]["is_override"] is False
+
+    # Ensure tracked repo config was never modified
+    assert tracked_default.read_text(encoding="utf-8") == default_snapshot
