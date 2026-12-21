@@ -35,6 +35,7 @@ body {
 
 /* Topbar */
 .topbar {
+  position: relative;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -43,6 +44,34 @@ body {
   margin-bottom: 16px;
   padding-bottom: 14px;
   border-bottom: 1px solid var(--border);
+}
+
+.topbar::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, #7ee787, #58a6ff, transparent);
+  background-size: 200% 100%;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.18s ease;
+}
+
+body.is-busy .topbar::after {
+  opacity: 1;
+  animation: topbar-progress 1.1s linear infinite;
+}
+
+@keyframes topbar-progress {
+  from {
+    background-position: 200% 0;
+  }
+  to {
+    background-position: -200% 0;
+  }
 }
 
 .brand {
@@ -63,6 +92,19 @@ body {
 .brand-dot.busy {
   background: #f2cc60;
   box-shadow: 0 0 10px rgba(242, 204, 96, 0.8);
+  animation: dot-pulse 0.9s ease-in-out infinite;
+}
+
+@keyframes dot-pulse {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  50% {
+    transform: scale(1.22);
+    opacity: 0.72;
+  }
 }
 
 .brand h1 {
@@ -460,6 +502,7 @@ textarea:focus {
   align-items: center;
   gap: 6px;
   cursor: wait !important;
+  pointer-events: none;
   opacity: 0.85 !important;
 }
 
@@ -471,6 +514,7 @@ textarea:focus {
   border: 2px solid currentColor;
   border-right-color: transparent;
   display: inline-block;
+  flex-shrink: 0;
   animation: btn-spin 0.65s linear infinite;
 }
 

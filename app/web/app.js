@@ -66,6 +66,7 @@
   const installedPluginsList = document.getElementById("installed-plugins-list");
   const hubRegistryList = document.getElementById("hub-registry-list");
   const hubZipUpload = document.getElementById("hub-zip-upload");
+  const hubZipUploadLabel = document.getElementById("hub-zip-upload-label");
   const remoteRegistryList = document.getElementById("remote-registry-list");
   const registryMetaStrip = document.getElementById("registry-meta-strip");
   const registryStatusTag = document.getElementById("registry-status-tag");
@@ -89,6 +90,7 @@
 
   const customForm = document.getElementById("custom-message-form");
   const customInput = document.getElementById("custom-caption");
+  const btnSendMessage = document.getElementById("btn-send-message");
   const charCounter = document.getElementById("char-counter");
   const historyList = document.getElementById("history-list");
   const toastEl = document.getElementById("toast");
@@ -110,6 +112,8 @@
   const openResolvedProposals = new Set();
   const lastEventAiResult = {};
 
+  let busyCount = 0;
+
   function showToast(message) {
     toastEl.textContent = message;
     toastEl.classList.add("visible");
@@ -118,7 +122,41 @@
   }
 
   function setBusy(isBusy) {
-    statusLed.classList.toggle("busy", isBusy);
+    busyCount = isBusy ? busyCount + 1 : Math.max(0, busyCount - 1);
+    const active = busyCount > 0;
+    if (statusLed) statusLed.classList.toggle("busy", active);
+    document.body.classList.toggle("is-busy", active);
+  }
+
+  async function withButtonLoading(el, asyncFn, busyLabel = null) {
+    if (!el) return await asyncFn();
+    if (el.classList.contains("btn-loading")) return undefined;
+
+    const labelEl = el.querySelector(".btn-label") || el;
+    const origLabel = labelEl.textContent.trim();
+    const fileInput = el.tagName === "LABEL" ? el.querySelector('input[type="file"]') : null;
+    const isButton = el.tagName === "BUTTON";
+    const wasDisabled = isButton ? el.disabled : fileInput ? fileInput.disabled : false;
+
+    el.classList.add("btn-loading");
+    el.setAttribute("aria-busy", "true");
+    if (isButton) el.disabled = true;
+    if (fileInput) fileInput.disabled = true;
+    if (busyLabel) labelEl.textContent = busyLabel;
+
+    try {
+      return await asyncFn();
+    } finally {
+      if (el.isConnected) {
+        el.classList.remove("btn-loading");
+        el.removeAttribute("aria-busy");
+        if (busyLabel && labelEl.textContent === busyLabel) {
+          labelEl.textContent = origLabel;
+        }
+        if (isButton) el.disabled = wasDisabled;
+        if (fileInput) fileInput.disabled = wasDisabled;
+      }
+    }
   }
 
   function isEditingInside(container) {
@@ -802,10 +840,14 @@
     installedPluginsList.querySelectorAll(".btn-test-plugin").forEach((btn) => {
       btn.addEventListener("click", () => {
         const pid = btn.dataset.pluginId;
-        runAction(async () => {
-          await apiJson(`/api/plugins/${encodeURIComponent(pid)}/test`, { method: "POST" });
-          switchTab("screen");
-        }, `Testing plugin: ${pid}`);
+        runAction(
+          async () => {
+            await apiJson(`/api/plugins/${encodeURIComponent(pid)}/test`, { method: "POST" });
+            switchTab("screen");
+          },
+          `Testing plugin: ${pid}`,
+          { button: btn, busyLabel: "Testing..." }
+        );
       });
     });
 
@@ -899,6 +941,7 @@
       }
       if (addBtn) {
         addBtn.disabled = true;
+        addBtn.classList.add("btn-loading");
         addBtn.textContent = "Adding...";
       }
       openSettingsPlugins.add(pid);
@@ -919,6 +962,7 @@
         throw err;
       } finally {
         if (addBtn) {
+          addBtn.classList.remove("btn-loading");
           addBtn.disabled = false;
           addBtn.textContent = "Add & Ask AI";
         }
@@ -957,7 +1001,8 @@
               `/api/plugins/${encodeURIComponent(pid)}/events/${encodeURIComponent(eventId)}?setting_key=${encodeURIComponent(settingKey)}`,
               { method: "DELETE" }
             ),
-          "Removed date event"
+          "Removed date event",
+          { button: btn, busyLabel: "..." }
         );
       });
     });
@@ -968,13 +1013,17 @@
         const pid = btn.dataset.pluginId;
         const emotion = btn.dataset.emotion;
         const desc = btn.dataset.desc;
-        runAction(async () => {
-          await apiJson("/api/preview", {
-            method: "POST",
-            body: JSON.stringify({ plugin_id: pid, emotion }),
-          });
-          switchTab("screen");
-        }, `Previewed ${emotion} for "${desc}"`);
+        runAction(
+          async () => {
+            await apiJson("/api/preview", {
+              method: "POST",
+              body: JSON.stringify({ plugin_id: pid, emotion }),
+            });
+            switchTab("screen");
+          },
+          `Previewed ${emotion} for "${desc}"`,
+          { button: btn, busyLabel: "Previewing..." }
+        );
       });
     });
 
@@ -1014,27 +1063,34 @@
               return Boolean(d || desc);
             }
           );
-          setBusy(true);
-          try {
-            for (const w of pendingWidgets) {
-              const ok = await submitDateEventWidget(w);
-              if (!ok) return;
-            }
-            if (Object.keys(payload).length > 0) {
-              await apiJson(`/api/plugins/${encodeURIComponent(pid)}`, {
-                method: "PATCH",
-                body: JSON.stringify({ settings: payload }),
-              });
-            }
-            await syncAll({ forceDomRefresh: true });
-            showToast(
-              pendingWidgets.length ? `Saved event & settings for ${pid}!` : `Saved settings for ${pid}`
-            );
-          } catch (err) {
-            showToast(`Error: ${err.message}`);
-          } finally {
-            setBusy(false);
-          }
+          const saveBtn = form.querySelector('button[type="submit"]');
+          await withButtonLoading(
+            saveBtn,
+            async () => {
+              setBusy(true);
+              try {
+                for (const w of pendingWidgets) {
+                  const ok = await submitDateEventWidget(w);
+                  if (!ok) return;
+                }
+                if (Object.keys(payload).length > 0) {
+                  await apiJson(`/api/plugins/${encodeURIComponent(pid)}`, {
+                    method: "PATCH",
+                    body: JSON.stringify({ settings: payload }),
+                  });
+                }
+                await syncAll({ forceDomRefresh: true });
+                showToast(
+                  pendingWidgets.length ? `Saved event & settings for ${pid}!` : `Saved settings for ${pid}`
+                );
+              } catch (err) {
+                showToast(`Error: ${err.message}`);
+              } finally {
+                setBusy(false);
+              }
+            },
+            "Saving..."
+          );
         });
     });
   }
@@ -1152,7 +1208,7 @@
       .join("");
 
     remoteRegistryList.querySelectorAll(".btn-install-remote").forEach((btn) => {
-      btn.addEventListener("click", async () => {
+      btn.addEventListener("click", () => {
         const pid = btn.dataset.pluginId;
         const origLabel = btn.textContent.trim();
         const busyLabel = origLabel.toLowerCase().startsWith("update")
@@ -1160,21 +1216,11 @@
           : origLabel.toLowerCase().startsWith("reinstall")
             ? "Reinstalling..."
             : "Installing...";
-        btn.disabled = true;
-        btn.classList.add("btn-loading");
-        btn.textContent = busyLabel;
-        try {
-          await runAction(
-            () => apiJson(`/api/registry/install/${encodeURIComponent(pid)}`, { method: "POST" }),
-            `Installed ${pid} from GitHub Registry & hot-reloaded!`
-          );
-        } finally {
-          if (btn.isConnected) {
-            btn.classList.remove("btn-loading");
-            btn.textContent = origLabel;
-            btn.disabled = false;
-          }
-        }
+        runAction(
+          () => apiJson(`/api/registry/install/${encodeURIComponent(pid)}`, { method: "POST" }),
+          `Installed ${pid} from GitHub Registry & hot-reloaded!`,
+          { button: btn, busyLabel }
+        );
       });
     });
   }
@@ -1208,24 +1254,13 @@
       .join("");
 
     hubRegistryList.querySelectorAll(".btn-install-hub").forEach((btn) => {
-      btn.addEventListener("click", async () => {
+      btn.addEventListener("click", () => {
         const pid = btn.dataset.pluginId;
-        const origLabel = btn.textContent.trim();
-        btn.disabled = true;
-        btn.classList.add("btn-loading");
-        btn.textContent = "Installing...";
-        try {
-          await runAction(
-            () => apiJson(`/api/hub/install/${encodeURIComponent(pid)}`, { method: "POST" }),
-            `Installed & hot-reloaded ${pid}!`
-          );
-        } finally {
-          if (btn.isConnected) {
-            btn.classList.remove("btn-loading");
-            btn.textContent = origLabel;
-            btn.disabled = false;
-          }
-        }
+        runAction(
+          () => apiJson(`/api/hub/install/${encodeURIComponent(pid)}`, { method: "POST" }),
+          `Installed & hot-reloaded ${pid}!`,
+          { button: btn, busyLabel: "Installing..." }
+        );
       });
     });
   }
@@ -1449,7 +1484,8 @@
               method: "POST",
               body: JSON.stringify({ direction }),
             }),
-          `Moved provider ${direction}`
+          `Moved provider ${direction}`,
+          { button: btn }
         );
       });
     });
@@ -1470,24 +1506,30 @@
     });
 
     modelsChainList.querySelectorAll(".btn-ping-model").forEach((btn) => {
-      btn.addEventListener("click", async () => {
+      btn.addEventListener("click", () => {
         const id = btn.dataset.id;
-        setBusy(true);
-        try {
-          const res = await apiJson(`/api/models/${encodeURIComponent(id)}/ping`, {
-            method: "POST",
-          });
-          if (res.chain) renderModelsChain(res.chain);
-          if (res.ok) {
-            showToast(`Ping OK: ${res.latency_ms} ms`);
-          } else {
-            showToast(`Ping failed (${res.latency_ms} ms): ${res.error || "Unreachable"}`);
-          }
-        } catch (err) {
-          showToast(`Ping error: ${err.message}`);
-        } finally {
-          setBusy(false);
-        }
+        withButtonLoading(
+          btn,
+          async () => {
+            setBusy(true);
+            try {
+              const res = await apiJson(`/api/models/${encodeURIComponent(id)}/ping`, {
+                method: "POST",
+              });
+              if (res.chain) renderModelsChain(res.chain);
+              if (res.ok) {
+                showToast(`Ping OK: ${res.latency_ms} ms`);
+              } else {
+                showToast(`Ping failed (${res.latency_ms} ms): ${res.error || "Unreachable"}`);
+              }
+            } catch (err) {
+              showToast(`Ping error: ${err.message}`);
+            } finally {
+              setBusy(false);
+            }
+          },
+          "Pinging..."
+        );
       });
     });
 
@@ -1500,7 +1542,8 @@
         const id = btn.dataset.id;
         runAction(
           () => apiJson(`/api/models/${encodeURIComponent(id)}`, { method: "DELETE" }),
-          "Removed model provider"
+          "Removed model provider",
+          { button: btn, busyLabel: "Removing..." }
         );
       });
     });
@@ -1632,7 +1675,8 @@
             const memId = btn.dataset.id;
             runAction(
               () => apiJson(`/api/soul/memories/${encodeURIComponent(memId)}`, { method: "DELETE" }),
-              "Removed core memory"
+              "Removed core memory",
+              { button: btn, busyLabel: "Removing..." }
             );
           });
         });
@@ -1905,7 +1949,8 @@
               method: "PATCH",
               body: JSON.stringify({ status }),
             }),
-          `Proposal marked ${status}`
+          `Proposal marked ${status}`,
+          { button: btn, busyLabel: "Updating..." }
         );
       });
     });
@@ -2278,11 +2323,16 @@
       if (det) panelGuideToggledByUser[pluginId] = !det.open;
     });
 
-    panelEl.querySelector(".btn-refresh-plugin-panel")?.addEventListener("click", () => {
-      runAction(async () => {
-        const fresh = await apiJson(`/api/plugins/${encodeURIComponent(pluginId)}/view`);
-        renderDynamicPluginPanel(pluginId, fresh, { forceDomRefresh: true });
-      }, `${spec.tab_label || data.name} refreshed`);
+    panelEl.querySelector(".btn-refresh-plugin-panel")?.addEventListener("click", (e) => {
+      const btn = e.currentTarget;
+      runAction(
+        async () => {
+          const fresh = await apiJson(`/api/plugins/${encodeURIComponent(pluginId)}/view`);
+          renderDynamicPluginPanel(pluginId, fresh, { forceDomRefresh: true });
+        },
+        `${spec.tab_label || data.name} refreshed`,
+        { button: btn, busyLabel: "Refreshing..." }
+      );
     });
 
     panelEl.querySelectorAll(".tracker-inline-input").forEach((inp) => {
@@ -2331,17 +2381,21 @@
           }
         }
 
-        runAction(async () => {
-          const res = await apiJson(
-            `/api/plugins/${encodeURIComponent(pluginId)}/action/${encodeURIComponent(actionName)}`,
-            {
-              method: "POST",
-              body: JSON.stringify({ payload }),
-            }
-          );
-          renderDynamicPluginPanel(pluginId, res, { forceDomRefresh: true });
-          if (res.message) showToast(res.message);
-        }, null);
+        runAction(
+          async () => {
+            const res = await apiJson(
+              `/api/plugins/${encodeURIComponent(pluginId)}/action/${encodeURIComponent(actionName)}`,
+              {
+                method: "POST",
+                body: JSON.stringify({ payload }),
+              }
+            );
+            renderDynamicPluginPanel(pluginId, res, { forceDomRefresh: true });
+            if (res.message) showToast(res.message);
+          },
+          null,
+          { button: btn, busyLabel: "Working..." }
+        );
       });
     });
   }
@@ -2422,17 +2476,24 @@
     }
   }
 
-  async function runAction(actionFn, successMsg) {
-    setBusy(true);
-    try {
-      await actionFn();
-      await syncAll({ forceDomRefresh: true });
-      if (successMsg) showToast(successMsg);
-    } catch (err) {
-      showToast(`Error: ${err.message}`);
-    } finally {
-      setBusy(false);
-    }
+  async function runAction(actionFn, successMsg, options = {}) {
+    const { button = null, busyLabel = null } = options;
+    return await withButtonLoading(
+      button,
+      async () => {
+        setBusy(true);
+        try {
+          await actionFn();
+          await syncAll({ forceDomRefresh: true });
+          if (successMsg) showToast(successMsg);
+        } catch (err) {
+          showToast(`Error: ${err.message}`);
+        } finally {
+          setBusy(false);
+        }
+      },
+      busyLabel
+    );
   }
 
   // Event listeners
@@ -2448,84 +2509,98 @@
           method: "POST",
           body: JSON.stringify({ plugin_id, emotion }),
         }),
-      `Previewed ${plugin_id}/${emotion}`
+      `Previewed ${plugin_id}/${emotion}`,
+      { button: btnPreview, busyLabel: "Previewing..." }
     );
   });
 
   btnRefresh.addEventListener("click", () => {
     runAction(
       () => apiJson("/api/refresh", { method: "POST" }),
-      "Screen refreshed with live plugin context!"
+      "Screen refreshed with live plugin context!",
+      { button: btnRefresh, busyLabel: "Refreshing..." }
     );
   });
 
   btnReloadHistory.addEventListener("click", () => {
-    syncAll();
-    showToast("History reloaded");
+    withButtonLoading(
+      btnReloadHistory,
+      async () => {
+        setBusy(true);
+        try {
+          await syncAll();
+          showToast("History reloaded");
+        } finally {
+          setBusy(false);
+        }
+      },
+      "Reloading..."
+    );
   });
 
   btnReloadPlugins.addEventListener("click", () => {
     runAction(
       () => apiJson("/api/plugins/reload", { method: "POST" }),
-      "Hot-reloaded all plugins from ./plugins/"
+      "Hot-reloaded all plugins!",
+      { button: btnReloadPlugins, busyLabel: "Reloading..." }
     );
   });
 
   if (btnCheckRegistry) {
-    btnCheckRegistry.addEventListener("click", async () => {
-      const origLabel = btnCheckRegistry.textContent.trim();
-      btnCheckRegistry.classList.add("btn-loading");
-      btnCheckRegistry.textContent = "Checking...";
-      setBusy(true);
-      try {
-        const reg = await apiJson("/api/registry/check", { method: "POST" });
-        renderRemoteRegistry(reg);
-        if (reg.last_error) {
-          showToast(`Registry check error: ${reg.last_error}`);
-        } else {
-          showToast(
-            `Fetched ${reg.plugins?.length ?? 0} plugin(s) from GitHub (${reg.updates_available ?? 0} update(s))`
-          );
-        }
-      } catch (err) {
-        showToast(`Registry check failed: ${err.message}`);
-      } finally {
-        btnCheckRegistry.classList.remove("btn-loading");
-        btnCheckRegistry.textContent = origLabel;
-        setBusy(false);
-      }
+    btnCheckRegistry.addEventListener("click", () => {
+      withButtonLoading(
+        btnCheckRegistry,
+        async () => {
+          setBusy(true);
+          try {
+            const reg = await apiJson("/api/registry/check", { method: "POST" });
+            renderRemoteRegistry(reg);
+            if (reg.last_error) {
+              showToast(`Registry check error: ${reg.last_error}`);
+            } else {
+              showToast(
+                `Fetched ${reg.plugins?.length ?? 0} plugin(s) from GitHub (${reg.updates_available ?? 0} update(s))`
+              );
+            }
+          } catch (err) {
+            showToast(`Registry check failed: ${err.message}`);
+          } finally {
+            setBusy(false);
+          }
+        },
+        "Checking..."
+      );
     });
 
     if (btnUpdateAllPlugins) {
-      btnUpdateAllPlugins.addEventListener("click", async () => {
+      btnUpdateAllPlugins.addEventListener("click", () => {
         const count = Number(btnUpdateAllPlugins.dataset.count || 0);
-        const origLabel = btnUpdateAllPlugins.textContent.trim();
-        btnUpdateAllPlugins.classList.add("btn-loading");
-        btnUpdateAllPlugins.textContent = count > 0 ? `Updating (${count})...` : "Updating...";
-        btnUpdateAllPlugins.disabled = true;
-        setBusy(true);
-        try {
-          const res = await apiJson("/api/registry/update-all", { method: "POST" });
-          await loadAll();
-          if (res.registry) renderRemoteRegistry(res.registry);
-          const okN = res.updated_count ?? 0;
-          const failN = res.failed_count ?? 0;
-          if (okN === 0 && failN === 0) {
-            showToast("All installed plugins are already up to date.");
-          } else if (failN > 0) {
-            const failIds = (res.failed || []).map((f) => f.id).join(", ");
-            showToast(`Updated ${okN} plugin(s); ${failN} failed (${failIds}).`);
-          } else {
-            showToast(`Updated all ${okN} plugin(s) & hot-reloaded!`);
-          }
-        } catch (err) {
-          showToast(`Update all failed: ${err.message}`);
-        } finally {
-          btnUpdateAllPlugins.classList.remove("btn-loading");
-          btnUpdateAllPlugins.textContent = origLabel;
-          btnUpdateAllPlugins.disabled = false;
-          setBusy(false);
-        }
+        withButtonLoading(
+          btnUpdateAllPlugins,
+          async () => {
+            setBusy(true);
+            try {
+              const res = await apiJson("/api/registry/update-all", { method: "POST" });
+              await syncAll({ forceDomRefresh: true });
+              if (res.registry) renderRemoteRegistry(res.registry);
+              const okN = res.updated_count ?? 0;
+              const failN = res.failed_count ?? 0;
+              if (okN === 0 && failN === 0) {
+                showToast("All installed plugins are already up to date.");
+              } else if (failN > 0) {
+                const failIds = (res.failed || []).map((f) => f.id).join(", ");
+                showToast(`Updated ${okN} plugin(s); ${failN} failed (${failIds}).`);
+              } else {
+                showToast(`Updated all ${okN} plugin(s) & hot-reloaded!`);
+              }
+            } catch (err) {
+              showToast(`Update all failed: ${err.message}`);
+            } finally {
+              setBusy(false);
+            }
+          },
+          count > 0 ? `Updating (${count})...` : "Updating..."
+        );
       });
     }
   }
@@ -2533,7 +2608,8 @@
   btnGenerateProposal.addEventListener("click", () => {
     runAction(
       () => apiJson("/api/evolution/propose", { method: "POST" }),
-      "Generated new daily evolution proposal!"
+      "Generated new daily evolution proposal!",
+      { button: btnGenerateProposal, busyLabel: "Generating..." }
     );
   });
 
@@ -2545,7 +2621,8 @@
           method: "POST",
           body: JSON.stringify({ enabled: targetState }),
         }),
-      targetState ? "Animation playing" : "Animation paused"
+      targetState ? "Animation playing" : "Animation paused",
+      { button: btnToggleMotion, busyLabel: "Updating..." }
     );
   });
 
@@ -2578,7 +2655,8 @@
           }),
         mode === "web"
           ? "Switched to Smooth Web preview (0.33s / 3.0 FPS)"
-          : "Switched to Hardware E-Ink cadence (3.5s / 0.3 FPS)"
+          : "Switched to Hardware E-Ink cadence (3.5s / 0.3 FPS)",
+        { button: btn, busyLabel: "Applying..." }
       );
     });
   });
@@ -2597,31 +2675,38 @@
           method: "POST",
           body: JSON.stringify({ caption }),
         }),
-      "Custom caption sent to screen!"
+      "Custom caption sent to screen!",
+      { button: btnSendMessage, busyLabel: "Sending..." }
     );
   });
 
-  hubZipUpload.addEventListener("change", async () => {
+  hubZipUpload.addEventListener("change", () => {
     const file = hubZipUpload.files?.[0];
     if (!file) return;
-    setBusy(true);
-    try {
-      const formData = new FormData();
-      formData.append("file", file);
-      const resp = await fetch("/api/hub/upload", { method: "POST", body: formData });
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({}));
-        throw new Error(err.detail || `HTTP ${resp.status}`);
-      }
-      const data = await resp.json();
-      await syncAll();
-      showToast(`Uploaded & installed plugin: ${data.installed}`);
-    } catch (err) {
-      showToast(`Upload failed: ${err.message}`);
-    } finally {
-      hubZipUpload.value = "";
-      setBusy(false);
-    }
+    withButtonLoading(
+      hubZipUploadLabel,
+      async () => {
+        setBusy(true);
+        try {
+          const formData = new FormData();
+          formData.append("file", file);
+          const resp = await fetch("/api/hub/upload", { method: "POST", body: formData });
+          if (!resp.ok) {
+            const err = await resp.json().catch(() => ({}));
+            throw new Error(err.detail || `HTTP ${resp.status}`);
+          }
+          const data = await resp.json();
+          await syncAll({ forceDomRefresh: true });
+          showToast(`Uploaded & installed plugin: ${data.installed}`);
+        } catch (err) {
+          showToast(`Upload failed: ${err.message}`);
+        } finally {
+          hubZipUpload.value = "";
+          setBusy(false);
+        }
+      },
+      "Uploading..."
+    );
   });
 
   // ---- v2.0 Model Priority Chain & Soul Event Listeners ----
@@ -2649,46 +2734,56 @@
   }
 
   if (btnFetchModels) {
-    btnFetchModels.addEventListener("click", async () => {
+    btnFetchModels.addEventListener("click", () => {
       const provider_type = mpTypeSelect.value;
       const base_url = mpBaseUrlInput.value.trim();
       const api_key = mpApiKeyInput.value.trim();
       const provider_id = mpIdInput.value.trim() || null;
 
-      setBusy(true);
-      try {
-        const res = await apiJson("/api/models/fetch", {
-          method: "POST",
-          body: JSON.stringify({ provider_type, base_url, api_key, provider_id }),
-        });
-        const models = res.models || [];
-        if (!models.length) {
-          showToast("Endpoint responded but returned 0 models.");
-          return;
-        }
-        mpFetchedSelect.innerHTML = models
-          .map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`)
-          .join("");
-        mpFetchedSelect.style.display = "block";
-        if (!mpModelInput.value.trim()) {
-          mpModelInput.value = models[0];
-        } else if (models.includes(mpModelInput.value.trim())) {
-          mpFetchedSelect.value = mpModelInput.value.trim();
-        }
-        showToast(`Fetched ${models.length} model(s) from server!`);
-      } catch (err) {
-        showToast(`Fetch failed: ${err.message}`);
-      } finally {
-        setBusy(false);
-      }
+      withButtonLoading(
+        btnFetchModels,
+        async () => {
+          setBusy(true);
+          try {
+            const res = await apiJson("/api/models/fetch", {
+              method: "POST",
+              body: JSON.stringify({ provider_type, base_url, api_key, provider_id }),
+            });
+            const models = res.models || [];
+            if (!models.length) {
+              showToast("Endpoint responded but returned 0 models.");
+              return;
+            }
+            mpFetchedSelect.innerHTML = models
+              .map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`)
+              .join("");
+            mpFetchedSelect.style.display = "block";
+            if (!mpModelInput.value.trim()) {
+              mpModelInput.value = models[0];
+            } else if (models.includes(mpModelInput.value.trim())) {
+              mpFetchedSelect.value = mpModelInput.value.trim();
+            }
+            showToast(`Fetched ${models.length} model(s) from server!`);
+          } catch (err) {
+            showToast(`Fetch failed: ${err.message}`);
+          } finally {
+            setBusy(false);
+          }
+        },
+        "Fetching..."
+      );
     });
   }
 
   if (btnReloadLlmRouter) {
     btnReloadLlmRouter.addEventListener("click", () => {
-      runAction(async () => {
-        await apiJson("/api/llm-router/reload", { method: "POST" });
-      }, "Reloaded llm_router.yaml pools & budgets!");
+      runAction(
+        async () => {
+          await apiJson("/api/llm-router/reload", { method: "POST" });
+        },
+        "Reloaded llm_router.yaml pools & budgets!",
+        { button: btnReloadLlmRouter, busyLabel: "Reloading..." }
+      );
     });
   }
 
@@ -2703,6 +2798,7 @@
   if (modelProviderForm) {
     modelProviderForm.addEventListener("submit", (e) => {
       e.preventDefault();
+      const saveBtn = modelProviderForm.querySelector('button[type="submit"]');
       const editId = mpIdInput.value.trim();
       const payload = {
         name: mpNameInput.value.trim(),
@@ -2717,21 +2813,29 @@
       }
 
       if (editId) {
-        runAction(async () => {
-          await apiJson(`/api/models/${encodeURIComponent(editId)}`, {
-            method: "PATCH",
-            body: JSON.stringify(payload),
-          });
-          resetModelForm();
-        }, `Updated model provider: ${payload.name}`);
+        runAction(
+          async () => {
+            await apiJson(`/api/models/${encodeURIComponent(editId)}`, {
+              method: "PATCH",
+              body: JSON.stringify(payload),
+            });
+            resetModelForm();
+          },
+          `Updated model provider: ${payload.name}`,
+          { button: saveBtn, busyLabel: "Saving..." }
+        );
       } else {
-        runAction(async () => {
-          await apiJson("/api/models", {
-            method: "POST",
-            body: JSON.stringify(payload),
-          });
-          resetModelForm();
-        }, `Added ${payload.name} to priority chain!`);
+        runAction(
+          async () => {
+            await apiJson("/api/models", {
+              method: "POST",
+              body: JSON.stringify(payload),
+            });
+            resetModelForm();
+          },
+          `Added ${payload.name} to priority chain!`,
+          { button: saveBtn, busyLabel: "Saving..." }
+        );
       }
     });
   }
@@ -2739,55 +2843,72 @@
   if (addMemoryForm) {
     addMemoryForm.addEventListener("submit", (e) => {
       e.preventDefault();
+      const addBtn = addMemoryForm.querySelector('button[type="submit"]');
       const text = memoryTextInput.value.trim();
       const category = memoryCategorySelect.value;
       if (!text) return;
-      runAction(async () => {
-        await apiJson("/api/soul/memories", {
-          method: "POST",
-          body: JSON.stringify({ text, category }),
-        });
-        memoryTextInput.value = "";
-      }, "Added core memory to ByteSloth's soul!");
+      runAction(
+        async () => {
+          await apiJson("/api/soul/memories", {
+            method: "POST",
+            body: JSON.stringify({ text, category }),
+          });
+          memoryTextInput.value = "";
+        },
+        "Added core memory to ByteSloth's soul!",
+        { button: addBtn, busyLabel: "Adding..." }
+      );
     });
   }
 
   if (btnSimIsolation) {
     btnSimIsolation.addEventListener("click", () => {
-      runAction(async () => {
-        const res = await apiJson("/api/soul/simulate-isolation", {
-          method: "POST",
-          body: JSON.stringify({}),
-        });
-        const cf = res.soul?.identity?.cabin_fever ?? 0;
-        showToast(`Isolation simulated! Cabin Fever: ${cf}/100`);
-      }, null);
+      runAction(
+        async () => {
+          const res = await apiJson("/api/soul/simulate-isolation", {
+            method: "POST",
+            body: JSON.stringify({}),
+          });
+          const cf = res.soul?.identity?.cabin_fever ?? 0;
+          showToast(`Isolation simulated! Cabin Fever: ${cf}/100`);
+        },
+        null,
+        { button: btnSimIsolation, busyLabel: "Simulating..." }
+      );
     });
   }
 
   if (btnSimReconnection) {
     btnSimReconnection.addEventListener("click", () => {
-      runAction(async () => {
-        const res = await apiJson("/api/soul/simulate-reconnection", {
-          method: "POST",
-          body: JSON.stringify({}),
-        });
-        switchTab("screen");
-        showToast(`Reconnected after ${res.isolation_minutes}m isolation! Cabin fever reset to 0.`);
-      }, null);
+      runAction(
+        async () => {
+          const res = await apiJson("/api/soul/simulate-reconnection", {
+            method: "POST",
+            body: JSON.stringify({}),
+          });
+          switchTab("screen");
+          showToast(`Reconnected after ${res.isolation_minutes}m isolation! Cabin fever reset to 0.`);
+        },
+        null,
+        { button: btnSimReconnection, busyLabel: "Reconnecting..." }
+      );
     });
   }
 
   if (btnRunReflection) {
     btnRunReflection.addEventListener("click", () => {
-      runAction(async () => {
-        const res = await apiJson("/api/soul/reflect", { method: "POST" });
-        if (res.reflected) {
-          showToast(`Reflected via ${res.provider}: +${(res.added_memories || []).length} memory`);
-        } else {
-          showToast(res.reason || "Reflection skipped");
-        }
-      }, null);
+      runAction(
+        async () => {
+          const res = await apiJson("/api/soul/reflect", { method: "POST" });
+          if (res.reflected) {
+            showToast(`Reflected via ${res.provider}: +${(res.added_memories || []).length} memory`);
+          } else {
+            showToast(res.reason || "Reflection skipped");
+          }
+        },
+        null,
+        { button: btnRunReflection, busyLabel: "Reflecting..." }
+      );
     });
   }
 
