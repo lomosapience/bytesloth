@@ -13,7 +13,14 @@ from app.config import Settings
 from app.core.model_router import ModelRouter
 from app.core.persistence import append_jsonl_line, atomic_write_text
 from app.core.plugin_manager import LoadedPlugin, ResolvedContext
-from app.core.soul import HOLIDAY_DOMINANT_PLUGINS, SoulEngine
+from app.core.soul import (
+    HOLIDAY_DOMINANT_PLUGINS,
+    SHUFFLE_PLUGIN_BADGES,
+    STREAK_BREAK_THRESHOLD,
+    STREAK_SHUFFLE_EXCLUDED,
+    SoulEngine,
+    StreakBreakPlan,
+)
 from app.core.sprite_registry import SpriteRegistry
 from app.models import (
     ActiveFrameState,
@@ -171,6 +178,113 @@ class SlothBrain:
         self.soul = soul or SoulEngine(settings.data_path / "soul")
         self.sprite_registry = sprite_registry
 
+    def _discover_active_shuffle_plugins(
+        self,
+        active_plugin_id: str,
+        active_plugins: list[str] | tuple[str, ...] | None = None,
+    ) -> list[str]:
+        """Collect eligible active plugins for streak-breaking weighted shuffle without scanning disk."""
+        if active_plugins is not None:
+            raw_ids = [str(p) for p in active_plugins]
+        elif self.sprite_registry is not None:
+            raw_ids = [
+                e.namespace
+                for e in self.sprite_registry.list_sprites()
+                if e.sprite_id != "sleep"
+            ]
+        else:
+            raw_ids = []
+
+        out: list[str] = []
+        seen: set[str] = set()
+        for pid in raw_ids:
+            clean = pid.strip()
+            if (
+                not clean
+                or clean in seen
+                or clean == active_plugin_id
+                or clean in STREAK_SHUFFLE_EXCLUDED
+            ):
+                continue
+            seen.add(clean)
+            out.append(clean)
+        return out
+
+    def _pick_shuffled_sprite(
+        self,
+        shuffled_plugin_id: str,
+        *,
+        previous_state: ActiveFrameState | None,
+        fallback_emotions: list[str],
+    ) -> str:
+        """Pick a non-sleep sprite for `shuffled_plugin_id` avoiding consecutive repeats."""
+        prev_em = (
+            previous_state.emotion
+            if previous_state and previous_state.plugin_id == shuffled_plugin_id
+            else None
+        )
+        if self.sprite_registry is not None:
+            entries = [
+                e
+                for e in self.sprite_registry.list_sprites(plugin=shuffled_plugin_id)
+                if e.sprite_id != "sleep"
+            ]
+            if entries:
+                offset = abs(int(self.soul.identity.total_thoughts)) % len(entries)
+                rotated = entries[offset:] + entries[:offset]
+                for entry in rotated:
+                    if entry.sprite_id != prev_em:
+                        return entry.sprite_id
+                return rotated[0].sprite_id
+
+        non_sleep = [em for em in fallback_emotions if em != "sleep"] or list(fallback_emotions)
+        for em in non_sleep:
+            if em != prev_em:
+                return em
+        return non_sleep[0] if non_sleep else "smug"
+
+    def _resolve_streak_break_plan(
+        self,
+        resolved: ResolvedContext,
+        active_lp: LoadedPlugin,
+        recent_captions: list[str],
+        *,
+        forced_emotion: str | None = None,
+        forced_caption: str | None = None,
+        extra_directive: str = "",
+        active_plugins: list[str] | tuple[str, ...] | None = None,
+    ) -> StreakBreakPlan | None:
+        """Evaluate streak/boredom heuristic unless sleep, autonomous alert, or forced override applies."""
+        details_l = (resolved.active_context.details or "").lower()
+        if (
+            resolved.is_sleep_time
+            or bool(resolved.active_context.autonomous)
+            or resolved.simulated_scenario is not None
+            or forced_emotion
+            or forced_caption
+            or extra_directive
+            or active_lp.manifest.id in self._SHARED_POOL_EXCLUDED_NAMESPACES
+            or "must choose emotion=" in details_l
+        ):
+            return None
+
+        shuffle_pool = self._discover_active_shuffle_plugins(
+            active_lp.manifest.id,
+            active_plugins=active_plugins,
+        )
+        recent_candle = any(
+            self.soul._has_candle_hygge_imagery(c) for c in recent_captions[:6]
+        )
+        plan = self.soul.plan_streak_break(
+            current_plugin_id=active_lp.manifest.id,
+            active_plugins=shuffle_pool,
+            recent_captions=recent_captions,
+            avoid_candle_cliche=(
+                active_lp.manifest.id in HOLIDAY_DOMINANT_PLUGINS or recent_candle
+            ),
+        )
+        return plan if plan.action != "none" else None
+
     def _format_shared_sprite_pool(
         self,
         *,
@@ -179,12 +293,13 @@ class SlothBrain:
         details: str,
         is_sleep: bool,
         query_text: str = "",
+        allow_streak_break: bool = False,
     ) -> str:
         """Build a relevance-ranked + rotated shared sprite pool list for ambient/idle LLM creativity."""
         if (
             self.sprite_registry is None
             or is_sleep
-            or active_plugin_id != "core_hoodie"
+            or (active_plugin_id != "core_hoodie" and not allow_streak_break)
             or "must choose emotion=" in (details or "").lower()
         ):
             return ""
@@ -234,6 +349,7 @@ class SlothBrain:
         trigger: str,
         previous_state: ActiveFrameState | None,
         extra_directive: str = "",
+        streak_plan: StreakBreakPlan | None = None,
     ) -> str:
         sprites_block = "\n".join(
             f"  - `{em}`: {desc}" for em, desc in active_lp.manifest.sprite_descriptions().items()
@@ -278,6 +394,20 @@ class SlothBrain:
                 "VARIETY GUARD: This holiday plugin has already been active — avoid repeating candle/hygge "
                 "imagery; pivot to a witty geeky quip about silent compilers, quiet terminals, or black filter coffee (no sugar)."
             )
+        if streak_plan is not None and streak_plan.action != "none":
+            sb_parts = [
+                f"STREAK-BREAK DIRECTIVE ({streak_plan.assessment.reason}): break the repetitive desk loop."
+            ]
+            if streak_plan.shuffled_plugin_id:
+                sb_parts.append(
+                    f"Pivot vibe/sprite toward `{streak_plan.shuffled_plugin_id}` (prefer picking a `{streak_plan.shuffled_plugin_id}:...` sprite from the Shared Sprite Pool)."
+                )
+            if streak_plan.recalled_memory is not None:
+                sb_parts.append(
+                    f'Weave in recalled core memory: "{streak_plan.recalled_memory.text}".'
+                )
+            sb_parts.append("Keep caption strictly < 70 plain printable ASCII chars with zero emojis.")
+            directive_parts.append(" ".join(sb_parts))
         directive_block = (
             f"\nSpecial Directive: {' '.join(directive_parts)}\n" if directive_parts else ""
         )
@@ -289,6 +419,7 @@ class SlothBrain:
                 " ".join(soul_obj.get("core_memories") or []),
                 " ".join(soul_obj.get("vital_cues") or []),
                 extra_directive,
+                (streak_plan.shuffled_plugin_id or "") if streak_plan else "",
             ]
         )
         shared_pool_block = self._format_shared_sprite_pool(
@@ -297,6 +428,7 @@ class SlothBrain:
             details=resolved.active_context.details,
             is_sleep=resolved.is_sleep_time,
             query_text=pool_query,
+            allow_streak_break=bool(streak_plan and streak_plan.action != "none"),
         )
 
         return (
@@ -324,14 +456,41 @@ class SlothBrain:
         forced_caption: str | None = None,
         prefer_soul_deck: bool = False,
         previous_state: ActiveFrameState | None = None,
+        streak_plan: StreakBreakPlan | None = None,
+        active_plugins: list[str] | tuple[str, ...] | None = None,
     ) -> BrainResult:
         summary = self.summarize_context(resolved)
         valid_emotions = list(active_lp.manifest.sprites.keys())
+        if streak_plan is None:
+            streak_plan = self._resolve_streak_break_plan(
+                resolved,
+                active_lp,
+                recent_captions,
+                forced_emotion=forced_emotion,
+                forced_caption=forced_caption,
+                active_plugins=active_plugins,
+            )
+
+        out_plugin_id = active_lp.manifest.id
+        out_plugin_name = active_lp.manifest.name
+        out_badge = resolved.active_context.badge
+        sb_active = streak_plan is not None and streak_plan.action != "none"
 
         if forced_emotion and forced_emotion in valid_emotions:
             emotion = forced_emotion
         elif resolved.is_sleep_time and "sleep" in valid_emotions:
             emotion = "sleep"
+        elif sb_active and streak_plan is not None and streak_plan.shuffled_plugin_id:
+            out_plugin_id = streak_plan.shuffled_plugin_id
+            out_plugin_name = out_plugin_id.replace("_", " ").title()
+            out_badge = SHUFFLE_PLUGIN_BADGES.get(
+                out_plugin_id, out_plugin_id.replace("_", " ").upper()[:10]
+            )
+            emotion = self._pick_shuffled_sprite(
+                out_plugin_id,
+                previous_state=previous_state,
+                fallback_emotions=valid_emotions,
+            )
         else:
             emotion = self.soul.choose_offline_emotion(
                 plugin_id=active_lp.manifest.id,
@@ -345,9 +504,37 @@ class SlothBrain:
                 hour=resolved.hour,
                 ambient_data=resolved.ambient_data,
             )
+            if (
+                sb_active
+                and previous_state is not None
+                and previous_state.plugin_id == out_plugin_id
+                and emotion == previous_state.emotion
+            ):
+                alt_emotions = [
+                    em
+                    for em in valid_emotions
+                    if em != "sleep" and em != previous_state.emotion
+                ]
+                if alt_emotions:
+                    emotion = alt_emotions[abs(int(self.soul.identity.total_thoughts)) % len(alt_emotions)]
 
         if forced_caption:
             chosen_caption = sanitize_caption(forced_caption)
+        elif sb_active and streak_plan is not None:
+            if streak_plan.action in {"core_memory", "shuffle_with_memory"} and streak_plan.memory_caption:
+                chosen_caption = streak_plan.memory_caption
+            else:
+                chosen_caption = self.soul.compose_offline_caption(
+                    plugin_id=out_plugin_id,
+                    hour=resolved.hour,
+                    day_of_week=resolved.day_of_week,
+                    recent_captions=recent_captions,
+                    ambient_data=resolved.ambient_data,
+                    plugin_fallbacks=list(resolved.active_context.fallback_captions),
+                    streak_status=streak_plan.assessment,
+                    shuffled_plugin_id=streak_plan.shuffled_plugin_id,
+                    recalled_memory=streak_plan.recalled_memory,
+                )
         elif prefer_soul_deck:
             chosen_caption = self.soul.compose_offline_caption(
                 plugin_id=active_lp.manifest.id,
@@ -413,18 +600,21 @@ class SlothBrain:
                             plugin_fallbacks=pool,
                         )
 
-        reason = sanitize_caption(
-            f"{reason_prefix}: {resolved.active_context.summary}",
-            max_length=220,
+        reason_body = (
+            f"Streak-break ({streak_plan.assessment.reason}) | {reason_prefix}: {resolved.active_context.summary}"
+            if sb_active and streak_plan is not None
+            else f"{reason_prefix}: {resolved.active_context.summary}"
         )
+        reason = sanitize_caption(reason_body, max_length=220)
+        cap_max = 69 if sb_active else 70
         return BrainResult(
             frame_state=ActiveFrameState(
-                plugin_id=active_lp.manifest.id,
-                plugin_name=active_lp.manifest.name,
+                plugin_id=out_plugin_id,
+                plugin_name=out_plugin_name,
                 emotion=emotion,
-                caption=sanitize_caption(chosen_caption),
+                caption=sanitize_caption(chosen_caption, max_length=cap_max),
                 is_sleep=resolved.is_sleep_time,
-                badge=resolved.active_context.badge,
+                badge=out_badge,
             ),
             reason=reason,
             used_llm=False,
@@ -448,6 +638,7 @@ class SlothBrain:
         forced_emotion: str | None = None,
         forced_caption: str | None = None,
         extra_directive: str = "",
+        active_plugins: list[str] | tuple[str, ...] | None = None,
     ) -> BrainResult:
         """Consult the Priority Model Router first, falling back seamlessly to the Autonomous Soul."""
         if resolved.is_sleep_time and not extra_directive and not resolved.active_context.override_sleep:
@@ -490,6 +681,16 @@ class SlothBrain:
             and resolved.simulated_scenario is None
         )
 
+        streak_plan = self._resolve_streak_break_plan(
+            resolved,
+            active_lp,
+            recent_captions,
+            forced_emotion=forced_emotion,
+            forced_caption=forced_caption,
+            extra_directive=extra_directive,
+            active_plugins=active_plugins,
+        )
+
         if not self.router.has_enabled_providers():
             self.router.mark_fallback_active()
             return self._decide_fallback(
@@ -507,6 +708,8 @@ class SlothBrain:
                 forced_caption=forced_caption,
                 prefer_soul_deck=prefer_soul_deck,
                 previous_state=previous_state,
+                streak_plan=streak_plan,
+                active_plugins=active_plugins,
             )
 
         prompt = self._build_prompt(
@@ -516,6 +719,7 @@ class SlothBrain:
             trigger=trigger,
             previous_state=previous_state,
             extra_directive=extra_directive,
+            streak_plan=streak_plan,
         )
         summary = self.summarize_context(resolved)
 
@@ -560,10 +764,52 @@ class SlothBrain:
                 else None
             )
 
+            out_plugin_id = active_lp.manifest.id
+            out_plugin_name = active_lp.manifest.name
+            out_badge = resolved.active_context.badge
+            sb_active = streak_plan is not None and streak_plan.action != "none"
+
             if forced_emotion and forced_emotion in valid_emotions:
                 emotion = forced_emotion
             elif forced_shared is not None:
                 emotion = forced_shared.qualified_id
+            elif sb_active and streak_plan is not None and streak_plan.shuffled_plugin_id:
+                shuffled_pid = streak_plan.shuffled_plugin_id
+                if shared_match is not None and shared_match.namespace == shuffled_pid:
+                    out_plugin_id = shared_match.namespace
+                    out_plugin_name = out_plugin_id.replace("_", " ").title()
+                    out_badge = SHUFFLE_PLUGIN_BADGES.get(
+                        out_plugin_id, out_plugin_id.replace("_", " ").upper()[:10]
+                    )
+                    emotion = shared_match.sprite_id
+                elif parsed.emotion in valid_emotions:
+                    emotion = parsed.emotion
+                elif shared_match is not None:
+                    emotion = (
+                        shared_match.sprite_id
+                        if shared_match.namespace == active_lp.manifest.id
+                        else shared_match.qualified_id
+                    )
+                elif resolved.active_context.preferred_emotion in valid_emotions:
+                    emotion = str(resolved.active_context.preferred_emotion)
+                else:
+                    emotion = valid_emotions[0]
+
+                stuck_plugin = out_plugin_id == streak_plan.assessment.current_plugin
+                stuck_emotion = f"{out_plugin_id}/{emotion}" == streak_plan.assessment.current_emotion
+                if stuck_plugin and (
+                    streak_plan.assessment.plugin_streak > STREAK_BREAK_THRESHOLD or stuck_emotion
+                ):
+                    out_plugin_id = shuffled_pid
+                    out_plugin_name = out_plugin_id.replace("_", " ").title()
+                    out_badge = SHUFFLE_PLUGIN_BADGES.get(
+                        out_plugin_id, out_plugin_id.replace("_", " ").upper()[:10]
+                    )
+                    emotion = self._pick_shuffled_sprite(
+                        out_plugin_id,
+                        previous_state=previous_state,
+                        fallback_emotions=valid_emotions,
+                    )
             elif parsed.emotion in valid_emotions:
                 emotion = parsed.emotion
             elif shared_match is not None:
@@ -577,23 +823,35 @@ class SlothBrain:
             else:
                 emotion = valid_emotions[0]
 
+            cap_max = 69 if sb_active else 70
             final_caption = (
-                sanitize_caption(forced_caption)
+                sanitize_caption(forced_caption, max_length=cap_max)
                 if forced_caption
-                else sanitize_caption(parsed.caption)
+                else sanitize_caption(parsed.caption, max_length=cap_max)
             )
+            if (
+                sb_active
+                and streak_plan is not None
+                and not forced_caption
+                and final_caption.lower() in {c.lower() for c in recent_captions}
+                and streak_plan.memory_caption
+            ):
+                final_caption = sanitize_caption(streak_plan.memory_caption, max_length=69)
+            final_reason_raw = parsed.reason or f"Selected {emotion} via {res.provider_name} [{res.model}]."
+            if sb_active and streak_plan is not None and out_plugin_id != active_lp.manifest.id:
+                final_reason_raw = f"Streak-break ({streak_plan.assessment.reason}): {final_reason_raw}"
             final_reason = sanitize_caption(
-                parsed.reason or f"Selected {emotion} via {res.provider_name} [{res.model}].",
+                final_reason_raw,
                 max_length=220,
             )
             return BrainResult(
                 frame_state=ActiveFrameState(
-                    plugin_id=active_lp.manifest.id,
-                    plugin_name=active_lp.manifest.name,
+                    plugin_id=out_plugin_id,
+                    plugin_name=out_plugin_name,
                     emotion=emotion,
                     caption=final_caption,
                     is_sleep=bool(resolved.is_sleep_time or emotion == "sleep"),
-                    badge=resolved.active_context.badge,
+                    badge=out_badge,
                 ),
                 reason=final_reason,
                 used_llm=True,
@@ -627,6 +885,8 @@ class SlothBrain:
                     and resolved.simulated_scenario is None
                 )
             ),
+            streak_plan=streak_plan,
+            active_plugins=active_plugins,
         )
 
     @staticmethod
