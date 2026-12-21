@@ -1357,6 +1357,7 @@ class ByteSlothService:
         async with self._lock:
             ids = self.plugin_manager.reload_plugins()
             self.renderer.clear_cache()
+            self._attach_plugin_runtimes()
             return ids
 
     @staticmethod
@@ -1536,10 +1537,15 @@ class ByteSlothService:
     # ---- Generic Plugin Runtime, State Snapshot & Optional Chat Dispatch ----
 
     def _attach_plugin_runtimes(self) -> None:
-        """Ensure every loaded plugin (including hot-installed Hub plugins) receives `PluginRuntime`."""
+        """Ensure every loaded plugin receives `PluginRuntime` and sync bundled vital mappings into Soul."""
         for lp in self.plugin_manager.list_plugins():
             if lp.plugin.runtime is not self._plugin_runtime:
                 lp.plugin.attach_runtime(self._plugin_runtime)
+        try:
+            bundle = self.plugin_manager.collect_plugin_vital_mappings()
+            self.soul.sync_plugin_vital_mappings(bundle, register_stats=True)
+        except Exception as exc:
+            logger.debug("Plugin vital mappings sync skipped: %s", exc)
 
     def collect_plugin_evolution_signals(
         self,

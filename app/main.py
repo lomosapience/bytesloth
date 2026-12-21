@@ -311,6 +311,7 @@ def create_app(
         try:
             lp = svc.plugin_manager.install_from_hub(plugin_id)
             svc.renderer.clear_cache()
+            svc._attach_plugin_runtimes()
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -328,14 +329,29 @@ def create_app(
         data = await file.read()
         if len(data) > 10 * 1024 * 1024:
             raise HTTPException(status_code=413, detail="Plugin archive exceeds 10 MB limit.")
+        if svc.plugin_manager.zip_has_plugin_manifest(data):
+            try:
+                lp = svc.plugin_manager.install_from_zip_bytes(data)
+                svc.renderer.clear_cache()
+                svc._attach_plugin_runtimes()
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return {
+                "installed": lp.manifest.id,
+                "kind": "plugin",
+                "plugin": svc.plugin_manager.serialize_plugin(lp),
+            }
+
         try:
-            lp = svc.plugin_manager.install_from_zip_bytes(data)
-            svc.renderer.clear_cache()
+            res = svc.plugin_manager.install_vital_mappings_from_zip_bytes(data)
+            registered = svc.soul.register_local_evolution_stats()
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {
-            "installed": lp.manifest.id,
-            "plugin": svc.plugin_manager.serialize_plugin(lp),
+            "installed": "vital_mappings",
+            "kind": "vital_mappings",
+            "registered_stats": sorted(registered.keys()),
+            "plugins": res["plugins"],
         }
 
     # ---- Remote GitHub Plugin Registry (`./data/config/registry_sources.json`) ----

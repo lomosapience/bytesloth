@@ -15,7 +15,7 @@ import zipfile
 from dataclasses import dataclass, field
 from datetime import datetime, time, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 import yaml
@@ -33,6 +33,7 @@ from app.core.plugin_base import (
 from app.core.sprite_registry import SpriteRegistry
 
 logger = logging.getLogger(__name__)
+VITAL_MAPPINGS_MAX_BYTES = 64 * 1024
 
 
 def parse_hhmm(value: str) -> time:
@@ -581,9 +582,156 @@ class PluginManager:
             raise FileNotFoundError(f"Hub package not found: {zip_path.name}")
         return self.install_from_zip_bytes(zip_path.read_bytes())
 
-    def install_from_zip_bytes(self, zip_bytes: bytes) -> LoadedPlugin:
-        """Safely validate, extract a `.zip` plugin into `./data/plugins/<id>/`, and hot-reload."""
+    def collect_plugin_vital_mappings(self) -> dict[str, dict[str, Any]]:
+        """Collect optional `custom_stats` and `vital_mappings` declared or bundled in loaded plugins."""
+        custom_stats: dict[str, dict[str, Any]] = {}
+        plugins_map: dict[str, dict[str, Any]] = {}
+
+        for lp in self._plugins.values():
+            pid = lp.manifest.id
+            declared_stats = getattr(lp.manifest, "custom_stats", None) or {}
+            declared_emotions = getattr(lp.manifest, "vital_mappings", None) or {}
+            plugin_stat_keys: list[str] = []
+
+            if isinstance(declared_stats, dict) and declared_stats:
+                for skey, sspec in declared_stats.items():
+                    if isinstance(sspec, dict):
+                        custom_stats[str(skey)] = dict(sspec)
+                        plugin_stat_keys.append(str(skey))
+
+            if isinstance(declared_emotions, dict) and declared_emotions:
+                plugins_map[pid] = {
+                    "custom_stats": list(plugin_stat_keys),
+                    "emotions": {
+                        str(em): dict(deltas)
+                        for em, deltas in declared_emotions.items()
+                        if isinstance(deltas, dict)
+                    },
+                }
+
+            vm_file = lp.plugin_dir / "vital_mappings.json"
+            if vm_file.is_file():
+                try:
+                    sz = vm_file.stat().st_size
+                    if 0 < sz <= VITAL_MAPPINGS_MAX_BYTES:
+                        raw = json.loads(vm_file.read_text(encoding="utf-8"))
+                        if isinstance(raw, dict):
+                            raw_cs = raw.get("custom_stats")
+                            file_cs_keys: list[str] = []
+                            if isinstance(raw_cs, dict):
+                                for skey, sspec in raw_cs.items():
+                                    if isinstance(sspec, dict):
+                                        custom_stats[str(skey)] = dict(sspec)
+                                        file_cs_keys.append(str(skey))
+
+                            raw_plugins = raw.get("plugins")
+                            if isinstance(raw_plugins, dict):
+                                for target_pid, pcfg in raw_plugins.items():
+                                    if isinstance(pcfg, dict):
+                                        plugins_map[str(target_pid)] = dict(pcfg)
+                            elif isinstance(raw.get("emotions"), dict):
+                                entry = dict(plugins_map.get(pid) or {})
+                                merged_keys = list(
+                                    dict.fromkeys(list(entry.get("custom_stats") or []) + file_cs_keys)
+                                )
+                                entry["custom_stats"] = merged_keys
+                                entry["emotions"] = dict(raw["emotions"])
+                                plugins_map[pid] = entry
+                except Exception as exc:
+                    logger.warning("Failed to parse %s: %s", vm_file, exc)
+
+            if plugin_stat_keys and pid not in plugins_map:
+                plugins_map[pid] = {"custom_stats": plugin_stat_keys, "emotions": {}}
+
+        return {"custom_stats": custom_stats, "plugins": plugins_map}
+
+    @staticmethod
+    def zip_has_plugin_manifest(zip_bytes: bytes) -> bool:
+        """Return True when a zip archive contains `plugin.yaml` outside `__MACOSX`."""
+        try:
+            with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+                for name in zf.namelist():
+                    parts = Path(name).parts
+                    if "__MACOSX" in parts:
+                        continue
+                    if Path(name).name == "plugin.yaml":
+                        return True
+        except zipfile.BadZipFile:
+            return False
+        return False
+
+    def install_vital_mappings_from_zip_bytes(self, zip_bytes: bytes) -> dict[str, Any]:
+        """Safely extract `vital_mappings.json` from a zip archive into `./data/local_plugins/vital_mappings.json`."""
+        self.local_plugins_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="bytesloth_vm_") as tmp:
+            tmp_root = Path(tmp)
+            try:
+                with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+                    for info in zf.infolist():
+                        member_path = (tmp_root / info.filename).resolve()
+                        if not str(member_path).startswith(str(tmp_root.resolve())):
+                            raise ValueError(f"Unsafe path in zip archive: {info.filename}")
+                        zf.extract(info, tmp_root)
+            except zipfile.BadZipFile as exc:
+                raise ValueError("Uploaded file is not a valid .zip archive.") from exc
+
+            vm_candidates = [
+                p for p in tmp_root.rglob("vital_mappings.json") if "__MACOSX" not in p.parts
+            ]
+            if not vm_candidates:
+                raise ValueError("Archive must contain plugin.yaml (and provider.py) or vital_mappings.json.")
+            vm_path = vm_candidates[0]
+            sz = vm_path.stat().st_size
+            if sz <= 0 or sz > VITAL_MAPPINGS_MAX_BYTES:
+                raise ValueError("vital_mappings.json size is empty or exceeds 64 KB limit.")
+            try:
+                raw = json.loads(vm_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                raise ValueError(f"Invalid vital_mappings.json: {exc}") from exc
+
+            if not isinstance(raw, dict):
+                raise ValueError("vital_mappings.json must contain a JSON object.")
+            new_custom = raw.get("custom_stats") if isinstance(raw.get("custom_stats"), dict) else {}
+            new_plugins = raw.get("plugins") if isinstance(raw.get("plugins"), dict) else {}
+            if not new_custom and not new_plugins:
+                raise ValueError("vital_mappings.json must define 'custom_stats' or 'plugins'.")
+
+            target_path = self.local_plugins_dir / "vital_mappings.json"
+            existing: dict[str, Any] = {"version": 1, "custom_stats": {}, "plugins": {}}
+            if target_path.is_file():
+                try:
+                    prev = json.loads(target_path.read_text(encoding="utf-8"))
+                    if isinstance(prev, dict):
+                        if isinstance(prev.get("custom_stats"), dict):
+                            existing["custom_stats"] = dict(prev["custom_stats"])
+                        if isinstance(prev.get("plugins"), dict):
+                            existing["plugins"] = dict(prev["plugins"])
+                except Exception:
+                    pass
+
+            for k, v in new_custom.items():
+                if isinstance(v, dict):
+                    existing["custom_stats"][str(k)] = dict(v)
+            for k, v in new_plugins.items():
+                if isinstance(v, dict):
+                    existing["plugins"][str(k)] = dict(v)
+
+            atomic_write_json(target_path, existing)
+            return {
+                "path": str(target_path),
+                "custom_stats": sorted(str(k) for k in new_custom.keys()),
+                "plugins": sorted(str(k) for k in new_plugins.keys()),
+            }
+
+    def install_from_zip_bytes(
+        self,
+        zip_bytes: bytes,
+        *,
+        target_scope: Literal["auto", "hub", "local"] = "auto",
+    ) -> LoadedPlugin:
+        """Safely validate, extract a `.zip` plugin into `./data/plugins/<id>/` or `./data/local_plugins/<id>/`, and hot-reload."""
         self.user_plugins_dir.mkdir(parents=True, exist_ok=True)
+        self.local_plugins_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="bytesloth_pkg_") as tmp:
             tmp_root = Path(tmp)
             try:
@@ -612,7 +760,11 @@ class PluginManager:
             if not manifest.id.replace("_", "").isalnum():
                 raise ValueError(f"Invalid plugin id: {manifest.id!r}")
 
-            target_dir = self.user_plugins_dir / manifest.id
+            use_local = target_scope == "local" or (
+                target_scope == "auto" and bool(getattr(manifest, "local_only", False))
+            )
+            install_root = self.local_plugins_dir if use_local else self.user_plugins_dir
+            target_dir = install_root / manifest.id
             if target_dir.exists():
                 shutil.rmtree(target_dir)
             shutil.copytree(source_dir, target_dir)
