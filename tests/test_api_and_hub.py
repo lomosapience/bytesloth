@@ -274,3 +274,152 @@ def test_install_from_zip_invalidates_stale_plugin_cache(tmp_path: Path) -> None
     assert lp_new.cached_context is None
     assert lp_new.cached_at is None
 
+
+def test_all_in_one_local_plugin_zip_and_standalone_vital_mappings_upload(tmp_path: Path) -> None:
+    import json
+    import zipfile
+    from datetime import datetime, timezone
+
+    plugins_dir = tmp_path / "plugins"
+    shutil.copytree(PROJECT_ROOT / "plugins" / "core_hoodie", plugins_dir / "core_hoodie")
+    settings = Settings(
+        display_backend="mock",
+        gemini_api_key="",
+        plugins_dir=str(plugins_dir),
+        data_dir=str(tmp_path / "data"),
+        hub_registry_dir=str(tmp_path / "hub"),
+        evolution_enabled=False,
+    )
+    app = create_app(settings, run_scheduler=False)
+
+    with TestClient(app) as client:
+        # 1. All-in-one zip with local_only: true + plugin.yaml custom_stats/vital_mappings + vital_mappings.json
+        bundle_buf = BytesIO()
+        with zipfile.ZipFile(bundle_buf, "w") as zf:
+            zf.writestr(
+                "tea_timer/plugin.yaml",
+                "\n".join(
+                    [
+                        "id: tea_timer",
+                        "name: Tea Timer",
+                        'version: "1.0.0"',
+                        "local_only: true",
+                        "priority: 62",
+                        "sprites:",
+                        '  steep: "Steeping tea"',
+                        "custom_stats:",
+                        "  tea_calm:",
+                        '    label: "Tea Calm"',
+                        '    kind: "vital"',
+                        "    default: 50",
+                        "    decay_per_day: -2",
+                        "vital_mappings:",
+                        "  steep:",
+                        "    tea_calm: 9",
+                        "    morale: 4",
+                    ]
+                ),
+            )
+            zf.writestr(
+                "tea_timer/provider.py",
+                "\n".join(
+                    [
+                        "from app.core.plugin_base import BasePlugin",
+                        "class Plugin(BasePlugin):",
+                        "    async def fetch_context(self, now, settings):",
+                        "        return None",
+                    ]
+                ),
+            )
+            zf.writestr(
+                "tea_timer/vital_mappings.json",
+                json.dumps(
+                    {
+                        "custom_stats": {
+                            "tea_aroma": {
+                                "label": "Tea Aroma",
+                                "kind": "vital",
+                                "default": 40,
+                                "decay_per_day": -1,
+                            }
+                        },
+                        "plugins": {
+                            "tea_timer": {
+                                "custom_stats": ["tea_calm", "tea_aroma"],
+                                "emotions": {"steep": {"tea_calm": 9, "tea_aroma": 7, "morale": 4}},
+                            }
+                        },
+                    }
+                ),
+            )
+
+        r_up = client.post(
+            "/api/hub/upload",
+            files={"file": ("tea_timer.zip", bundle_buf.getvalue(), "application/zip")},
+        )
+        assert r_up.status_code == 200
+        body = r_up.json()
+        assert body["kind"] == "plugin"
+        assert body["installed"] == "tea_timer"
+        assert body["plugin"]["source"] == "local_evolved"
+        assert (tmp_path / "data" / "local_plugins" / "tea_timer" / "plugin.yaml").is_file()
+        assert not (tmp_path / "data" / "plugins" / "tea_timer").exists()
+
+        soul = app.state.service.soul
+        assert "tea_calm" in soul.identity.custom_stats
+        assert "tea_aroma" in soul.identity.custom_stats
+        applied = soul.apply_action_effects(
+            plugin_id="tea_timer",
+            emotion="steep",
+            hour=15,
+            now_utc=datetime(2026, 12, 21, 14, 0, tzinfo=timezone.utc),
+        )
+        assert applied["tea_calm"] == 9
+        assert applied["tea_aroma"] == 7
+
+        # 2. Standalone vital_mappings.json zip upload merges cleanly into ./data/local_plugins/vital_mappings.json
+        vm_buf = BytesIO()
+        with zipfile.ZipFile(vm_buf, "w") as zf:
+            zf.writestr(
+                "vital_mappings.json",
+                json.dumps(
+                    {
+                        "custom_stats": {
+                            "network_curiosity": {
+                                "label": "Network Curiosity",
+                                "kind": "vital",
+                                "default": 55,
+                                "decay_per_day": -3,
+                            }
+                        },
+                        "plugins": {
+                            "lan_radar": {
+                                "custom_stats": ["network_curiosity"],
+                                "emotions": {"newcomer": {"network_curiosity": 12}},
+                            }
+                        },
+                    }
+                ),
+            )
+        r_vm = client.post(
+            "/api/hub/upload",
+            files={"file": ("vital_mappings.zip", vm_buf.getvalue(), "application/zip")},
+        )
+        assert r_vm.status_code == 200
+        vm_body = r_vm.json()
+        assert vm_body["kind"] == "vital_mappings"
+        assert "network_curiosity" in vm_body["registered_stats"]
+        assert "lan_radar" in vm_body["plugins"]
+        assert (tmp_path / "data" / "local_plugins" / "vital_mappings.json").is_file()
+        assert "network_curiosity" in soul.identity.custom_stats
+
+        # 3. Invalid / empty zip without plugin.yaml or vital_mappings.json returns HTTP 400
+        bad_buf = BytesIO()
+        with zipfile.ZipFile(bad_buf, "w") as zf:
+            zf.writestr("readme.txt", "hello")
+        r_bad = client.post(
+            "/api/hub/upload",
+            files={"file": ("invalid.zip", bad_buf.getvalue(), "application/zip")},
+        )
+        assert r_bad.status_code == 400
+

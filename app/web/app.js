@@ -2697,7 +2697,15 @@
           }
           const data = await resp.json();
           await syncAll({ forceDomRefresh: true });
-          showToast(`Uploaded & installed plugin: ${data.installed}`);
+          if (data.kind === "vital_mappings") {
+            showToast(
+              `Uploaded vital mappings (${(data.plugins || []).length} plugin(s), ${(data.registered_stats || []).length} stat(s))`
+            );
+          } else if (data.plugin?.source === "local_evolved") {
+            showToast(`Uploaded local evolution plugin: ${data.installed}`);
+          } else {
+            showToast(`Uploaded & installed plugin: ${data.installed}`);
+          }
         } catch (err) {
           showToast(`Upload failed: ${err.message}`);
         } finally {

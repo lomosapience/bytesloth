@@ -67,6 +67,9 @@ class PluginManifest(BaseModel):
     ttl_seconds: int = Field(default=900, ge=0)
     persona_hint: str = ""
     ui_panel: PluginUIPanel | None = None
+    local_only: bool = False
+    custom_stats: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    vital_mappings: dict[str, dict[str, int]] = Field(default_factory=dict)
     sprites: dict[str, str | dict[str, Any]] = Field(default_factory=dict)
     settings: list[SettingField] = Field(default_factory=list)
 

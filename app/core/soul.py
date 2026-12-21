@@ -604,6 +604,10 @@ class SoulEngine:
         self._last_deck_attempt_utc: datetime | None = None
         self._local_mappings_mtime: float | None = None
         self._local_mappings_cache: dict[str, dict[str, Any]] = {}
+        self._plugin_vital_mappings: dict[str, dict[str, Any]] = {
+            "custom_stats": {},
+            "plugins": {},
+        }
 
         self.sync_days_alive()
 
@@ -886,8 +890,57 @@ class SoulEngine:
             logger.debug("Failed to load local vital mappings %s: %s", path, exc)
         return {}
 
+    def sync_plugin_vital_mappings(
+        self, bundle: dict[str, Any] | None, *, register_stats: bool = True
+    ) -> list[str]:
+        """Merge plugin-bundled custom stats & vital mappings synced from installed plugins."""
+        if not isinstance(bundle, dict):
+            return []
+        custom_stats = (
+            dict(bundle.get("custom_stats") or {})
+            if isinstance(bundle.get("custom_stats"), dict)
+            else {}
+        )
+        plugins_map = (
+            dict(bundle.get("plugins") or {})
+            if isinstance(bundle.get("plugins"), dict)
+            else {}
+        )
+        self._plugin_vital_mappings = {
+            "custom_stats": custom_stats,
+            "plugins": plugins_map,
+        }
+        newly_registered: list[str] = []
+        if register_stats:
+            for raw_key, spec in custom_stats.items():
+                if not isinstance(spec, dict):
+                    continue
+                clean_key = self._canonical_stat_key(str(raw_key))
+                if not clean_key or clean_key in BUILTIN_STAT_KEYS:
+                    continue
+                existing = self.identity.custom_stats.get(clean_key)
+                if existing is not None:
+                    continue
+                kind = str(spec.get("kind") or "vital")
+                if kind not in {"vital", "pressure", "trait"}:
+                    kind = "vital"
+                self.register_custom_stat(
+                    clean_key,
+                    str(spec.get("label") or clean_key.replace("_", " ").title()),
+                    kind=kind,  # type: ignore[arg-type]
+                    default=int(spec.get("default", 50)),
+                    value=None,
+                    decay_per_day=int(spec.get("decay_per_day", 0)),
+                    description=str(spec.get("description") or ""),
+                )
+                newly_registered.append(clean_key)
+        return newly_registered
+
     def _merged_custom_stat_specs(self) -> dict[str, dict[str, Any]]:
         specs = {k: dict(v) for k, v in LOCAL_CUSTOM_STAT_SPECS.items()}
+        for k, spec in (self._plugin_vital_mappings.get("custom_stats") or {}).items():
+            if isinstance(spec, dict):
+                specs[str(k)] = dict(spec)
         local_custom = self._load_local_vital_mappings().get("custom_stats") or {}
         for k, spec in local_custom.items():
             if isinstance(spec, dict):
@@ -896,6 +949,9 @@ class SoulEngine:
 
     def _merged_plugin_vital_mappings(self) -> dict[str, dict[str, Any]]:
         merged = {k: dict(v) for k, v in DEFAULT_PLUGIN_VITAL_MAPPINGS.items()}
+        for pid, cfg in (self._plugin_vital_mappings.get("plugins") or {}).items():
+            if isinstance(cfg, dict):
+                merged[str(pid)] = dict(cfg)
         local_plugins = self._load_local_vital_mappings().get("plugins") or {}
         for pid, cfg in local_plugins.items():
             if isinstance(cfg, dict):
