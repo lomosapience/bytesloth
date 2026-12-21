@@ -85,6 +85,7 @@ class RuntimeState(BaseModel):
     animation_enabled: bool | None = None
     animation_interval_seconds: float | None = None
     cadence_mode: str | None = None
+    spotlight_every_n_cycles: int | None = None
     last_event_signature: str = ""
     last_evolution_date: str = ""
     last_evolution_at_iso: str = ""

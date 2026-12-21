@@ -349,7 +349,26 @@
           <div>
             <h2>Installed Plugins <span class="muted">(volume-mounted from ./plugins/)</span></h2>
           </div>
-          <button class="btn btn-secondary" id="btn-reload-plugins">Hot-Reload Plugins</button>
+          <div class="btn-row">
+            <label
+              class="rotation-control"
+              for="spotlight-cadence-select"
+              title="How often all-day high-priority plugins (e.g. birthdays, holidays) take the spotlight"
+            >
+              <span class="muted">Spotlight:</span>
+              <select id="spotlight-cadence-select" class="compact-select">
+                <option value="1">Always (1)</option>
+                <option value="2">Every 2 cycles</option>
+                <option value="3">Every 3 cycles</option>
+                <option value="4" selected>Every 4 cycles</option>
+                <option value="5">Every 5 cycles</option>
+                <option value="6">Every 6 cycles</option>
+                <option value="8">Every 8 cycles</option>
+              </select>
+            </label>
+            <span class="tag" id="rotation-slot-tag">Slot 1/4</span>
+            <button class="btn btn-secondary" id="btn-reload-plugins">Hot-Reload Plugins</button>
+          </div>
         </div>
         <div id="installed-plugins-list" class="plugin-cards">
           <p class="muted">Loading installed plugins...</p>

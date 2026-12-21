@@ -423,3 +423,36 @@ def test_all_in_one_local_plugin_zip_and_standalone_vital_mappings_upload(tmp_pa
         )
         assert r_bad.status_code == 400
 
+
+def test_rotation_api_persists_spotlight_cadence(tmp_path: Path) -> None:
+    plugins_dir = tmp_path / "plugins"
+    shutil.copytree(PROJECT_ROOT / "plugins" / "core_hoodie", plugins_dir / "core_hoodie")
+    settings = Settings(
+        display_backend="mock",
+        gemini_api_key="",
+        plugins_dir=str(plugins_dir),
+        data_dir=str(tmp_path / "data"),
+        hub_registry_dir=str(tmp_path / "hub"),
+        evolution_enabled=False,
+        spotlight_every_n_cycles=4,
+    )
+    app = create_app(settings, run_scheduler=False)
+
+    with TestClient(app) as client:
+        r_get = client.get("/api/rotation")
+        assert r_get.status_code == 200
+        assert r_get.json()["spotlight_every_n_cycles"] == 4
+
+        r_post = client.post("/api/rotation", json={"spotlight_every_n_cycles": 5})
+        assert r_post.status_code == 200
+        assert r_post.json()["spotlight_every_n_cycles"] == 5
+
+        r_state = client.get("/api/state")
+        assert r_state.status_code == 200
+        assert r_state.json()["rotation"]["spotlight_every_n_cycles"] == 5
+
+    # Reload from persisted runtime_state.json preserves setting across restarts
+    app2 = create_app(settings, run_scheduler=False)
+    with TestClient(app2) as client2:
+        assert client2.get("/api/rotation").json()["spotlight_every_n_cycles"] == 5
+

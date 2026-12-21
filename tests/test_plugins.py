@@ -126,3 +126,76 @@ def test_priority_resolution_and_holidays(tmp_path: Path) -> None:
     res_sleep = asyncio.run(pm.poll_and_resolve(datetime(2026, 12, 13, 2, 15, tzinfo=TZ), force=True))
     assert res_sleep.is_sleep_time is True
     assert res_sleep.active_context.preferred_emotion == "sleep"
+
+
+def test_spotlight_cadence_rotates_all_day_plugins_and_preserves_interrupts(tmp_path: Path) -> None:
+    from app.core.plugin_base import PluginContext
+
+    plugins_copy = tmp_path / "plugins"
+    plugins_copy.mkdir(parents=True)
+    for pid in ("core_hoodie", "weather_outfits", "celebrations"):
+        shutil.copytree(PROJECT_PLUGINS / pid, plugins_copy / pid)
+
+    pm = PluginManager(
+        Settings(
+            plugins_dir=str(plugins_copy),
+            data_dir=str(tmp_path / "data"),
+            hub_registry_dir=str(tmp_path / "hub"),
+            spotlight_every_n_cycles=4,
+        )
+    )
+    pm.update_plugin(
+        "celebrations",
+        new_settings={
+            "events": [
+                {"id": "bday", "date": "12-21", "description": "Owner birthday cake day!"}
+            ]
+        },
+    )
+
+    # Deterministic weather costume without external network calls
+    async def _rainy_ctx(now, settings):
+        return PluginContext(
+            badge="RAIN",
+            summary="Rainy Stockholm afternoon.",
+            preferred_emotion="rain_coat",
+            triggers_costume=True,
+        )
+
+    pm.get_plugin("weather_outfits").plugin.fetch_context = _rainy_ctx  # type: ignore[method-assign]
+
+    now = datetime(2026, 12, 21, 14, 0, tzinfo=TZ)
+    winners = [
+        asyncio.run(pm.poll_and_resolve(now=now, force=True, advance_rotation=True))
+        for _ in range(5)
+    ]
+    assert [w.active_plugin_id for w in winners] == [
+        "celebrations",     # slot 0: Spotlight
+        "weather_outfits",  # slot 1: Secondary active plugin
+        "core_hoodie",      # slot 2: Everyday hoodie desk pool
+        "weather_outfits",  # slot 3: Wrap non-spotlight pool
+        "celebrations",     # slot 4 (0 mod 4): Spotlight returns!
+    ]
+    assert any("birthdays & special dates" in s.lower() for s in winners[1].secondary_summaries)
+    assert any("birthdays & special dates" in s.lower() for s in winners[2].secondary_summaries)
+
+    # Critical/live interrupt bypasses rotation immediately even on non-spotlight slots
+    async def _live_goal_ctx(now, settings):
+        return PluginContext(
+            badge="GOAL!",
+            summary="Urgent live sports goal event!",
+            preferred_emotion="rain_coat",
+            live_poll_seconds=15,
+            triggers_costume=True,
+        )
+
+    pm.get_plugin("weather_outfits").plugin.fetch_context = _live_goal_ctx  # type: ignore[method-assign]
+    interrupt_res = asyncio.run(pm.poll_and_resolve(now=now, force=True, advance_rotation=True))
+    assert interrupt_res.active_plugin_id == "weather_outfits"
+
+    # Setting spotlight_every_n_cycles = 1 disables rotation so top priority wins every cycle
+    pm.get_plugin("weather_outfits").plugin.fetch_context = _rainy_ctx  # type: ignore[method-assign]
+    pm.set_spotlight_every_n_cycles(1)
+    for _ in range(3):
+        r = asyncio.run(pm.poll_and_resolve(now=now, force=True, advance_rotation=True))
+        assert r.active_plugin_id == "celebrations"
