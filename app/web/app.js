@@ -159,6 +159,63 @@
     }
   }
 
+  async function copyTextToClipboard(text) {
+    const clean = String(text ?? "");
+    if (!clean) return false;
+
+    if (window.isSecureContext && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(clean);
+        return true;
+      } catch (_) {
+        // Fall through to legacy textarea copy when browser blocks Clipboard API
+      }
+    }
+
+    const ta = document.createElement("textarea");
+    ta.value = clean;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-9999px";
+    ta.style.left = "-9999px";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+
+    const selection = document.getSelection();
+    const prevRange = selection && selection.rangeCount > 0 ? selection.getRangeAt(0) : null;
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, clean.length);
+
+    let copied = false;
+    try {
+      copied = document.execCommand("copy");
+    } catch (_) {
+      copied = false;
+    } finally {
+      document.body.removeChild(ta);
+      if (selection && prevRange) {
+        selection.removeAllRanges();
+        selection.addRange(prevRange);
+      }
+    }
+    return copied;
+  }
+
+  function flashCopiedButton(btn) {
+    if (!btn) return;
+    if (!btn.dataset.origLabel) {
+      btn.dataset.origLabel = btn.textContent.trim();
+    }
+    btn.textContent = "Copied!";
+    clearTimeout(btn._copyResetTimer);
+    btn._copyResetTimer = setTimeout(() => {
+      if (btn.isConnected && btn.dataset.origLabel) {
+        btn.textContent = btn.dataset.origLabel;
+      }
+    }, 1500);
+  }
+
   function isEditingInside(container) {
     if (!container) return false;
     const active = document.activeElement;
@@ -1850,7 +1907,7 @@
 
         const actionsHtml = `
           <div class="plugin-actions">
-            <button class="btn btn-primary btn-sm btn-copy-agy" data-id="${escapeHtml(p.id)}">Copy agy Prompt</button>
+            <button class="btn btn-primary btn-sm btn-copy-prompt" data-id="${escapeHtml(p.id)}">Copy Prompt</button>
             ${
               p.status !== "applied"
                 ? `<button class="btn btn-secondary btn-sm btn-mark-prop" data-id="${escapeHtml(p.id)}" data-status="applied">Mark Applied</button>`
@@ -1926,15 +1983,16 @@
       });
     });
 
-    proposalsList.querySelectorAll(".btn-copy-agy").forEach((btn) => {
+    proposalsList.querySelectorAll(".btn-copy-prompt").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const pre = document.getElementById(`prompt-${btn.dataset.id}`);
         if (!pre) return;
-        try {
-          await navigator.clipboard.writeText(pre.textContent || "");
-          showToast("Copied agy CLI prompt to clipboard!");
-        } catch (_) {
-          showToast("Select & copy the prompt block below");
+        const ok = await copyTextToClipboard(pre.textContent || "");
+        if (ok) {
+          flashCopiedButton(btn);
+          showToast("Copied AI prompt to clipboard!");
+        } else {
+          showToast("Could not copy automatically - select & copy below");
         }
       });
     });
@@ -1964,11 +2022,12 @@
       btn.addEventListener("click", async () => {
         const codeEl = btn.closest(".md-code-wrap")?.querySelector("code");
         if (!codeEl) return;
-        try {
-          await navigator.clipboard.writeText((codeEl.textContent || "").trim());
+        const ok = await copyTextToClipboard((codeEl.textContent || "").trim());
+        if (ok) {
+          flashCopiedButton(btn);
           showToast("Copied command to clipboard!");
-        } catch (_) {
-          showToast("Select & copy the code block");
+        } else {
+          showToast("Could not copy automatically - select & copy the code block");
         }
       });
     });

@@ -1,13 +1,13 @@
-"""Character Progression & Daily AI Evolution Proposal Engine (`agy` CLI prompt generator).
+"""Character Progression & Daily AI Evolution Proposal Engine (AI coding agent prompt generator).
 
 Designed for ultra-low token usage on Raspberry Pi Zero 2 W:
 - Samples up to 4 diverse 1-bit 250x122 screen screenshots per day (~1.6 KB each) into
   `./data/snapshots/YYYY-MM-DD/` (auto-pruned after 7 days).
 - Computes pure-Python daily telemetry metrics from `./data/behavior_log.jsonl`.
 - Once per day (at configurable `EVOLUTION_HOUR`, or on-demand via Web UI), sends ONE
-  compact multimodal Gemini request containing the daily metrics, recent JSONL behavior
+  compact multimodal request containing the daily metrics, recent JSONL behavior
   transitions, and a single stitched 2x2 screenshot contact sheet (saving ~75% vision tokens)
-  to produce an actionable `agy` CLI change proposal saved in `./data/proposals/`.
+  to produce an actionable AI agent change proposal saved in `./data/proposals/`.
 """
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ Rules:
 6. Choose `target_scope` thoughtfully and enforce **conflict-free isolation**:
    - `"local"`: Personal to this specific Sloth's home, owner, pets, inside jokes, personal custom vital, or private memories (lives ONLY on this device, NEVER conflicts with `git pull` or Plugin Hub updates).
    - `"registry"`: Reusable general-purpose plugin, sprite expansion, vital simulation upgrade, autonomous soul improvement, or behavior useful for any ByteSloth owner (shipped via feature branch + PR to `lomosapience/bytesloth-plugins` or `lomosapience/bytesloth`).
-7. Write `agy_prompt` as a crystal-clear, self-contained engineering prompt ready to paste directly into the `agy` CLI coding agent. Follow repository architecture strictly:
+7. Write `agy_prompt` as a crystal-clear, self-contained engineering prompt ready to paste into any AI coding agent (agy, Claude Code, Codex, Cursor, etc.). Follow repository architecture strictly:
    - **When `target_scope == "local"`:** ONLY write into git-ignored, Hub-safe local directories so remote updates can NEVER conflict or overwrite local evolutions:
      - New personal plugins or local overrides of existing plugins -> `./data/local_plugins/<plugin_id>/` (NEVER edit git-tracked `./plugins/`, `app/`, or Hub-managed `./data/plugins/`!).
      - Personal custom 1-bit sprites -> `./data/local_sprites/<pack>/` (auto-indexed into `SpriteRegistry`).
@@ -89,7 +89,7 @@ class EvolutionProposalOutput(BaseModel):
         description="1-2 sentences describing how this adds behavioral variability or personality depth."
     )
     agy_prompt: str = Field(
-        description="Complete, self-contained English prompt ready to feed directly into `agy` CLI."
+        description="Complete, self-contained English prompt ready to paste into any AI coding agent."
     )
 
 
@@ -427,7 +427,7 @@ def compute_vitals_telemetry(soul: SoulEngine, day_key: str) -> dict[str, Any]:
 
 
 class EvolutionEngine:
-    """Generates and stores experience-driven AI evolution proposals ready for `agy` CLI."""
+    """Generates and stores experience-driven AI evolution proposals for any AI coding agent."""
 
     def __init__(
         self,
@@ -500,7 +500,7 @@ class EvolutionEngine:
             f"## Inspired By (Lived Experience)\n{inspired_md}\n\n"
             f"## Observations\n{obs_md}\n\n"
             f"## Expected Impact\n{proposal.expected_impact}\n\n"
-            f"## Ready-to-Run `agy` CLI Prompt\n\n"
+            f"## Ready-to-Run AI Agent Prompt\n\n"
             f"```text\n{proposal.agy_prompt}\n```\n"
         )
         atomic_write_text(md_path, md)
@@ -733,7 +733,7 @@ class EvolutionEngine:
             f"Attached image: 2x2 contact sheet of today's actual 250x122 1-bit e-ink display frames "
             f"({snap_count} frame(s) captured).\n"
             f"Propose ONE specific, creative behavioral variability upgrade grounded in Sloth's lived memories, "
-            f"transitions, or boredom streaks, formatted as an `agy` CLI prompt."
+            f"transitions, or boredom streaks, formatted as a self-contained prompt for any AI coding agent."
         )
 
         used_llm = False
