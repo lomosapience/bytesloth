@@ -177,34 +177,76 @@
       </div>
     </section>
 
-    <!-- TAB 2: Models / Brain Chain -->
+    <!-- TAB 2: Models / Generic LLM Router -->
     <section id="tab-models" class="tab-panel">
       <div class="card">
         <div class="card-header">
           <div>
-            <h2>LLM Router Pools &amp; Live Quotas <span class="muted">(single source of truth &middot; <code>./config/llm_router.yaml</code> or <code>./data/config/llm_router.yaml</code>)</span></h2>
+            <h2>LLM Routing Pools &amp; Live Quotas <span class="muted">(./data/config/llm_router.yaml)</span></h2>
           </div>
           <div class="btn-row">
+            <span class="tag tag-llm" id="models-active-pill">Active: --</span>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-reload-llm-router">Reload Config</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-toggle-yaml-editor">Edit YAML</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-reset-llm-router" style="display:none">Reset to Default</button>
           </div>
         </div>
+        <div class="context-strip vitals-warn" id="legacy-chain-notice" style="display:none; margin-bottom:10px;">
+          Note: Legacy overrides in <code>./data/models_chain.json</code> are active and run before Pool Router tiers. Manage unified configs below or remove legacy entries via <code>/api/models</code>.
+        </div>
         <div class="context-strip" id="llm-router-meta">Loading LLM router pools...</div>
+
+        <div id="llm-router-yaml-box" class="yaml-editor-box" style="display:none;">
+          <div class="plugin-card-top" style="margin-bottom:8px;">
+            <span class="setting-help">Editing validated router YAML (writes to <code id="llm-router-yaml-path">./data/config/llm_router.yaml</code>; never store raw API keys &mdash; use <code>api_key_env</code>).</span>
+            <div class="btn-row">
+              <button type="button" class="btn btn-primary btn-sm" id="btn-save-llm-yaml">Validate &amp; Save YAML</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-cancel-llm-yaml">Cancel</button>
+            </div>
+          </div>
+          <textarea id="llm-router-yaml-text" class="yaml-editor-textarea" rows="16" spellcheck="false" aria-label="LLM Router YAML Editor"></textarea>
+        </div>
+
         <div id="llm-router-pools" class="plugin-cards" style="margin-top:12px;">
           <p class="muted">Loading router pools...</p>
         </div>
-      </div>
 
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <h2>Local / Custom Priority Model Chain <span class="muted">(optional overrides in ./data/models_chain.json)</span></h2>
+        <div class="router-section-divider"></div>
+        <div class="card-header" style="margin-bottom:6px;">
+          <h3 id="router-pool-form-title">Create / Edit Routing Pool</h3>
+          <div class="btn-row">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-new-router-pool">+ New Pool</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-cancel-router-pool" style="display:none">Cancel</button>
           </div>
-          <span class="tag tag-llm" id="models-active-pill">Active: --</span>
         </div>
-        <div id="models-chain-list" class="plugin-cards">
-          <p class="muted">Loading model providers...</p>
-        </div>
-        <div class="fallback-tier-card">
+        <form id="router-pool-form" style="display:none;">
+          <input type="hidden" id="rp-orig-name" value="" />
+          <div class="settings-grid">
+            <div class="form-row">
+              <label for="rp-name">Pool Name</label>
+              <input type="text" id="rp-name" placeholder="e.g. pulse, smart, evolution, local_fast" required />
+            </div>
+            <div class="form-row">
+              <label for="rp-fallback">Fallback Pool</label>
+              <select id="rp-fallback">
+                <option value="">(None &mdash; terminal pool)</option>
+              </select>
+            </div>
+            <div class="form-row" style="grid-column: 1 / -1;">
+              <label for="rp-description">Description</label>
+              <input type="text" id="rp-description" placeholder="What capability or cadence tier this pool serves" />
+            </div>
+          </div>
+          <div class="form-row">
+            <label>Models in Pool <span class="muted">(order controls round-robin sequence)</span></label>
+            <div id="rp-models-selector" class="pool-models-selector"></div>
+          </div>
+          <div class="btn-row" style="margin-top:10px;">
+            <button type="submit" class="btn btn-primary btn-sm" id="btn-save-router-pool">Save Pool</button>
+          </div>
+        </form>
+
+        <div class="fallback-tier-card" style="margin-top:14px;">
           <div class="plugin-title-row">
             <span class="prio-badge prio-final">FINAL</span>
             <h3>On-Device Autonomous Soul Engine</h3>
@@ -221,48 +263,127 @@
 
       <div class="card">
         <div class="card-header">
-          <h2 id="model-form-title">Add New Model Provider</h2>
-          <button type="button" class="btn btn-ghost btn-sm" id="btn-cancel-edit-model" style="display:none">Cancel Edit</button>
+          <div>
+            <h2>Providers <span class="muted">(generic wire protocols &middot; env-var credentials only)</span></h2>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-cancel-router-provider" style="display:none">Cancel Edit</button>
         </div>
-        <form id="model-provider-form">
-          <input type="hidden" id="mp-id" value="" />
+        <div id="router-providers-list" class="plugin-cards">
+          <p class="muted">Loading providers...</p>
+        </div>
+
+        <div class="router-section-divider"></div>
+        <h3 id="router-provider-form-title" style="margin-bottom:8px;">Add / Update Provider</h3>
+        <form id="router-provider-form">
+          <input type="hidden" id="rprov-orig-id" value="" />
           <div class="settings-grid">
             <div class="form-row">
-              <label for="mp-name">Provider Name</label>
-              <input type="text" id="mp-name" placeholder="e.g. MacBook Pro Ollama or Gemini Cloud" required />
+              <label for="rprov-id">Provider ID <span class="muted">(slug)</span></label>
+              <input type="text" id="rprov-id" placeholder="e.g. local_ollama, openrouter, my_gateway" required />
             </div>
             <div class="form-row">
-              <label for="mp-type">Provider Type</label>
-              <select id="mp-type">
-                <option value="openai_compat">OpenAI-Compatible (/v1 — Ollama, llama.cpp, OpenRouter)</option>
-                <option value="gemini_native">Google Gemini (Native google-genai)</option>
+              <label for="rprov-type">Wire Protocol</label>
+              <select id="rprov-type">
+                <option value="openai_compatible">OpenAI-Compatible (/v1/chat/completions &mdash; Ollama, vLLM, OpenRouter, Groq, etc.)</option>
+                <option value="gemini">Google GenAI Protocol (google-genai)</option>
+                <option value="anthropic_compatible">Anthropic-Compatible (/v1/messages &amp; compatible proxies)</option>
               </select>
             </div>
             <div class="form-row">
-              <label for="mp-base-url">Base URL</label>
-              <input type="text" id="mp-base-url" placeholder="http://host.docker.internal:11434/v1" />
-              <span class="setting-help">Use <code>http://host.docker.internal:11434/v1</code> for host Ollama from Docker.</span>
+              <label for="rprov-base-url">Base URL <span class="muted">(optional for default cloud hosts)</span></label>
+              <input type="text" id="rprov-base-url" placeholder="http://host.docker.internal:11434/v1" />
+              <span class="setting-help">Leave blank for default Gemini / Anthropic endpoints, or set any custom endpoint URL.</span>
             </div>
             <div class="form-row">
-              <label for="mp-api-key">API Key <span class="muted">(optional for local Ollama)</span></label>
-              <input type="password" id="mp-api-key" placeholder="Leave blank for local server or to keep existing key" autocomplete="off" />
+              <label for="rprov-api-key-env">API Key Env Var Name <span class="muted">(blank = keyless local)</span></label>
+              <input type="text" id="rprov-api-key-env" placeholder="e.g. OPENAI_API_KEY, OPENROUTER_API_KEY, GEMINI_API_KEY" autocomplete="off" />
+              <span class="setting-help">YAML stores only the environment variable name &mdash; never the secret itself.</span>
             </div>
             <div class="form-row">
-              <label for="mp-model">Model Name</label>
+              <label for="rprov-timeout">Timeout (seconds)</label>
+              <input type="number" id="rprov-timeout" min="1" max="180" step="1" value="15" required />
+            </div>
+            <div class="form-row">
+              <label for="rprov-reset-tz">Quota Reset Timezone &amp; Time <span class="muted">(optional override)</span></label>
               <div class="model-fetch-row">
-                <input type="text" id="mp-model" placeholder="e.g. qwen2.5:7b or gemini-2.5-flash-lite" required />
-                <button type="button" class="btn btn-secondary btn-sm" id="btn-fetch-models">Fetch Models</button>
+                <input type="text" id="rprov-reset-tz" placeholder="e.g. UTC or America/Los_Angeles" />
+                <input type="text" id="rprov-reset-time" placeholder="00:00" style="max-width:96px;" />
               </div>
-              <select id="mp-fetched-select" style="display:none; margin-top:6px;" aria-label="Fetched models dropdown"></select>
             </div>
-            <div class="form-row">
-              <label for="mp-timeout">Timeout (seconds)</label>
-              <input type="number" id="mp-timeout" min="1" max="120" step="1" value="10" required />
-              <span class="setting-help">Fast <code>GET /models</code> probe fails sleeping hosts in 1.5s.</span>
+            <div class="form-row" style="grid-column: 1 / -1;">
+              <label for="rprov-extra-headers">Extra HTTP Headers <span class="muted">(optional, one <code>Header: value</code> per line)</span></label>
+              <textarea id="rprov-extra-headers" rows="2" placeholder="HTTP-Referer: https://github.com/lomosapience/bytesloth"></textarea>
             </div>
           </div>
           <div class="btn-row">
-            <button type="submit" class="btn btn-primary" id="btn-save-model">Add Provider to Chain</button>
+            <button type="submit" class="btn btn-primary" id="btn-save-router-provider">Save Provider</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Models &amp; Quotas <span class="muted">(bind any model to any provider &amp; assign to pools)</span></h2>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-cancel-router-model" style="display:none">Cancel Edit</button>
+        </div>
+        <div id="router-models-list" class="plugin-cards">
+          <p class="muted">Loading models...</p>
+        </div>
+
+        <div class="router-section-divider"></div>
+        <h3 id="router-model-form-title" style="margin-bottom:8px;">Add / Update Model</h3>
+        <form id="router-model-form">
+          <input type="hidden" id="rmod-orig-id" value="" />
+          <div class="settings-grid">
+            <div class="form-row">
+              <label for="rmod-id">Model ID <span class="muted">(unique router key)</span></label>
+              <input type="text" id="rmod-id" placeholder="e.g. local-qwen-7b or fast-reasoner" required />
+            </div>
+            <div class="form-row">
+              <label for="rmod-provider">Provider</label>
+              <select id="rmod-provider" required>
+                <option value="">Select a provider...</option>
+              </select>
+            </div>
+            <div class="form-row" style="grid-column: 1 / -1;">
+              <label for="rmod-name">Remote / Local Model Name</label>
+              <div class="model-fetch-row">
+                <input type="text" id="rmod-name" placeholder="Exact model identifier expected by the provider" required />
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-fetch-router-models">Fetch Models</button>
+              </div>
+              <select id="rmod-fetched-select" style="display:none; margin-top:6px;" aria-label="Fetched router models dropdown"></select>
+            </div>
+            <div class="form-row">
+              <label for="rmod-rpm">RPM Limit <span class="muted">(blank = unlimited)</span></label>
+              <input type="number" id="rmod-rpm" min="1" step="1" placeholder="Unlimited" />
+            </div>
+            <div class="form-row">
+              <label for="rmod-tpm">TPM Limit <span class="muted">(blank = unlimited)</span></label>
+              <input type="number" id="rmod-tpm" min="1000" step="1000" placeholder="Unlimited" />
+            </div>
+            <div class="form-row">
+              <label for="rmod-rpd">RPD Limit <span class="muted">(blank = unlimited)</span></label>
+              <input type="number" id="rmod-rpd" min="1" step="1" placeholder="Unlimited" />
+            </div>
+            <div class="form-row">
+              <label for="rmod-max-input">Max Input Tokens <span class="muted">(optional guard)</span></label>
+              <input type="number" id="rmod-max-input" min="100" step="500" placeholder="Auto (85% TPM)" />
+            </div>
+          </div>
+          <div class="checkbox-row">
+            <label class="toggle-label">
+              <input type="checkbox" id="rmod-vision" checked />
+              <span>Supports Vision (multimodal images)</span>
+            </label>
+          </div>
+          <div class="form-row" style="margin-top:8px;">
+            <label>Assign to Pools</label>
+            <div id="rmod-pools-checkboxes" class="pool-checkbox-group"></div>
+          </div>
+          <div class="btn-row" style="margin-top:12px;">
+            <button type="submit" class="btn btn-primary" id="btn-save-router-model">Save Model</button>
           </div>
         </form>
       </div>

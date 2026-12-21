@@ -169,7 +169,7 @@ class RouterStateStore:
         self,
         model_id: str,
         *,
-        rpd_limit: int,
+        rpd_limit: int | None,
         now_utc: datetime,
         policy: ResetPolicy,
     ) -> bool:
@@ -177,7 +177,7 @@ class RouterStateStore:
         exh_dt = _parse_iso_utc(st.exhausted_until_iso)
         if exh_dt is not None and _ensure_utc(now_utc) < exh_dt:
             return True
-        if rpd_limit > 0 and st.requests_today >= rpd_limit:
+        if rpd_limit is not None and rpd_limit > 0 and st.requests_today >= rpd_limit:
             return True
         return False
 
@@ -192,12 +192,14 @@ class RouterStateStore:
         return self._sync_window(model_id, now_utc, policy).requests_today
 
     def remaining_rpd(
-        self, model_id: str, *, rpd_limit: int, now_utc: datetime, policy: ResetPolicy
-    ) -> int:
+        self, model_id: str, *, rpd_limit: int | None, now_utc: datetime, policy: ResetPolicy
+    ) -> int | None:
         st = self._sync_window(model_id, now_utc, policy)
         exh_dt = _parse_iso_utc(st.exhausted_until_iso)
         if exh_dt is not None and _ensure_utc(now_utc) < exh_dt:
             return 0
+        if rpd_limit is None:
+            return None
         return max(0, int(rpd_limit) - int(st.requests_today))
 
     def minute_usage(self, model_id: str, now_utc: datetime) -> tuple[int, int]:
@@ -269,7 +271,7 @@ class RouterStateStore:
         self,
         model_id: str,
         *,
-        rpd_limit: int,
+        rpd_limit: int | None,
         now_utc: datetime,
         policy: ResetPolicy,
     ) -> dict[str, Any]:

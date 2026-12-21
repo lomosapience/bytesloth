@@ -20,25 +20,66 @@
   const bannerCabinFeverTag = document.getElementById("banner-cabin-fever-tag");
   const btnGotoModels = document.getElementById("btn-goto-models");
 
-  // Models / Brain Chain DOM
-  const modelsChainList = document.getElementById("models-chain-list");
+  // Models / Generic LLM Router DOM
   const modelsActivePill = document.getElementById("models-active-pill");
+  const legacyChainNotice = document.getElementById("legacy-chain-notice");
   const llmRouterMeta = document.getElementById("llm-router-meta");
   const llmRouterPools = document.getElementById("llm-router-pools");
   const btnReloadLlmRouter = document.getElementById("btn-reload-llm-router");
-  const modelProviderForm = document.getElementById("model-provider-form");
-  const modelFormTitle = document.getElementById("model-form-title");
-  const btnCancelEditModel = document.getElementById("btn-cancel-edit-model");
-  const btnSaveModel = document.getElementById("btn-save-model");
-  const mpIdInput = document.getElementById("mp-id");
-  const mpNameInput = document.getElementById("mp-name");
-  const mpTypeSelect = document.getElementById("mp-type");
-  const mpBaseUrlInput = document.getElementById("mp-base-url");
-  const mpApiKeyInput = document.getElementById("mp-api-key");
-  const mpModelInput = document.getElementById("mp-model");
-  const mpTimeoutInput = document.getElementById("mp-timeout");
-  const btnFetchModels = document.getElementById("btn-fetch-models");
-  const mpFetchedSelect = document.getElementById("mp-fetched-select");
+  const btnToggleYamlEditor = document.getElementById("btn-toggle-yaml-editor");
+  const btnResetLlmRouter = document.getElementById("btn-reset-llm-router");
+  const llmRouterYamlBox = document.getElementById("llm-router-yaml-box");
+  const llmRouterYamlPath = document.getElementById("llm-router-yaml-path");
+  const llmRouterYamlText = document.getElementById("llm-router-yaml-text");
+  const btnSaveLlmYaml = document.getElementById("btn-save-llm-yaml");
+  const btnCancelLlmYaml = document.getElementById("btn-cancel-llm-yaml");
+
+  // Pool editor DOM
+  const routerPoolForm = document.getElementById("router-pool-form");
+  const routerPoolFormTitle = document.getElementById("router-pool-form-title");
+  const btnNewRouterPool = document.getElementById("btn-new-router-pool");
+  const btnCancelRouterPool = document.getElementById("btn-cancel-router-pool");
+  const rpOrigNameInput = document.getElementById("rp-orig-name");
+  const rpNameInput = document.getElementById("rp-name");
+  const rpFallbackSelect = document.getElementById("rp-fallback");
+  const rpDescriptionInput = document.getElementById("rp-description");
+  const rpModelsSelector = document.getElementById("rp-models-selector");
+  const btnSaveRouterPool = document.getElementById("btn-save-router-pool");
+
+  // Provider CRUD DOM
+  const routerProvidersList = document.getElementById("router-providers-list");
+  const routerProviderForm = document.getElementById("router-provider-form");
+  const routerProviderFormTitle = document.getElementById("router-provider-form-title");
+  const btnCancelRouterProvider = document.getElementById("btn-cancel-router-provider");
+  const rprovOrigIdInput = document.getElementById("rprov-orig-id");
+  const rprovIdInput = document.getElementById("rprov-id");
+  const rprovTypeSelect = document.getElementById("rprov-type");
+  const rprovBaseUrlInput = document.getElementById("rprov-base-url");
+  const rprovApiKeyEnvInput = document.getElementById("rprov-api-key-env");
+  const rprovTimeoutInput = document.getElementById("rprov-timeout");
+  const rprovResetTzInput = document.getElementById("rprov-reset-tz");
+  const rprovResetTimeInput = document.getElementById("rprov-reset-time");
+  const rprovExtraHeadersInput = document.getElementById("rprov-extra-headers");
+  const btnSaveRouterProvider = document.getElementById("btn-save-router-provider");
+
+  // Model CRUD DOM
+  const routerModelsList = document.getElementById("router-models-list");
+  const routerModelForm = document.getElementById("router-model-form");
+  const routerModelFormTitle = document.getElementById("router-model-form-title");
+  const btnCancelRouterModel = document.getElementById("btn-cancel-router-model");
+  const rmodOrigIdInput = document.getElementById("rmod-orig-id");
+  const rmodIdInput = document.getElementById("rmod-id");
+  const rmodProviderSelect = document.getElementById("rmod-provider");
+  const rmodNameInput = document.getElementById("rmod-name");
+  const btnFetchRouterModels = document.getElementById("btn-fetch-router-models");
+  const rmodFetchedSelect = document.getElementById("rmod-fetched-select");
+  const rmodRpmInput = document.getElementById("rmod-rpm");
+  const rmodTpmInput = document.getElementById("rmod-tpm");
+  const rmodRpdInput = document.getElementById("rmod-rpd");
+  const rmodMaxInput = document.getElementById("rmod-max-input");
+  const rmodVisionCheckbox = document.getElementById("rmod-vision");
+  const rmodPoolsCheckboxes = document.getElementById("rmod-pools-checkboxes");
+  const btnSaveRouterModel = document.getElementById("btn-save-router-model");
 
   // Soul & Memory DOM
   const soulStatsStrip = document.getElementById("soul-stats-strip");
@@ -98,7 +139,8 @@
   const toastEl = document.getElementById("toast");
 
   let pluginsCache = [];
-  let modelsCache = [];
+  let poolRouterCache = null;
+  let poolDraftModels = [];
   let lastPluginsSignature = "";
   let lastModelsSignature = "";
   let activeTabName = "screen";
@@ -1341,75 +1383,298 @@
     });
   }
 
-  // ---- v2.0 Models / Brain Chain Manager ----
+  // ---- Unified Generic LLM Router Manager ----
 
-  function formatProviderStatusBadge(p) {
-    if (!p.enabled || p.status === "disabled") {
-      return '<span class="tag status-disabled">Disabled</span>';
-    }
-    if (p.status === "online") {
-      const lat = p.last_latency_ms != null ? ` (${p.last_latency_ms} ms)` : "";
-      return `<span class="tag status-online">Online${lat}</span>`;
-    }
-    if (p.status === "cooldown" || p.status === "offline") {
-      const rem = p.cooldown_remaining_sec > 0 ? ` (${p.cooldown_remaining_sec}s)` : "";
-      return `<span class="tag status-cooldown">Cooldown / Offline${rem}</span>`;
-    }
-    return '<span class="tag">Idle</span>';
+  const PROTOCOL_LABELS = {
+    openai_compatible: "OpenAI-Compatible",
+    openai_compat: "OpenAI-Compatible",
+    gemini: "Google GenAI",
+    anthropic_compatible: "Anthropic-Compatible",
+    anthropic: "Anthropic-Compatible",
+  };
+
+  function formatProtocolLabel(ptype) {
+    return PROTOCOL_LABELS[String(ptype || "").toLowerCase()] || String(ptype || "unknown");
   }
 
-  function resetModelForm() {
-    mpIdInput.value = "";
-    mpNameInput.value = "";
-    mpTypeSelect.value = "openai_compat";
-    mpBaseUrlInput.value = "";
-    mpApiKeyInput.value = "";
-    mpModelInput.value = "";
-    mpTimeoutInput.value = "10";
-    mpFetchedSelect.style.display = "none";
-    mpFetchedSelect.innerHTML = "";
-    modelFormTitle.textContent = "Add New Model Provider";
-    btnSaveModel.textContent = "Add Provider to Chain";
-    btnCancelEditModel.style.display = "none";
+  function parseExtraHeadersText(raw) {
+    const headers = {};
+    String(raw || "")
+      .split(/\r?\n/)
+      .forEach((line) => {
+        const idx = line.indexOf(":");
+        if (idx <= 0) return;
+        const k = line.slice(0, idx).trim();
+        const v = line.slice(idx + 1).trim();
+        if (k) headers[k] = v;
+      });
+    return headers;
   }
 
-  function startEditModel(providerId) {
-    const p = modelsCache.find((item) => item.id === providerId);
-    if (!p) return;
-    mpIdInput.value = p.id;
-    mpNameInput.value = p.name || "";
-    mpTypeSelect.value = p.provider_type || "openai_compat";
-    mpBaseUrlInput.value = p.base_url || "";
-    mpApiKeyInput.value = "";
-    mpApiKeyInput.placeholder = p.has_api_key
-      ? `Stored key (${p.api_key_masked}) — leave blank to keep`
-      : "Optional for local Ollama";
-    mpModelInput.value = p.model || "";
-    mpTimeoutInput.value = String(p.timeout_sec ?? 10);
-    mpFetchedSelect.style.display = "none";
-    modelFormTitle.textContent = `Edit Provider: ${p.name}`;
-    btnSaveModel.textContent = "Save Provider Changes";
-    btnCancelEditModel.style.display = "inline-flex";
-    modelProviderForm.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  function formatExtraHeadersText(headersObj) {
+    if (!headersObj || typeof headersObj !== "object") return "";
+    return Object.entries(headersObj)
+      .map(([k, v]) => `${k}: ${v}`)
+      .join("\n");
+  }
+
+  function resetRouterProviderForm() {
+    if (!routerProviderForm) return;
+    rprovOrigIdInput.value = "";
+    rprovIdInput.value = "";
+    rprovIdInput.readOnly = false;
+    rprovTypeSelect.value = "openai_compatible";
+    rprovBaseUrlInput.value = "";
+    rprovApiKeyEnvInput.value = "";
+    rprovTimeoutInput.value = "15";
+    rprovResetTzInput.value = "";
+    rprovResetTimeInput.value = "";
+    rprovExtraHeadersInput.value = "";
+    if (routerProviderFormTitle) routerProviderFormTitle.textContent = "Add / Update Provider";
+    if (btnSaveRouterProvider) btnSaveRouterProvider.textContent = "Save Provider";
+    if (btnCancelRouterProvider) btnCancelRouterProvider.style.display = "none";
+  }
+
+  function startEditRouterProvider(providerId) {
+    const prov = poolRouterCache?.providers?.[providerId];
+    if (!prov || !routerProviderForm) return;
+    rprovOrigIdInput.value = providerId;
+    rprovIdInput.value = providerId;
+    rprovIdInput.readOnly = true;
+    rprovTypeSelect.value = prov.type || "openai_compatible";
+    rprovBaseUrlInput.value = prov.base_url || "";
+    rprovApiKeyEnvInput.value = prov.api_key_env || "";
+    rprovTimeoutInput.value = String(prov.timeout_sec ?? 15);
+    rprovResetTzInput.value = prov.reset_policy?.timezone || "";
+    rprovResetTimeInput.value = prov.reset_policy?.reset_time || "";
+    rprovExtraHeadersInput.value = formatExtraHeadersText(prov.extra_headers);
+    if (routerProviderFormTitle) routerProviderFormTitle.textContent = `Edit Provider: ${providerId}`;
+    if (btnSaveRouterProvider) btnSaveRouterProvider.textContent = "Save Provider Changes";
+    if (btnCancelRouterProvider) btnCancelRouterProvider.style.display = "inline-flex";
+    routerProviderForm.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
+  function syncModelFormSelectors(poolRouter, selectedProvider = null, checkedPools = null) {
+    if (!poolRouter) return;
+    const providers = poolRouter.providers || {};
+    const pools = poolRouter.pools || {};
+
+    if (rmodProviderSelect) {
+      const prev = selectedProvider !== null ? selectedProvider : rmodProviderSelect.value;
+      const provEntries = Object.entries(providers);
+      if (!provEntries.length) {
+        rmodProviderSelect.innerHTML = '<option value="">Create a provider first...</option>';
+      } else {
+        rmodProviderSelect.innerHTML = provEntries
+          .map(
+            ([pid, p]) =>
+              `<option value="${escapeHtml(pid)}">${escapeHtml(pid)} (${escapeHtml(formatProtocolLabel(p.type))})</option>`
+          )
+          .join("");
+        if (prev && providers[prev]) {
+          rmodProviderSelect.value = prev;
+        }
+      }
+    }
+
+    if (rmodPoolsCheckboxes) {
+      const activeChecked =
+        checkedPools !== null
+          ? new Set(checkedPools)
+          : new Set(
+              Array.from(rmodPoolsCheckboxes.querySelectorAll('input[type="checkbox"]:checked')).map(
+                (el) => el.value
+              )
+            );
+      const poolNames = Object.keys(pools);
+      if (!poolNames.length) {
+        rmodPoolsCheckboxes.innerHTML = '<span class="muted">No pools defined yet.</span>';
+      } else {
+        rmodPoolsCheckboxes.innerHTML = poolNames
+          .map(
+            (pname) => `
+            <label class="toggle-label">
+              <input type="checkbox" value="${escapeHtml(pname)}" ${activeChecked.has(pname) ? "checked" : ""} />
+              <span><code>${escapeHtml(pname)}</code></span>
+            </label>`
+          )
+          .join("");
+      }
+    }
+  }
+
+  function resetRouterModelForm() {
+    if (!routerModelForm) return;
+    rmodOrigIdInput.value = "";
+    rmodIdInput.value = "";
+    rmodIdInput.readOnly = false;
+    rmodNameInput.value = "";
+    rmodRpmInput.value = "";
+    rmodTpmInput.value = "";
+    rmodRpdInput.value = "";
+    rmodMaxInput.value = "";
+    if (rmodVisionCheckbox) rmodVisionCheckbox.checked = true;
+    if (rmodFetchedSelect) {
+      rmodFetchedSelect.style.display = "none";
+      rmodFetchedSelect.innerHTML = "";
+    }
+    if (routerModelFormTitle) routerModelFormTitle.textContent = "Add / Update Model";
+    if (btnSaveRouterModel) btnSaveRouterModel.textContent = "Save Model";
+    if (btnCancelRouterModel) btnCancelRouterModel.style.display = "none";
+    syncModelFormSelectors(poolRouterCache, null, []);
+  }
+
+  function startEditRouterModel(modelId) {
+    const m = poolRouterCache?.models?.[modelId];
+    if (!m || !routerModelForm) return;
+    const lim = m.limits || {};
+    rmodOrigIdInput.value = modelId;
+    rmodIdInput.value = modelId;
+    rmodIdInput.readOnly = true;
+    rmodNameInput.value = m.model_name || "";
+    rmodRpmInput.value = lim.rpm != null ? String(lim.rpm) : "";
+    rmodTpmInput.value = lim.tpm != null ? String(lim.tpm) : "";
+    rmodRpdInput.value = lim.rpd != null ? String(lim.rpd) : "";
+    rmodMaxInput.value = lim.max_input_tokens != null ? String(lim.max_input_tokens) : "";
+    if (rmodVisionCheckbox) rmodVisionCheckbox.checked = m.supports_vision !== false;
+
+    const memberPools = Object.entries(poolRouterCache?.pools || {})
+      .filter(([_pname, p]) => (p.models || []).includes(modelId))
+      .map(([pname]) => pname);
+    syncModelFormSelectors(poolRouterCache, m.provider || "", memberPools);
+
+    if (routerModelFormTitle) routerModelFormTitle.textContent = `Edit Model: ${modelId}`;
+    if (btnSaveRouterModel) btnSaveRouterModel.textContent = "Save Model Changes";
+    if (btnCancelRouterModel) btnCancelRouterModel.style.display = "inline-flex";
+    routerModelForm.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
+  function renderPoolModelsSelector() {
+    if (!rpModelsSelector) return;
+    const allModelIds = Object.keys(poolRouterCache?.models || {});
+    if (!allModelIds.length) {
+      rpModelsSelector.innerHTML = '<span class="muted">No models configured yet. Add models below first.</span>';
+      return;
+    }
+    const ordered = [
+      ...poolDraftModels.filter((mid) => allModelIds.includes(mid)),
+      ...allModelIds.filter((mid) => !poolDraftModels.includes(mid)),
+    ];
+    const selectedSet = new Set(poolDraftModels);
+    rpModelsSelector.innerHTML = ordered
+      .map((mid) => {
+        const m = poolRouterCache.models[mid] || {};
+        const checked = selectedSet.has(mid);
+        const selIdx = poolDraftModels.indexOf(mid);
+        return `
+          <div class="pool-model-pick-row">
+            <label class="toggle-label">
+              <input type="checkbox" class="rp-model-toggle" value="${escapeHtml(mid)}" ${checked ? "checked" : ""} />
+              <span><code>${escapeHtml(mid)}</code> <span class="muted">(${escapeHtml(m.provider || "")} / ${escapeHtml(m.model_name || mid)})</span></span>
+            </label>
+            <div class="btn-row">
+              <button type="button" class="btn btn-secondary btn-icon rp-move-model" data-mid="${escapeHtml(mid)}" data-dir="up" ${!checked || selIdx <= 0 ? "disabled" : ""} title="Move Up">&#9650;</button>
+              <button type="button" class="btn btn-secondary btn-icon rp-move-model" data-mid="${escapeHtml(mid)}" data-dir="down" ${!checked || selIdx >= poolDraftModels.length - 1 ? "disabled" : ""} title="Move Down">&#9660;</button>
+            </div>
+          </div>`;
+      })
+      .join("");
+
+    rpModelsSelector.querySelectorAll(".rp-model-toggle").forEach((chk) => {
+      chk.addEventListener("change", () => {
+        const mid = chk.value;
+        if (chk.checked) {
+          if (!poolDraftModels.includes(mid)) poolDraftModels.push(mid);
+        } else {
+          poolDraftModels = poolDraftModels.filter((x) => x !== mid);
+        }
+        renderPoolModelsSelector();
+      });
+    });
+
+    rpModelsSelector.querySelectorAll(".rp-move-model").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mid = btn.dataset.mid;
+        const dir = btn.dataset.dir;
+        const idx = poolDraftModels.indexOf(mid);
+        if (idx < 0) return;
+        const swapIdx = dir === "up" ? idx - 1 : idx + 1;
+        if (swapIdx < 0 || swapIdx >= poolDraftModels.length) return;
+        const tmp = poolDraftModels[swapIdx];
+        poolDraftModels[swapIdx] = poolDraftModels[idx];
+        poolDraftModels[idx] = tmp;
+        renderPoolModelsSelector();
+      });
+    });
+  }
+
+  function closeRouterPoolForm() {
+    if (!routerPoolForm) return;
+    routerPoolForm.style.display = "none";
+    rpOrigNameInput.value = "";
+    rpNameInput.value = "";
+    rpNameInput.readOnly = false;
+    rpDescriptionInput.value = "";
+    poolDraftModels = [];
+    if (routerPoolFormTitle) routerPoolFormTitle.textContent = "Create / Edit Routing Pool";
+    if (btnCancelRouterPool) btnCancelRouterPool.style.display = "none";
+  }
+
+  function openRouterPoolForm(poolName = null) {
+    if (!routerPoolForm) return;
+    const pools = poolRouterCache?.pools || {};
+    const editing = Boolean(poolName && pools[poolName]);
+    const pool = editing ? pools[poolName] : null;
+    rpOrigNameInput.value = editing ? poolName : "";
+    rpNameInput.value = editing ? poolName : "";
+    rpNameInput.readOnly = editing;
+    rpDescriptionInput.value = pool?.description || "";
+    poolDraftModels = editing ? [...(pool.models || [])] : [];
+
+    if (rpFallbackSelect) {
+      const candidates = Object.keys(pools).filter((n) => n !== poolName);
+      rpFallbackSelect.innerHTML =
+        '<option value="">(None &mdash; terminal pool)</option>' +
+        candidates.map((n) => `<option value="${escapeHtml(n)}">${escapeHtml(n)}</option>`).join("");
+      rpFallbackSelect.value = pool?.fallback_pool || "";
+    }
+
+    renderPoolModelsSelector();
+    if (routerPoolFormTitle) {
+      routerPoolFormTitle.textContent = editing ? `Edit Pool: ${poolName}` : "Create New Routing Pool";
+    }
+    if (btnCancelRouterPool) btnCancelRouterPool.style.display = "inline-flex";
+    routerPoolForm.style.display = "block";
+    routerPoolForm.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
 
   function renderPoolRouter(poolRouter) {
+    poolRouterCache = poolRouter || null;
     if (!llmRouterPools) return;
     if (!poolRouter || !poolRouter.pools) {
       if (llmRouterMeta) {
         llmRouterMeta.textContent = "Config-driven LLM Pool Router is disabled or no config file was found.";
       }
+      if (btnResetLlmRouter) btnResetLlmRouter.style.display = "none";
       llmRouterPools.innerHTML =
-        '<p class="muted">Mount or edit <code>./config/llm_router.yaml</code> (or <code>./data/config/llm_router.yaml</code>) to enable pool routing.</p>';
+        '<p class="muted">Add a provider and model below, or click <strong>Edit YAML</strong> to create <code>./data/config/llm_router.yaml</code>.</p>';
+      if (routerProvidersList) routerProvidersList.innerHTML = '<p class="muted">No providers configured.</p>';
+      if (routerModelsList) routerModelsList.innerHTML = '<p class="muted">No models configured.</p>';
       return;
     }
 
     const sched = poolRouter.scheduler || {};
     const reset = poolRouter.reset_policy || {};
     const effMin = poolRouter.effective_pulse_interval_minutes ?? sched.pulse_interval_minutes ?? 5;
+    if (btnResetLlmRouter) {
+      btnResetLlmRouter.style.display = poolRouter.is_override ? "inline-flex" : "none";
+    }
+    if (legacyChainNotice) {
+      legacyChainNotice.style.display = poolRouter.has_legacy_chain_overrides ? "flex" : "none";
+    }
     if (llmRouterMeta) {
       llmRouterMeta.innerHTML = `
-        <span><strong>Config:</strong> <code>${escapeHtml(poolRouter.config_path || "config/llm_router.yaml")}</code></span>
+        <span><strong>Config:</strong> <code>${escapeHtml(poolRouter.config_path || "config/llm_router.yaml")}</code>${poolRouter.is_override ? ' <span class="tag tag-active">LOCAL OVERRIDE</span>' : ""}</span>
         <span><strong>Pulse Cadence:</strong> ${escapeHtml(effMin)}m ${sched.adaptive_cadence ? "(adaptive)" : "(fixed)"}</span>
         <span><strong>Reflection Target:</strong> ~${escapeHtml(sched.reflection_target_minutes ?? 90)}m</span>
         <span><strong>Evolution Window:</strong> ${escapeHtml(sched.evolution_window || "00:05")} ${escapeHtml(sched.timezone || "")} (every ${escapeHtml(sched.evolution_interval_hours ?? 24)}h)</span>
@@ -1418,211 +1683,324 @@
     }
 
     const modelsMap = poolRouter.models || {};
-    const pools = Object.entries(poolRouter.pools);
-    if (!pools.length) {
+    const providersMap = poolRouter.providers || {};
+    const poolEntries = Object.entries(poolRouter.pools);
+    if (!poolEntries.length) {
       llmRouterPools.innerHTML = '<p class="muted">No pools configured in llm_router.yaml.</p>';
-      return;
+    } else {
+      llmRouterPools.innerHTML = poolEntries
+        .map(([name, pool]) => {
+          const budget = pool.budget || {};
+          const fallbackBadge = pool.fallback_pool
+            ? `<span class="tag">&rarr; ${escapeHtml(pool.fallback_pool)}</span>`
+            : '<span class="tag">terminal pool</span>';
+          const chips = (pool.models || [])
+            .map((mid) => {
+              const m = modelsMap[mid] || {};
+              const st = m.enabled === false ? "disabled" : m.credentials_ready === false ? "no-key" : m.status || "ready";
+              const statusCls =
+                st === "ready"
+                  ? "status-online"
+                  : st === "cooldown"
+                    ? "status-cooldown"
+                    : st === "exhausted" || st === "no-key" || st === "disabled"
+                      ? "status-disabled"
+                      : "";
+              const lim = m.limits || {};
+              const tpmTag = lim.tpm && lim.tpm <= 32000 ? ` &middot; ${Math.round(lim.tpm / 1000)}K TPM` : "";
+              const rpdStr =
+                lim.rpd == null
+                  ? "unlimited"
+                  : m.remaining_rpd != null
+                    ? `${m.remaining_rpd}/${lim.rpd} RPD`
+                    : `${lim.rpd} RPD`;
+              const note =
+                st === "no-key"
+                  ? "no key"
+                  : st === "cooldown" && m.cooldown_remaining_sec > 0
+                    ? `${m.cooldown_remaining_sec}s cd`
+                    : st;
+              return `<span class="tag ${statusCls}" title="${escapeHtml(m.provider || "")} (${escapeHtml(m.model_name || mid)})">${escapeHtml(mid)} &middot; ${escapeHtml(rpdStr)}${tpmTag} [${escapeHtml(note)}]</span>`;
+            })
+            .join("");
+
+          const delBtn =
+            poolEntries.length > 1
+              ? `<button type="button" class="btn btn-danger btn-sm btn-delete-router-pool" data-pool="${escapeHtml(name)}">Delete</button>`
+              : "";
+
+          return `
+            <article class="plugin-card">
+              <div class="plugin-card-top">
+                <div>
+                  <div class="plugin-title-row">
+                    <h3><code>${escapeHtml(name)}</code></h3>
+                    <span class="tag tag-active">${escapeHtml(pool.ready_models ?? 0)}/${escapeHtml(pool.total_models ?? 0)} ready</span>
+                    ${fallbackBadge}
+                    <span class="tag">${escapeHtml(budget.memory_limit ?? 10)} mem &middot; ${escapeHtml(budget.max_output_tokens ?? 320)} tok &middot; ${escapeHtml(budget.shared_sprite_limit ?? 24)} sprites</span>
+                  </div>
+                  ${pool.description ? `<p class="plugin-desc">${escapeHtml(pool.description)}</p>` : ""}
+                  <div class="router-model-chips">${chips || '<span class="muted">No models assigned yet.</span>'}</div>
+                </div>
+                <div class="plugin-actions">
+                  <button type="button" class="btn btn-secondary btn-sm btn-edit-router-pool" data-pool="${escapeHtml(name)}">Edit Pool</button>
+                  ${delBtn}
+                </div>
+              </div>
+            </article>
+          `;
+        })
+        .join("");
+
+      llmRouterPools.querySelectorAll(".btn-edit-router-pool").forEach((btn) => {
+        btn.addEventListener("click", () => openRouterPoolForm(btn.dataset.pool));
+      });
+      llmRouterPools.querySelectorAll(".btn-delete-router-pool").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const pname = btn.dataset.pool;
+          runAction(
+            () => apiJson(`/api/llm-router/pools/${encodeURIComponent(pname)}`, { method: "DELETE" }),
+            `Deleted pool '${pname}'`,
+            { button: btn, busyLabel: "Deleting..." }
+          );
+        });
+      });
     }
 
-    llmRouterPools.innerHTML = pools
-      .map(([name, pool]) => {
-        const budget = pool.budget || {};
-        const fallbackBadge = pool.fallback_pool
-          ? `<span class="tag">&rarr; ${escapeHtml(pool.fallback_pool)}</span>`
-          : '<span class="tag">terminal pool</span>';
-        const chips = (pool.models || [])
-          .map((mid) => {
-            const m = modelsMap[mid] || {};
-            const st = m.credentials_ready === false ? "no-key" : m.status || "ready";
+    // Render Providers card
+    if (routerProvidersList) {
+      const provEntries = Object.entries(providersMap);
+      if (!provEntries.length) {
+        routerProvidersList.innerHTML = '<p class="muted">No providers configured yet. Add one below.</p>';
+      } else {
+        routerProvidersList.innerHTML = provEntries
+          .map(([pid, p]) => {
+            const credTag = !p.api_key_env
+              ? '<span class="tag status-online">KEYLESS</span>'
+              : p.credentials_ready
+                ? `<span class="tag status-online">ENV READY (${escapeHtml(p.api_key_env)})</span>`
+                : `<span class="tag status-disabled">MISSING ENV (${escapeHtml(p.api_key_env)})</span>`;
+            const enabledTag = p.enabled ? "" : '<span class="tag status-disabled">Disabled</span>';
+            const rpNote = p.reset_policy
+              ? ` &middot; Reset: ${escapeHtml(p.reset_policy.reset_time)} ${escapeHtml(p.reset_policy.timezone)}`
+              : "";
+            return `
+              <article class="plugin-card ${p.enabled ? "" : "disabled-plugin"}">
+                <div class="plugin-card-top">
+                  <div>
+                    <div class="plugin-title-row">
+                      <h3><code>${escapeHtml(pid)}</code></h3>
+                      <span class="tag">${escapeHtml(formatProtocolLabel(p.type))}</span>
+                      ${credTag}
+                      <span class="tag">${escapeHtml(p.model_count ?? 0)} models</span>
+                      ${enabledTag}
+                    </div>
+                    <p class="plugin-desc">
+                      <code>${escapeHtml(p.base_url || "(protocol default endpoint)")}</code>
+                      &middot; Timeout: ${escapeHtml(p.timeout_sec ?? 15)}s${rpNote}
+                    </p>
+                  </div>
+                  <div class="plugin-actions">
+                    <label class="toggle-label">
+                      <input type="checkbox" class="router-provider-enable-toggle" data-id="${escapeHtml(pid)}" ${p.enabled ? "checked" : ""} />
+                      <span>${p.enabled ? "Enabled" : "Disabled"}</span>
+                    </label>
+                    <button type="button" class="btn btn-secondary btn-sm btn-ping-router-provider" data-id="${escapeHtml(pid)}">Ping</button>
+                    <button type="button" class="btn btn-secondary btn-sm btn-edit-router-provider" data-id="${escapeHtml(pid)}">Edit</button>
+                    <button type="button" class="btn btn-danger btn-sm btn-delete-router-provider" data-id="${escapeHtml(pid)}">Delete</button>
+                  </div>
+                </div>
+              </article>
+            `;
+          })
+          .join("");
+
+        routerProvidersList.querySelectorAll(".router-provider-enable-toggle").forEach((chk) => {
+          chk.addEventListener("change", () => {
+            const pid = chk.dataset.id;
+            const prov = poolRouterCache?.providers?.[pid];
+            if (!prov) return;
+            runAction(
+              () =>
+                apiJson(`/api/llm-router/providers/${encodeURIComponent(pid)}`, {
+                  method: "PUT",
+                  body: JSON.stringify({
+                    type: prov.type,
+                    base_url: prov.base_url || "",
+                    api_key_env: prov.api_key_env || "",
+                    timeout_sec: prov.timeout_sec ?? 15,
+                    extra_headers: prov.extra_headers || {},
+                    reset_policy: prov.reset_policy || null,
+                    enabled: chk.checked,
+                  }),
+                }),
+              `Provider '${pid}' ${chk.checked ? "enabled" : "disabled"}`
+            );
+          });
+        });
+
+        routerProvidersList.querySelectorAll(".btn-ping-router-provider").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const pid = btn.dataset.id;
+            withButtonLoading(
+              btn,
+              async () => {
+                setBusy(true);
+                try {
+                  const res = await apiJson(`/api/llm-router/providers/${encodeURIComponent(pid)}/ping`, {
+                    method: "POST",
+                  });
+                  if (res.ok) {
+                    showToast(`Ping '${pid}' OK: ${res.latency_ms} ms (${res.models_count} models)`);
+                  } else {
+                    showToast(`Ping '${pid}' failed (${res.latency_ms} ms): ${res.error || "Unreachable"}`);
+                  }
+                } catch (err) {
+                  showToast(`Ping error: ${err.message}`);
+                } finally {
+                  setBusy(false);
+                }
+              },
+              "Pinging..."
+            );
+          });
+        });
+
+        routerProvidersList.querySelectorAll(".btn-edit-router-provider").forEach((btn) => {
+          btn.addEventListener("click", () => startEditRouterProvider(btn.dataset.id));
+        });
+
+        routerProvidersList.querySelectorAll(".btn-delete-router-provider").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const pid = btn.dataset.id;
+            runAction(
+              () => apiJson(`/api/llm-router/providers/${encodeURIComponent(pid)}`, { method: "DELETE" }),
+              `Removed provider '${pid}'`,
+              { button: btn, busyLabel: "Removing..." }
+            );
+          });
+        });
+      }
+    }
+
+    // Render Models & Quotas card
+    if (routerModelsList) {
+      const modelEntries = Object.entries(modelsMap);
+      if (!modelEntries.length) {
+        routerModelsList.innerHTML = '<p class="muted">No models configured yet. Add one below.</p>';
+      } else {
+        routerModelsList.innerHTML = modelEntries
+          .map(([mid, m]) => {
+            const lim = m.limits || {};
+            const st = m.enabled === false ? "disabled" : m.credentials_ready === false ? "no-key" : m.status || "ready";
             const statusCls =
               st === "ready"
                 ? "status-online"
                 : st === "cooldown"
                   ? "status-cooldown"
-                  : st === "exhausted" || st === "no-key"
-                    ? "status-disabled"
-                    : "";
-            const lim = m.limits || {};
-            const tpmTag = lim.tpm && lim.tpm <= 32000 ? ` &middot; ${Math.round(lim.tpm / 1000)}K TPM` : "";
-            const rpdStr =
-              m.remaining_rpd != null && lim.rpd != null
-                ? `${m.remaining_rpd}/${lim.rpd} RPD`
-                : "";
-            const note =
-              st === "no-key"
-                ? "no key"
-                : st === "cooldown" && m.cooldown_remaining_sec > 0
-                  ? `${m.cooldown_remaining_sec}s cd`
-                  : st;
-            return `<span class="tag ${statusCls}" title="${escapeHtml(m.provider || "")} (${escapeHtml(m.model_name || mid)})">${escapeHtml(mid)} &middot; ${escapeHtml(rpdStr)}${tpmTag} [${escapeHtml(note)}]</span>`;
+                  : "status-disabled";
+            const quotaParts = [
+              lim.rpm != null ? `${lim.rpm} RPM` : "RPM unlim",
+              lim.tpm != null ? `${Math.round(lim.tpm / 1000)}K TPM` : "TPM unlim",
+              lim.rpd != null
+                ? `${m.remaining_rpd != null ? m.remaining_rpd : lim.rpd}/${lim.rpd} RPD`
+                : "RPD unlim",
+            ];
+            const memberPools = poolEntries
+              .filter(([_pname, p]) => (p.models || []).includes(mid))
+              .map(([pname]) => `<span class="tag">${escapeHtml(pname)}</span>`)
+              .join("");
+            const errLine = m.last_error
+              ? `<div class="date-event-reason vitals-warn">Last error: ${escapeHtml(m.last_error)}</div>`
+              : "";
+            return `
+              <article class="plugin-card ${m.enabled === false ? "disabled-plugin" : ""}">
+                <div class="plugin-card-top">
+                  <div>
+                    <div class="plugin-title-row">
+                      <h3><code>${escapeHtml(mid)}</code></h3>
+                      <span class="tag">${escapeHtml(m.provider || "")}</span>
+                      <span class="tag tag-frame">${escapeHtml(m.model_name || mid)}</span>
+                      <span class="tag ${statusCls}">${escapeHtml(st)}</span>
+                      ${m.supports_vision ? '<span class="tag">vision</span>' : ""}
+                    </div>
+                    <p class="plugin-desc">
+                      ${escapeHtml(quotaParts.join(" · "))}
+                      ${memberPools ? ` &middot; Pools: ${memberPools}` : " &middot; Not assigned to any pool"}
+                    </p>
+                    ${errLine}
+                  </div>
+                  <div class="plugin-actions">
+                    <label class="toggle-label">
+                      <input type="checkbox" class="router-model-enable-toggle" data-id="${escapeHtml(mid)}" ${m.model_enabled !== false ? "checked" : ""} />
+                      <span>${m.model_enabled !== false ? "Enabled" : "Disabled"}</span>
+                    </label>
+                    <button type="button" class="btn btn-secondary btn-sm btn-edit-router-model" data-id="${escapeHtml(mid)}">Edit</button>
+                    <button type="button" class="btn btn-danger btn-sm btn-delete-router-model" data-id="${escapeHtml(mid)}">Delete</button>
+                  </div>
+                </div>
+              </article>
+            `;
           })
           .join("");
 
-        return `
-          <article class="plugin-card">
-            <div class="plugin-card-top">
-              <div>
-                <div class="plugin-title-row">
-                  <h3><code>${escapeHtml(name)}</code></h3>
-                  <span class="tag tag-active">${escapeHtml(pool.ready_models ?? 0)}/${escapeHtml(pool.total_models ?? 0)} ready</span>
-                  ${fallbackBadge}
-                  <span class="tag">${escapeHtml(budget.memory_limit ?? 10)} mem &middot; ${escapeHtml(budget.max_output_tokens ?? 320)} tok &middot; ${escapeHtml(budget.shared_sprite_limit ?? 24)} sprites</span>
-                </div>
-                ${pool.description ? `<p class="plugin-desc">${escapeHtml(pool.description)}</p>` : ""}
-                <div class="router-model-chips">${chips}</div>
-              </div>
-            </div>
-          </article>
-        `;
-      })
-      .join("");
+        routerModelsList.querySelectorAll(".router-model-enable-toggle").forEach((chk) => {
+          chk.addEventListener("change", () => {
+            const mid = chk.dataset.id;
+            const m = poolRouterCache?.models?.[mid];
+            if (!m) return;
+            const lim = m.limits || {};
+            runAction(
+              () =>
+                apiJson(`/api/llm-router/models/${encodeURIComponent(mid)}`, {
+                  method: "PUT",
+                  body: JSON.stringify({
+                    provider: m.provider,
+                    model_name: m.model_name,
+                    rpm: lim.rpm ?? null,
+                    tpm: lim.tpm ?? null,
+                    rpd: lim.rpd ?? null,
+                    max_input_tokens: lim.max_input_tokens ?? null,
+                    supports_vision: m.supports_vision !== false,
+                    default_cooldown_sec: m.default_cooldown_sec ?? 60,
+                    enabled: chk.checked,
+                    pools: null,
+                  }),
+                }),
+              `Model '${mid}' ${chk.checked ? "enabled" : "disabled"}`
+            );
+          });
+        });
+
+        routerModelsList.querySelectorAll(".btn-edit-router-model").forEach((btn) => {
+          btn.addEventListener("click", () => startEditRouterModel(btn.dataset.id));
+        });
+
+        routerModelsList.querySelectorAll(".btn-delete-router-model").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const mid = btn.dataset.id;
+            runAction(
+              () => apiJson(`/api/llm-router/models/${encodeURIComponent(mid)}`, { method: "DELETE" }),
+              `Removed model '${mid}'`,
+              { button: btn, busyLabel: "Removing..." }
+            );
+          });
+        });
+      }
+    }
+
+    syncModelFormSelectors(poolRouter);
   }
 
   function renderModelsChain(chain) {
-    if (!chain || !modelsChainList) return;
-    renderPoolRouter(chain.pool_router);
-    const providers = chain.providers || [];
-    modelsCache = providers;
-    if (modelCountBadge) modelCountBadge.textContent = String(providers.length);
+    if (!chain) return;
+    const poolRouter = chain.pool_router || null;
+    renderPoolRouter(poolRouter);
+    const totalModels = Object.keys(poolRouter?.models || {}).length;
+    if (modelCountBadge) modelCountBadge.textContent = String(totalModels);
     if (modelsActivePill) {
       modelsActivePill.textContent = chain.active_brain?.banner || "Fallback: On-Device Autonomous Soul";
     }
-
-    if (!providers.length) {
-      modelsChainList.innerHTML =
-        '<p class="muted">No local/custom priority overrides configured. ByteSloth is routing through the LLM Pools above (and falls back to the On-Device Autonomous Soul Engine). Add local Ollama or custom servers below.</p>';
-      return;
-    }
-
-    modelsChainList.innerHTML = providers
-      .map((p, idx) => {
-        const cardClasses = [
-          "plugin-card",
-          p.is_active ? "active-plugin" : "",
-          !p.enabled ? "disabled-plugin" : "",
-        ]
-          .filter(Boolean)
-          .join(" ");
-        const typeLabel = p.provider_type === "gemini_native" ? "Gemini Native" : "OpenAI-Compat";
-        const activeTag = p.is_active ? '<span class="tag tag-active">ACTIVE BRAIN</span>' : "";
-        const keyInfo = p.has_api_key ? `Key: ${escapeHtml(p.api_key_masked)}` : "No API Key";
-        const errLine = p.last_error
-          ? `<div class="date-event-reason vitals-warn">Last error: ${escapeHtml(p.last_error)}</div>`
-          : "";
-
-        return `
-          <article class="${cardClasses}">
-            <div class="plugin-card-top">
-              <div>
-                <div class="plugin-title-row">
-                  <span class="prio-badge">#${escapeHtml(p.priority)}</span>
-                  <h3>${escapeHtml(p.name)}</h3>
-                  <span class="tag">${escapeHtml(typeLabel)}</span>
-                  <span class="tag tag-frame">${escapeHtml(p.model)}</span>
-                  ${formatProviderStatusBadge(p)}
-                  ${activeTag}
-                </div>
-                <p class="plugin-desc">
-                  <code>${escapeHtml(p.base_url || "native-sdk")}</code>
-                  &middot; Timeout: ${escapeHtml(p.timeout_sec)}s
-                  &middot; ${keyInfo}
-                </p>
-                ${errLine}
-              </div>
-              <div class="plugin-actions">
-                <button type="button" class="btn btn-secondary btn-icon btn-move-model"
-                  data-id="${escapeHtml(p.id)}" data-dir="up" ${idx === 0 ? "disabled" : ""}
-                  title="Move Up (Higher Priority)">&#9650;</button>
-                <button type="button" class="btn btn-secondary btn-icon btn-move-model"
-                  data-id="${escapeHtml(p.id)}" data-dir="down" ${idx === providers.length - 1 ? "disabled" : ""}
-                  title="Move Down (Lower Priority)">&#9660;</button>
-                <label class="toggle-label">
-                  <input type="checkbox" class="model-enable-toggle" data-id="${escapeHtml(p.id)}" ${p.enabled ? "checked" : ""} />
-                  <span>${p.enabled ? "Enabled" : "Disabled"}</span>
-                </label>
-                <button type="button" class="btn btn-secondary btn-sm btn-ping-model" data-id="${escapeHtml(p.id)}">Ping / Test</button>
-                <button type="button" class="btn btn-secondary btn-sm btn-edit-model" data-id="${escapeHtml(p.id)}">Edit</button>
-                <button type="button" class="btn btn-danger btn-sm btn-delete-model" data-id="${escapeHtml(p.id)}">Delete</button>
-              </div>
-            </div>
-          </article>
-        `;
-      })
-      .join("");
-
-    modelsChainList.querySelectorAll(".btn-move-model").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const id = btn.dataset.id;
-        const direction = btn.dataset.dir;
-        runAction(
-          () =>
-            apiJson(`/api/models/${encodeURIComponent(id)}/move`, {
-              method: "POST",
-              body: JSON.stringify({ direction }),
-            }),
-          `Moved provider ${direction}`,
-          { button: btn }
-        );
-      });
-    });
-
-    modelsChainList.querySelectorAll(".model-enable-toggle").forEach((chk) => {
-      chk.addEventListener("change", () => {
-        const id = chk.dataset.id;
-        const enabled = chk.checked;
-        runAction(
-          () =>
-            apiJson(`/api/models/${encodeURIComponent(id)}`, {
-              method: "PATCH",
-              body: JSON.stringify({ enabled }),
-            }),
-          `Provider ${enabled ? "enabled" : "disabled"}`
-        );
-      });
-    });
-
-    modelsChainList.querySelectorAll(".btn-ping-model").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const id = btn.dataset.id;
-        withButtonLoading(
-          btn,
-          async () => {
-            setBusy(true);
-            try {
-              const res = await apiJson(`/api/models/${encodeURIComponent(id)}/ping`, {
-                method: "POST",
-              });
-              if (res.chain) renderModelsChain(res.chain);
-              if (res.ok) {
-                showToast(`Ping OK: ${res.latency_ms} ms`);
-              } else {
-                showToast(`Ping failed (${res.latency_ms} ms): ${res.error || "Unreachable"}`);
-              }
-            } catch (err) {
-              showToast(`Ping error: ${err.message}`);
-            } finally {
-              setBusy(false);
-            }
-          },
-          "Pinging..."
-        );
-      });
-    });
-
-    modelsChainList.querySelectorAll(".btn-edit-model").forEach((btn) => {
-      btn.addEventListener("click", () => startEditModel(btn.dataset.id));
-    });
-
-    modelsChainList.querySelectorAll(".btn-delete-model").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const id = btn.dataset.id;
-        runAction(
-          () => apiJson(`/api/models/${encodeURIComponent(id)}`, { method: "DELETE" }),
-          "Removed model provider",
-          { button: btn, busyLabel: "Removing..." }
-        );
-      });
-    });
   }
 
   // ---- v2.0 Soul & Memory Inspector ----
@@ -2818,66 +3196,6 @@
     btnGotoModels.addEventListener("click", () => switchTab("models"));
   }
 
-  if (mpTypeSelect) {
-    mpTypeSelect.addEventListener("change", () => {
-      if (mpTypeSelect.value === "gemini_native") {
-        if (!mpBaseUrlInput.value.trim()) {
-          mpBaseUrlInput.value = "https://generativelanguage.googleapis.com/v1beta/openai";
-        }
-        mpModelInput.placeholder = "e.g. gemini-2.5-flash-lite";
-      } else {
-        mpBaseUrlInput.placeholder = "http://host.docker.internal:11434/v1";
-        mpModelInput.placeholder = "e.g. qwen2.5:7b or llama3.2:3b";
-      }
-    });
-  }
-
-  if (btnCancelEditModel) {
-    btnCancelEditModel.addEventListener("click", () => resetModelForm());
-  }
-
-  if (btnFetchModels) {
-    btnFetchModels.addEventListener("click", () => {
-      const provider_type = mpTypeSelect.value;
-      const base_url = mpBaseUrlInput.value.trim();
-      const api_key = mpApiKeyInput.value.trim();
-      const provider_id = mpIdInput.value.trim() || null;
-
-      withButtonLoading(
-        btnFetchModels,
-        async () => {
-          setBusy(true);
-          try {
-            const res = await apiJson("/api/models/fetch", {
-              method: "POST",
-              body: JSON.stringify({ provider_type, base_url, api_key, provider_id }),
-            });
-            const models = res.models || [];
-            if (!models.length) {
-              showToast("Endpoint responded but returned 0 models.");
-              return;
-            }
-            mpFetchedSelect.innerHTML = models
-              .map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`)
-              .join("");
-            mpFetchedSelect.style.display = "block";
-            if (!mpModelInput.value.trim()) {
-              mpModelInput.value = models[0];
-            } else if (models.includes(mpModelInput.value.trim())) {
-              mpFetchedSelect.value = mpModelInput.value.trim();
-            }
-            showToast(`Fetched ${models.length} model(s) from server!`);
-          } catch (err) {
-            showToast(`Fetch failed: ${err.message}`);
-          } finally {
-            setBusy(false);
-          }
-        },
-        "Fetching..."
-      );
-    });
-  }
-
   if (btnReloadLlmRouter) {
     btnReloadLlmRouter.addEventListener("click", () => {
       runAction(
@@ -2890,56 +3208,251 @@
     });
   }
 
-  if (mpFetchedSelect) {
-    mpFetchedSelect.addEventListener("change", () => {
-      if (mpFetchedSelect.value) {
-        mpModelInput.value = mpFetchedSelect.value;
-      }
+  if (btnResetLlmRouter) {
+    btnResetLlmRouter.addEventListener("click", () => {
+      runAction(
+        async () => {
+          await apiJson("/api/llm-router/reset", { method: "POST" });
+          if (llmRouterYamlBox) llmRouterYamlBox.style.display = "none";
+        },
+        "Reset router override to default config",
+        { button: btnResetLlmRouter, busyLabel: "Resetting..." }
+      );
     });
   }
 
-  if (modelProviderForm) {
-    modelProviderForm.addEventListener("submit", (e) => {
-      e.preventDefault();
-      const saveBtn = modelProviderForm.querySelector('button[type="submit"]');
-      const editId = mpIdInput.value.trim();
-      const payload = {
-        name: mpNameInput.value.trim(),
-        provider_type: mpTypeSelect.value,
-        base_url: mpBaseUrlInput.value.trim(),
-        model: mpModelInput.value.trim(),
-        timeout_sec: Number(mpTimeoutInput.value || 10),
-      };
-      const rawKey = mpApiKeyInput.value.trim();
-      if (rawKey || !editId) {
-        payload.api_key = rawKey;
+  if (btnToggleYamlEditor && llmRouterYamlBox) {
+    btnToggleYamlEditor.addEventListener("click", () => {
+      const opening = llmRouterYamlBox.style.display === "none";
+      if (!opening) {
+        llmRouterYamlBox.style.display = "none";
+        return;
       }
+      withButtonLoading(
+        btnToggleYamlEditor,
+        async () => {
+          setBusy(true);
+          try {
+            const res = await apiJson("/api/llm-router/yaml");
+            if (llmRouterYamlPath) llmRouterYamlPath.textContent = res.path || "./data/config/llm_router.yaml";
+            if (llmRouterYamlText) llmRouterYamlText.value = res.yaml_text || "";
+            llmRouterYamlBox.style.display = "block";
+          } catch (err) {
+            showToast(`Failed to load YAML: ${err.message}`);
+          } finally {
+            setBusy(false);
+          }
+        },
+        "Loading..."
+      );
+    });
+  }
 
-      if (editId) {
-        runAction(
-          async () => {
-            await apiJson(`/api/models/${encodeURIComponent(editId)}`, {
-              method: "PATCH",
-              body: JSON.stringify(payload),
-            });
-            resetModelForm();
-          },
-          `Updated model provider: ${payload.name}`,
-          { button: saveBtn, busyLabel: "Saving..." }
-        );
+  if (btnCancelLlmYaml && llmRouterYamlBox) {
+    btnCancelLlmYaml.addEventListener("click", () => {
+      llmRouterYamlBox.style.display = "none";
+    });
+  }
+
+  if (btnSaveLlmYaml && llmRouterYamlText) {
+    btnSaveLlmYaml.addEventListener("click", () => {
+      const yaml_text = llmRouterYamlText.value;
+      runAction(
+        async () => {
+          await apiJson("/api/llm-router/yaml", {
+            method: "PUT",
+            body: JSON.stringify({ yaml_text }),
+          });
+          if (llmRouterYamlBox) llmRouterYamlBox.style.display = "none";
+        },
+        "Validated & saved llm_router.yaml override!",
+        { button: btnSaveLlmYaml, busyLabel: "Saving..." }
+      );
+    });
+  }
+
+  if (btnNewRouterPool) {
+    btnNewRouterPool.addEventListener("click", () => openRouterPoolForm(null));
+  }
+  if (btnCancelRouterPool) {
+    btnCancelRouterPool.addEventListener("click", () => closeRouterPoolForm());
+  }
+  if (routerPoolForm) {
+    routerPoolForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const poolName = (rpOrigNameInput.value.trim() || rpNameInput.value.trim());
+      if (!poolName) return;
+      const existingWeights = poolRouterCache?.pools?.[poolName]?.weights || {};
+      const keptWeights = {};
+      poolDraftModels.forEach((mid) => {
+        if (existingWeights[mid] != null) keptWeights[mid] = existingWeights[mid];
+      });
+      runAction(
+        async () => {
+          await apiJson(`/api/llm-router/pools/${encodeURIComponent(poolName)}`, {
+            method: "PUT",
+            body: JSON.stringify({
+              models: poolDraftModels,
+              weights: keptWeights,
+              fallback_pool: rpFallbackSelect?.value || null,
+              description: rpDescriptionInput?.value.trim() || "",
+            }),
+          });
+          closeRouterPoolForm();
+        },
+        `Saved pool '${poolName}'`,
+        { button: btnSaveRouterPool, busyLabel: "Saving..." }
+      );
+    });
+  }
+
+  if (btnCancelRouterProvider) {
+    btnCancelRouterProvider.addEventListener("click", () => resetRouterProviderForm());
+  }
+  if (rprovTypeSelect) {
+    rprovTypeSelect.addEventListener("change", () => {
+      if (rprovTypeSelect.value === "openai_compatible") {
+        rprovBaseUrlInput.placeholder = "http://host.docker.internal:11434/v1";
+        rprovApiKeyEnvInput.placeholder = "e.g. OPENAI_API_KEY, OPENROUTER_API_KEY (or blank)";
+      } else if (rprovTypeSelect.value === "anthropic_compatible") {
+        rprovBaseUrlInput.placeholder = "https://api.anthropic.com/v1 (or custom proxy URL)";
+        rprovApiKeyEnvInput.placeholder = "e.g. ANTHROPIC_API_KEY";
       } else {
-        runAction(
-          async () => {
-            await apiJson("/api/models", {
-              method: "POST",
-              body: JSON.stringify(payload),
-            });
-            resetModelForm();
-          },
-          `Added ${payload.name} to priority chain!`,
-          { button: saveBtn, busyLabel: "Saving..." }
-        );
+        rprovBaseUrlInput.placeholder = "Leave blank for default endpoint";
+        rprovApiKeyEnvInput.placeholder = "e.g. GEMINI_API_KEY";
       }
+    });
+  }
+  if (routerProviderForm) {
+    routerProviderForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const pid = (rprovOrigIdInput.value.trim() || rprovIdInput.value.trim());
+      if (!pid) return;
+      const tz = rprovResetTzInput?.value.trim() || "";
+      const rt = rprovResetTimeInput?.value.trim() || "";
+      const reset_policy = tz
+        ? { timezone: tz, reset_time: rt || "00:00", buffer_minutes: 1 }
+        : null;
+      const existingEnabled = poolRouterCache?.providers?.[pid]?.enabled;
+      runAction(
+        async () => {
+          await apiJson(`/api/llm-router/providers/${encodeURIComponent(pid)}`, {
+            method: "PUT",
+            body: JSON.stringify({
+              type: rprovTypeSelect.value,
+              base_url: rprovBaseUrlInput.value.trim(),
+              api_key_env: rprovApiKeyEnvInput.value.trim(),
+              timeout_sec: Number(rprovTimeoutInput.value || 15),
+              extra_headers: parseExtraHeadersText(rprovExtraHeadersInput?.value || ""),
+              reset_policy,
+              enabled: existingEnabled !== undefined ? existingEnabled : true,
+            }),
+          });
+          resetRouterProviderForm();
+        },
+        `Saved provider '${pid}'`,
+        { button: btnSaveRouterProvider, busyLabel: "Saving..." }
+      );
+    });
+  }
+
+  if (btnCancelRouterModel) {
+    btnCancelRouterModel.addEventListener("click", () => resetRouterModelForm());
+  }
+  if (btnFetchRouterModels) {
+    btnFetchRouterModels.addEventListener("click", () => {
+      const providerId = rmodProviderSelect?.value || "";
+      if (!providerId) {
+        showToast("Select a provider first.");
+        return;
+      }
+      const prov = poolRouterCache?.providers?.[providerId];
+      withButtonLoading(
+        btnFetchRouterModels,
+        async () => {
+          setBusy(true);
+          try {
+            const res = await apiJson("/api/llm-router/providers/fetch-models", {
+              method: "POST",
+              body: JSON.stringify({
+                provider_type: prov?.type || "openai_compatible",
+                base_url: prov?.base_url || "",
+                api_key_env: prov?.api_key_env || "",
+                provider_id: providerId,
+                extra_headers: prov?.extra_headers || {},
+              }),
+            });
+            const models = res.models || [];
+            if (!models.length) {
+              showToast("Endpoint responded but returned 0 models.");
+              return;
+            }
+            if (rmodFetchedSelect) {
+              rmodFetchedSelect.innerHTML = models
+                .map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`)
+                .join("");
+              rmodFetchedSelect.style.display = "block";
+              if (!rmodNameInput.value.trim()) {
+                rmodNameInput.value = models[0];
+              } else if (models.includes(rmodNameInput.value.trim())) {
+                rmodFetchedSelect.value = rmodNameInput.value.trim();
+              }
+            }
+            showToast(`Fetched ${models.length} model(s) from '${providerId}'!`);
+          } catch (err) {
+            showToast(`Fetch failed: ${err.message}`);
+          } finally {
+            setBusy(false);
+          }
+        },
+        "Fetching..."
+      );
+    });
+  }
+  if (rmodFetchedSelect) {
+    rmodFetchedSelect.addEventListener("change", () => {
+      if (rmodFetchedSelect.value && rmodNameInput) {
+        rmodNameInput.value = rmodFetchedSelect.value;
+      }
+    });
+  }
+  if (routerModelForm) {
+    routerModelForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const mid = (rmodOrigIdInput.value.trim() || rmodIdInput.value.trim());
+      if (!mid) return;
+      const checkedPools = rmodPoolsCheckboxes
+        ? Array.from(rmodPoolsCheckboxes.querySelectorAll('input[type="checkbox"]:checked')).map(
+            (el) => el.value
+          )
+        : null;
+      const rpmVal = rmodRpmInput?.value.trim() ? Number(rmodRpmInput.value.trim()) : null;
+      const tpmVal = rmodTpmInput?.value.trim() ? Number(rmodTpmInput.value.trim()) : null;
+      const rpdVal = rmodRpdInput?.value.trim() ? Number(rmodRpdInput.value.trim()) : null;
+      const maxInVal = rmodMaxInput?.value.trim() ? Number(rmodMaxInput.value.trim()) : null;
+      const existingModelEnabled = poolRouterCache?.models?.[mid]?.model_enabled;
+      runAction(
+        async () => {
+          await apiJson(`/api/llm-router/models/${encodeURIComponent(mid)}`, {
+            method: "PUT",
+            body: JSON.stringify({
+              provider: rmodProviderSelect.value,
+              model_name: rmodNameInput.value.trim(),
+              rpm: rpmVal,
+              tpm: tpmVal,
+              rpd: rpdVal,
+              max_input_tokens: maxInVal,
+              supports_vision: rmodVisionCheckbox ? rmodVisionCheckbox.checked : true,
+              default_cooldown_sec: 60,
+              enabled: existingModelEnabled !== undefined ? existingModelEnabled : true,
+              pools: checkedPools,
+            }),
+          });
+          resetRouterModelForm();
+        },
+        `Saved model '${mid}'`,
+        { button: btnSaveRouterModel, busyLabel: "Saving..." }
+      );
     });
   }
 

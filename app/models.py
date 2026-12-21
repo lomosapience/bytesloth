@@ -6,7 +6,7 @@ import re
 import unicodedata
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 MAX_CAPTION_LENGTH = 70
 
@@ -303,3 +303,75 @@ class RotationConfigRequest(BaseModel):
     """Configure how often all-day high-priority spotlight plugins win over rotating plugins."""
 
     spotlight_every_n_cycles: int = Field(ge=1, le=20)
+
+
+# ---- Unified Generic LLM Pool Router Schemas (`./data/config/llm_router.yaml`) ----
+
+
+class RouterResetPolicyInput(BaseModel):
+    """Timezone-aware daily quota reset policy for the unified LLM router."""
+
+    timezone: str = Field(default="UTC", min_length=1, max_length=64)
+    reset_time: str = Field(default="00:00", pattern=r"^([01]\d|2[0-3]):([0-5]\d)$")
+    buffer_minutes: int = Field(default=1, ge=0, le=60)
+
+
+class RouterProviderUpsertRequest(BaseModel):
+    """Create or update a generic LLM protocol provider in the Pool Router config."""
+
+    type: str = Field(min_length=1, max_length=40)
+    base_url: str = ""
+    api_key_env: str = Field(default="", max_length=100)
+    timeout_sec: float = Field(default=15.0, ge=1.0, le=180.0)
+    extra_headers: dict[str, str] = Field(default_factory=dict)
+    reset_policy: RouterResetPolicyInput | None = None
+    enabled: bool = True
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_inline_secrets(cls, data: Any) -> Any:
+        if isinstance(data, dict) and ("api_key" in data or "secret" in data):
+            raise ValueError(
+                "Do not pass raw API keys; configure `api_key_env` with the environment variable name instead."
+            )
+        return data
+
+
+class RouterFetchModelsRequest(BaseModel):
+    """Fetch remote/local model IDs for any Pool Router protocol using `api_key_env`."""
+
+    provider_type: str = Field(default="openai_compatible", min_length=1, max_length=40)
+    base_url: str = ""
+    api_key_env: str = ""
+    provider_id: str | None = None
+    extra_headers: dict[str, str] = Field(default_factory=dict)
+
+
+class RouterModelUpsertRequest(BaseModel):
+    """Create or update a model entry and its optional limits/pool memberships."""
+
+    provider: str = Field(min_length=1, max_length=64)
+    model_name: str = Field(min_length=1, max_length=180)
+    rpm: int | None = Field(default=None, ge=1)
+    tpm: int | None = Field(default=None, ge=1000)
+    rpd: int | None = Field(default=None, ge=1)
+    max_input_tokens: int | None = Field(default=None, ge=100)
+    supports_vision: bool = True
+    default_cooldown_sec: float = Field(default=60.0, ge=1.0, le=3600.0)
+    enabled: bool = True
+    pools: list[str] | None = None
+
+
+class RouterPoolUpsertRequest(BaseModel):
+    """Create or update a routing pool and its model list/weights/fallback."""
+
+    models: list[str] = Field(default_factory=list)
+    weights: dict[str, int] = Field(default_factory=dict)
+    fallback_pool: str | None = None
+    description: str = Field(default="", max_length=240)
+
+
+class RouterYamlUpdateRequest(BaseModel):
+    """Replace `./data/config/llm_router.yaml` after full Pydantic validation."""
+
+    yaml_text: str = Field(min_length=1)

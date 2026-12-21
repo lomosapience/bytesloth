@@ -29,6 +29,11 @@ from app.models import (
     PreviewRequest,
     ProposalStatusRequest,
     RotationConfigRequest,
+    RouterFetchModelsRequest,
+    RouterModelUpsertRequest,
+    RouterPoolUpsertRequest,
+    RouterProviderUpsertRequest,
+    RouterYamlUpdateRequest,
     SimulateIsolationRequest,
     SimulateReconnectionRequest,
 )
@@ -469,6 +474,157 @@ def create_app(
             raise HTTPException(status_code=400, detail=f"Invalid LLM router config: {exc}") from exc
         return {
             "ok": True,
+            "pool_router": status,
+            "chain": router.get_chain_payload(),
+        }
+
+    @app.post("/api/llm-router/reset")
+    async def reset_llm_router_override() -> dict[str, Any]:
+        router = app.state.service.model_router
+        try:
+            status = router.reset_pool_router_override()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "ok": True,
+            "pool_router": status,
+            "chain": router.get_chain_payload(),
+        }
+
+    @app.get("/api/llm-router/yaml")
+    async def get_llm_router_yaml() -> dict[str, Any]:
+        router = app.state.service.model_router
+        path_str, yaml_text = router.get_router_yaml_text()
+        return {"ok": True, "path": path_str, "yaml_text": yaml_text}
+
+    @app.put("/api/llm-router/yaml")
+    async def save_llm_router_yaml(req: RouterYamlUpdateRequest) -> dict[str, Any]:
+        router = app.state.service.model_router
+        try:
+            status = router.save_router_yaml_text(req.yaml_text)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid router YAML: {exc}") from exc
+        return {
+            "ok": True,
+            "pool_router": status,
+            "chain": router.get_chain_payload(),
+        }
+
+    @app.post("/api/llm-router/providers/fetch-models")
+    async def fetch_llm_router_provider_models(req: RouterFetchModelsRequest) -> dict[str, Any]:
+        router = app.state.service.model_router
+        try:
+            models = await router.fetch_router_provider_models(req)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Could not fetch models from provider: {type(exc).__name__}: {exc}",
+            ) from exc
+        return {"ok": True, "models": models}
+
+    @app.put("/api/llm-router/providers/{provider_id}")
+    async def upsert_llm_router_provider(
+        provider_id: str, req: RouterProviderUpsertRequest
+    ) -> dict[str, Any]:
+        router = app.state.service.model_router
+        try:
+            status = router.upsert_router_provider(provider_id, req)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "ok": True,
+            "provider_id": provider_id,
+            "pool_router": status,
+            "chain": router.get_chain_payload(),
+        }
+
+    @app.delete("/api/llm-router/providers/{provider_id}")
+    async def delete_llm_router_provider(provider_id: str) -> dict[str, Any]:
+        router = app.state.service.model_router
+        try:
+            status = router.delete_router_provider(provider_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "ok": True,
+            "deleted": provider_id,
+            "pool_router": status,
+            "chain": router.get_chain_payload(),
+        }
+
+    @app.post("/api/llm-router/providers/{provider_id}/ping")
+    async def ping_llm_router_provider(provider_id: str) -> dict[str, Any]:
+        router = app.state.service.model_router
+        try:
+            res = await router.ping_router_provider(provider_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {**res, "pool_router": router.get_pool_router_status()}
+
+    @app.put("/api/llm-router/models/{model_id}")
+    async def upsert_llm_router_model(
+        model_id: str, req: RouterModelUpsertRequest
+    ) -> dict[str, Any]:
+        router = app.state.service.model_router
+        try:
+            status = router.upsert_router_model(model_id, req)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "ok": True,
+            "model_id": model_id,
+            "pool_router": status,
+            "chain": router.get_chain_payload(),
+        }
+
+    @app.delete("/api/llm-router/models/{model_id}")
+    async def delete_llm_router_model(model_id: str) -> dict[str, Any]:
+        router = app.state.service.model_router
+        try:
+            status = router.delete_router_model(model_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "ok": True,
+            "deleted": model_id,
+            "pool_router": status,
+            "chain": router.get_chain_payload(),
+        }
+
+    @app.put("/api/llm-router/pools/{pool_name}")
+    async def upsert_llm_router_pool(
+        pool_name: str, req: RouterPoolUpsertRequest
+    ) -> dict[str, Any]:
+        router = app.state.service.model_router
+        try:
+            status = router.upsert_router_pool(pool_name, req)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "ok": True,
+            "pool_name": pool_name,
+            "pool_router": status,
+            "chain": router.get_chain_payload(),
+        }
+
+    @app.delete("/api/llm-router/pools/{pool_name}")
+    async def delete_llm_router_pool(pool_name: str) -> dict[str, Any]:
+        router = app.state.service.model_router
+        try:
+            status = router.delete_router_pool(pool_name)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "ok": True,
+            "deleted": pool_name,
             "pool_router": status,
             "chain": router.get_chain_payload(),
         }

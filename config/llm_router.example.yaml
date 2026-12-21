@@ -1,8 +1,8 @@
 # Example Multi-Provider ByteSloth LLM Router Config
 #
-# Demonstrates mixing local Ollama, Groq, OpenRouter, and Gemini inside shared pools
-# without changing a single line of Python. Copy to `config/llm_router.yaml` (or set
-# `LLM_ROUTER_CONFIG=config/llm_router.example.yaml`) and export the referenced env vars.
+# Demonstrates mixing local Ollama, Groq, OpenRouter, Gemini, and Anthropic-compatible
+# endpoints inside shared pools without changing a single line of Python. Copy to
+# `config/llm_router.yaml` (or `./data/config/llm_router.yaml`) and export env vars.
 
 version: 1
 
@@ -50,14 +50,25 @@ providers:
       reset_time: "00:00"
       buffer_minutes: 1
 
+  anthropic_gateway:
+    type: anthropic_compatible
+    base_url: "https://api.anthropic.com/v1"
+    api_key_env: ANTHROPIC_API_KEY
+    timeout_sec: 20
+
 models:
   ollama-qwen2.5-7b:
     provider: local_ollama
     model_name: qwen2.5:7b
-    rpm: 60
-    tpm: 128000
-    rpd: 100000
+    # Leave rpm / tpm / rpd omitted (or null) for uncapped local servers
     supports_vision: false
+
+  anthropic-haiku:
+    provider: anthropic_gateway
+    model_name: claude-haiku-4-5
+    rpm: 50
+    tpm: 50000
+    supports_vision: true
 
   groq-llama-3.3-70b:
     provider: groq
@@ -89,6 +100,7 @@ pools:
     description: "Deep daily reflection mixing OpenRouter + Gemini"
     models:
       - openrouter-deepseek-r1
+      - anthropic-haiku
       - gemini-3.5-flash-lite
     fallback_pool: smart
 
