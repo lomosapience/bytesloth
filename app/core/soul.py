@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import json
 import logging
+import random
 import uuid
+from collections import Counter
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -31,6 +34,72 @@ MAX_CORE_MEMORIES = 40
 MAX_EPISODIC_ENTRIES = 250
 MAX_CAPTIONS_PER_BUCKET = 12
 LOCAL_BRAIN_MAX_CABIN_FEVER = 30
+
+STREAK_BREAK_THRESHOLD = 20
+BOREDOM_BREAK_THRESHOLD = 80
+STREAK_EVAL_WINDOW = 40
+
+STREAK_SHUFFLE_WEIGHTS: dict[str, int] = {
+    "stockholm_transit": 4,
+    "weekend_dj": 4,
+    "tech_radar": 4,
+    "tarantino_fan": 3,
+    "daily_hobbies": 3,
+    "swedish_fika": 3,
+    "iss_overhead": 2,
+    "solar_flare": 2,
+    "fc_barcelona": 2,
+    "weather_outfits": 2,
+    "core_hoodie": 1,
+}
+
+STREAK_SHUFFLE_EXCLUDED: frozenset[str] = frozenset(
+    {"system_vitals", "perimeter_defender", "direct_chat", "core"}
+)
+
+SHUFFLE_PLUGIN_BADGES: dict[str, str] = {
+    "stockholm_transit": "SL",
+    "weekend_dj": "DJ",
+    "tech_radar": "RADAR",
+    "tarantino_fan": "QT",
+    "daily_hobbies": "HOBBY",
+    "swedish_fika": "FIKA",
+    "iss_overhead": "ISS",
+    "solar_flare": "SOLAR",
+    "fc_barcelona": "BARCA",
+    "weather_outfits": "STHLM",
+    "core_hoodie": "DESK",
+}
+
+SHUFFLE_PLUGIN_QUIPS: dict[str, tuple[str, ...]] = {
+    "stockholm_transit": (
+        "Checking Stockholm SL train departures for a change of pace.",
+        "Tunnelbana check: swapping desk routine for Stockholm transit.",
+        "Any SL delays out there? Giving the Stockholm commute a look.",
+    ),
+    "weekend_dj": (
+        "Queueing fresh synthwave vinyl to break this desk monotony.",
+        "Turntable check: spinning chill beats for late coding flow.",
+        "Dropping a fresh beat on the desk instead of staring at logs.",
+    ),
+    "tech_radar": (
+        "Pivoting to tech radar: scanning commits and release notes.",
+        "Radar sweep: checking what engineers are shipping right now.",
+        "Breaking the loop to scan fresh open-source tech headlines.",
+    ),
+    "tarantino_fan": (
+        "Intermission quote cue: black coffee, no sugar, pure QT vibe.",
+        "Cut to a 35mm cinema interlude before the next diff.",
+    ),
+    "daily_hobbies": (
+        "Stepping away from one-note logs for a quick hobby reset.",
+        "Quick mental reset: stretching legs and clearing stale state.",
+    ),
+    "swedish_fika": (
+        "Breaking the streak with Swedish fika and black filter coffee.",
+        "Pausing the loop for dark roast filter coffee, zero sugar.",
+    ),
+}
 
 COZY_MORALE_PLUGINS: frozenset[str] = frozenset(
     {"swedish_fika", "tarantino_fan", "weekend_dj", "daily_hobbies", "iss_overhead", "solar_flare"}
@@ -436,6 +505,30 @@ class OfflineDeckOutput(BaseModel):
     weekend: list[str] = Field(default_factory=list)
     cabin_fever_mild: list[str] = Field(default_factory=list)
     cabin_fever_deep: list[str] = Field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
+class StreakAssessment:
+    """Zero-overhead snapshot of recent plugin/emotion streaks and boredom."""
+
+    current_plugin: str | None
+    plugin_streak: int
+    current_emotion: str | None
+    emotion_streak: int
+    boredom_score: int
+    should_break: bool
+    reason: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class StreakBreakPlan:
+    """Actionable streak-breaking directive chosen for the next cycle."""
+
+    assessment: StreakAssessment
+    action: Literal["none", "plugin_shuffle", "core_memory", "shuffle_with_memory"] = "none"
+    shuffled_plugin_id: str | None = None
+    recalled_memory: CoreMemory | None = None
+    memory_caption: str = ""
 
 
 class SoulEngine:
@@ -907,7 +1000,292 @@ class SoulEngine:
                 k: {"label": cs.label, "kind": cs.kind, "value": cs.value}
                 for k, cs in self.identity.custom_stats.items()
             }
+        streak = self.assess_streak_and_boredom()
+        if streak.should_break:
+            payload["streak_alert"] = {
+                "plugin_streak": streak.plugin_streak,
+                "emotion_streak": streak.emotion_streak,
+                "boredom_score": streak.boredom_score,
+                "reason": streak.reason,
+            }
         return payload
+
+    # ---- Autonomous Streak-Breaking & Memory Recall Heuristic (Zero-RAM overhead) ----
+
+    def assess_streak_and_boredom(
+        self,
+        *,
+        window: int = STREAK_EVAL_WINDOW,
+        plugin_streak_threshold: int = STREAK_BREAK_THRESHOLD,
+        emotion_streak_threshold: int = STREAK_BREAK_THRESHOLD,
+        boredom_threshold: int = BOREDOM_BREAK_THRESHOLD,
+    ) -> StreakAssessment:
+        """Compute active plugin/emotion streaks and boredom directly from in-memory episodic logs."""
+        win = max(1, int(window))
+        scan_cap = max(win, int(plugin_streak_threshold) + 2, int(emotion_streak_threshold) + 2)
+
+        current_plugin: str | None = None
+        current_emotion: str | None = None
+        plugin_streak = 0
+        emotion_streak = 0
+        plugin_streak_open = True
+        emotion_streak_open = True
+
+        plugin_counts: Counter[str] = Counter()
+        emotion_counts: Counter[str] = Counter()
+        seen_caps: set[str] = set()
+        total = 0
+        run_em: str | None = None
+        run_len = 0
+        longest_emotion_streak = 0
+        scanned = 0
+
+        for entry in self._episodic:
+            if entry.emotion == "sleep":
+                continue
+            scanned += 1
+            if scanned > scan_cap:
+                break
+
+            em_key = f"{entry.plugin_id}/{entry.emotion}"
+            if current_plugin is None:
+                current_plugin = entry.plugin_id
+                current_emotion = em_key
+                plugin_streak = 1
+                emotion_streak = 1
+            else:
+                if plugin_streak_open:
+                    if entry.plugin_id == current_plugin:
+                        plugin_streak += 1
+                    else:
+                        plugin_streak_open = False
+                if emotion_streak_open:
+                    if em_key == current_emotion:
+                        emotion_streak += 1
+                    else:
+                        emotion_streak_open = False
+
+            if total < win:
+                total += 1
+                plugin_counts[entry.plugin_id] += 1
+                emotion_counts[em_key] += 1
+                cap_low = (entry.caption or "").strip().lower()
+                if cap_low:
+                    seen_caps.add(cap_low)
+                if em_key == run_em:
+                    run_len += 1
+                else:
+                    run_em = em_key
+                    run_len = 1
+                if run_len > longest_emotion_streak:
+                    longest_emotion_streak = run_len
+            elif not plugin_streak_open and not emotion_streak_open:
+                break
+
+        boredom_score = 0
+        if total >= 3:
+            top_plugin_cnt = max(plugin_counts.values()) if plugin_counts else 0
+            top_emotion_cnt = max(emotion_counts.values()) if emotion_counts else 0
+            dominant_plugin_pct = round((top_plugin_cnt / total) * 100)
+            dominant_emotion_pct = round((top_emotion_cnt / total) * 100)
+            diversity_ratio = round(len(seen_caps) / total, 2)
+            boredom_score = min(
+                100,
+                max(
+                    0,
+                    int(
+                        round(
+                            dominant_emotion_pct * 0.45
+                            + dominant_plugin_pct * 0.25
+                            + min(30, max(0, longest_emotion_streak - 1) * 7)
+                            + (1.0 - diversity_ratio) * 25
+                        )
+                    ),
+                ),
+            )
+
+        reasons: list[str] = []
+        if plugin_streak > plugin_streak_threshold:
+            reasons.append(f"plugin '{current_plugin}' streak {plugin_streak} > {plugin_streak_threshold}")
+        if emotion_streak > emotion_streak_threshold:
+            reasons.append(f"emotion '{current_emotion}' streak {emotion_streak} > {emotion_streak_threshold}")
+        if boredom_score > boredom_threshold:
+            reasons.append(f"boredom {boredom_score}/100 > {boredom_threshold}")
+
+        return StreakAssessment(
+            current_plugin=current_plugin,
+            plugin_streak=plugin_streak,
+            current_emotion=current_emotion,
+            emotion_streak=emotion_streak,
+            boredom_score=boredom_score,
+            should_break=bool(reasons),
+            reason="; ".join(reasons),
+        )
+
+    def select_weighted_shuffle_plugin(
+        self,
+        *,
+        current_plugin: str,
+        active_plugins: list[str] | tuple[str, ...],
+        recent_plugins: list[str] | tuple[str, ...] | None = None,
+        seed: int | None = None,
+    ) -> str | None:
+        """Pick an alternate active plugin using weighted shuffle biased away from recent repeats."""
+        candidates: list[str] = []
+        seen: set[str] = set()
+        for raw_pid in active_plugins:
+            pid = str(raw_pid or "").strip()
+            if not pid or pid in seen or pid == current_plugin or pid in STREAK_SHUFFLE_EXCLUDED:
+                continue
+            seen.add(pid)
+            candidates.append(pid)
+
+        if not candidates:
+            return None
+        if len(candidates) == 1:
+            return candidates[0]
+
+        if recent_plugins is None:
+            recent_list = [e.plugin_id for e in self._episodic if e.emotion != "sleep"][:3]
+        else:
+            recent_list = [str(p) for p in recent_plugins[:3]]
+        recent_set = set(recent_list)
+
+        weights = [
+            max(1, STREAK_SHUFFLE_WEIGHTS.get(pid, 2) // (2 if pid in recent_set else 1))
+            for pid in candidates
+        ]
+        effective_seed = (
+            int(seed)
+            if seed is not None
+            else (self.identity.total_thoughts * 31 + len(self._episodic) * 17 + self.identity.morale)
+        )
+        return random.Random(effective_seed).choices(candidates, weights=weights, k=1)[0]
+
+    def recall_core_memory_caption(
+        self,
+        *,
+        recent_captions: list[str] | tuple[str, ...] = (),
+        avoid_candle_cliche: bool = False,
+        seed: int | None = None,
+    ) -> tuple[CoreMemory | None, str]:
+        """Select a rotated CoreMemory and format it strictly < 70 plain ASCII chars."""
+        if not self.memories:
+            return None, ""
+
+        prefixes = ("Memory: ", "Recall: ", "Core note: ", "Flashback: ")
+        recent_lower = {sanitize_caption(c, max_length=70).lower() for c in recent_captions if c}
+        recent_heads = [
+            sanitize_caption(c, max_length=70).lower()[:24]
+            for c in list(recent_captions)[:4]
+            if len(str(c).strip()) >= 12
+        ]
+
+        start = (self.identity.total_thoughts if seed is None else abs(int(seed))) % len(self.memories)
+        first_valid: tuple[CoreMemory, str] | None = None
+
+        for offset in range(len(self.memories)):
+            mem = self.memories[(start + offset) % len(self.memories)]
+            raw_text = (mem.text or "").strip()
+            if not raw_text:
+                continue
+            if avoid_candle_cliche and self._has_candle_hygge_imagery(raw_text):
+                continue
+            prefix = prefixes[(start + offset) % len(prefixes)]
+            formatted = sanitize_caption(f"{prefix}{raw_text}", max_length=69)
+            if not formatted or (avoid_candle_cliche and self._has_candle_hygge_imagery(formatted)):
+                continue
+
+            if first_valid is None:
+                first_valid = (mem, formatted)
+
+            f_low = formatted.lower()
+            if f_low in recent_lower:
+                continue
+            if any(h in f_low or f_low[:24] in h for h in recent_heads if len(h) >= 12):
+                continue
+            return mem, formatted
+
+        return first_valid if first_valid is not None else (None, "")
+
+    def plan_streak_break(
+        self,
+        *,
+        current_plugin_id: str,
+        active_plugins: list[str] | tuple[str, ...] = (),
+        recent_captions: list[str] | tuple[str, ...] = (),
+        avoid_candle_cliche: bool = False,
+        seed: int | None = None,
+    ) -> StreakBreakPlan:
+        """Decide whether and how to break a long plugin/emotion streak or high boredom cycle."""
+        assessment = self.assess_streak_and_boredom()
+        if not assessment.should_break:
+            return StreakBreakPlan(assessment=assessment, action="none")
+
+        shuffled = self.select_weighted_shuffle_plugin(
+            current_plugin=current_plugin_id,
+            active_plugins=active_plugins,
+            seed=seed,
+        )
+        mem, mem_cap = self.recall_core_memory_caption(
+            recent_captions=recent_captions,
+            avoid_candle_cliche=avoid_candle_cliche,
+            seed=seed,
+        )
+
+        if assessment.plugin_streak > STREAK_BREAK_THRESHOLD and shuffled:
+            if mem is not None and mem_cap and (self.identity.total_thoughts % 2 == 1):
+                return StreakBreakPlan(
+                    assessment=assessment,
+                    action="shuffle_with_memory",
+                    shuffled_plugin_id=shuffled,
+                    recalled_memory=mem,
+                    memory_caption=mem_cap,
+                )
+            return StreakBreakPlan(
+                assessment=assessment,
+                action="plugin_shuffle",
+                shuffled_plugin_id=shuffled,
+                recalled_memory=mem,
+                memory_caption=mem_cap,
+            )
+
+        if shuffled and mem is not None and mem_cap:
+            if self.identity.total_thoughts % 2 == 0:
+                return StreakBreakPlan(
+                    assessment=assessment,
+                    action="plugin_shuffle",
+                    shuffled_plugin_id=shuffled,
+                    recalled_memory=mem,
+                    memory_caption=mem_cap,
+                )
+            return StreakBreakPlan(
+                assessment=assessment,
+                action="core_memory",
+                shuffled_plugin_id=None,
+                recalled_memory=mem,
+                memory_caption=mem_cap,
+            )
+
+        if shuffled:
+            return StreakBreakPlan(
+                assessment=assessment,
+                action="plugin_shuffle",
+                shuffled_plugin_id=shuffled,
+                recalled_memory=mem,
+                memory_caption=mem_cap,
+            )
+
+        if mem is not None and mem_cap:
+            return StreakBreakPlan(
+                assessment=assessment,
+                action="core_memory",
+                shuffled_plugin_id=None,
+                recalled_memory=mem,
+                memory_caption=mem_cap,
+            )
+
+        return StreakBreakPlan(assessment=assessment, action="none")
 
     # ---- Episodic Recording & Core Memories ----
 
@@ -1337,6 +1715,9 @@ class SoulEngine:
         recent_captions: list[str],
         ambient_data: dict[str, Any] | None = None,
         plugin_fallbacks: list[str] | None = None,
+        streak_status: StreakAssessment | None = None,
+        shuffled_plugin_id: str | None = None,
+        recalled_memory: CoreMemory | None = None,
     ) -> str:
         """Build a fresh, context-aware offline caption from telemetry, memories, replay bank, and deck."""
         amb = ambient_data or {}
@@ -1352,6 +1733,37 @@ class SoulEngine:
                 "cabin_fever_deep" if stage == "deep" else "cabin_fever_mild",
                 recent_captions,
             )
+
+        if streak_status is not None and streak_status.should_break:
+            break_leads: list[str] = []
+            if recalled_memory is not None and (recalled_memory.text or "").strip():
+                mem_formatted = sanitize_caption(f"Memory: {recalled_memory.text}", max_length=69)
+                if mem_formatted and not (
+                    avoid_candle_cliche and self._has_candle_hygge_imagery(mem_formatted)
+                ):
+                    break_leads.append(mem_formatted)
+            if shuffled_plugin_id:
+                break_leads.extend(self.get_plugin_replay_captions(shuffled_plugin_id, limit=6))
+                break_leads.extend(SHUFFLE_PLUGIN_QUIPS.get(shuffled_plugin_id, ()))
+
+            cleaned_break: list[str] = []
+            seen_break: set[str] = set()
+            for raw_b in break_leads:
+                cb = sanitize_caption(str(raw_b), max_length=69)
+                if not cb or cb.lower() in seen_break:
+                    continue
+                if avoid_candle_cliche and self._has_candle_hygge_imagery(cb):
+                    continue
+                seen_break.add(cb.lower())
+                cleaned_break.append(cb)
+
+            if cleaned_break:
+                off_b = self.identity.total_thoughts % len(cleaned_break)
+                rotated_b = cleaned_break[off_b:] + cleaned_break[:off_b]
+                for cb in rotated_b:
+                    if cb.lower() not in recent_lower:
+                        return cb
+                return rotated_b[0]
 
         candidates: list[str] = []
         network_online = amb.get("online") is not False
@@ -1586,6 +1998,7 @@ class SoulEngine:
         """Compact Autonomous Soul readiness summary for Evolution Engine & Admin Dashboard."""
         deck_counts = {k: len(v) for k, v in self.deck.captions.items()}
         replay_count = len({e.caption.lower() for e in self._episodic if e.used_llm and e.caption})
+        streak = self.assess_streak_and_boredom()
         return {
             "offline_deck_total": sum(deck_counts.values()),
             "offline_deck_by_bucket": deck_counts,
@@ -1596,6 +2009,10 @@ class SoulEngine:
             "offline_minutes": self.identity.offline_minutes,
             "cabin_fever": self.identity.cabin_fever,
             "cabin_fever_stage": self.cabin_fever_stage(),
+            "current_plugin_streak": streak.plugin_streak,
+            "current_emotion_streak": streak.emotion_streak,
+            "boredom_score": streak.boredom_score,
+            "streak_break_active": streak.should_break,
         }
 
     async def run_reflection(self, router: ModelRouter) -> dict[str, Any]:

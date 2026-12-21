@@ -398,3 +398,332 @@ def test_evolved_persona_black_coffee_late_night_and_holiday_anti_cliche(tmp_pat
     assert "VARIETY GUARD" in prompt_text
     assert "silent compilers" in prompt_text.lower()
     assert "black filter coffee" in prompt_text.lower()
+
+
+def test_soul_streak_assessment_weighted_shuffle_and_memory_recall(tmp_path: Path) -> None:
+    from app.core.soul import (
+        SHUFFLE_PLUGIN_QUIPS,
+        STREAK_SHUFFLE_EXCLUDED,
+    )
+
+    # All built-in shuffle quips must stay strictly < 70 plain ASCII chars with no candle/hygge tokens
+    for pid, quips in SHUFFLE_PLUGIN_QUIPS.items():
+        assert quips, f"Empty quips for {pid}"
+        for q in quips:
+            assert len(q) < 70, f"Quip too long ({len(q)}): {q!r}"
+            assert q.isascii(), f"Non-ASCII quip: {q!r}"
+            assert not SoulEngine._has_candle_hygge_imagery(q)
+
+    # 1. Exact boundary: 20 consecutive plugin transitions with varied emotions & captions -> no break
+    soul = SoulEngine(tmp_path / "soul_boundary")
+    emotions = ["smug", "coding", "coffee", "idea", "vibing"]
+    for i in range(20):
+        soul.record_thought(
+            trigger="scheduled",
+            plugin_id="core_hoodie",
+            emotion=emotions[i % len(emotions)],
+            caption=f"Distinct thought number {i} on the Stockholm desk.",
+        )
+    a20 = soul.assess_streak_and_boredom()
+    assert a20.plugin_streak == 20
+    assert a20.boredom_score <= 80
+    assert a20.should_break is False
+
+    # 2. 21st transition on the same plugin crosses > 20 -> triggers break
+    soul.record_thought(
+        trigger="scheduled",
+        plugin_id="core_hoodie",
+        emotion=emotions[20 % len(emotions)],
+        caption="Distinct thought number 20 on the Stockholm desk.",
+    )
+    a21 = soul.assess_streak_and_boredom()
+    assert a21.plugin_streak == 21
+    assert a21.should_break is True
+    assert "plugin" in a21.reason
+    assert soul.get_autonomous_health_summary()["streak_break_active"] is True
+
+    # 3. 21 consecutive identical emotions triggers emotion streak break (and sleep entries are ignored)
+    soul_em = SoulEngine(tmp_path / "soul_em")
+    for i in range(21):
+        soul_em.record_thought(
+            trigger="scheduled",
+            plugin_id="tarantino_fan",
+            emotion="pulp_fiction",
+            caption=f"Tarantino watch session #{i} with black filter coffee.",
+        )
+    for _ in range(5):
+        soul_em.record_thought(
+            trigger="sleep",
+            plugin_id="core_hoodie",
+            emotion="sleep",
+            caption="Zzz... defragging brain.",
+        )
+    a_em = soul_em.assess_streak_and_boredom()
+    assert a_em.emotion_streak == 21
+    assert a_em.should_break is True
+    assert "emotion" in a_em.reason
+
+    # 4. Pure sleep entries do NOT trigger streak breaking
+    soul_sleep = SoulEngine(tmp_path / "soul_sleep")
+    for i in range(25):
+        soul_sleep.record_thought(
+            trigger="sleep",
+            plugin_id="core_hoodie",
+            emotion="sleep",
+            caption=f"Sleep cycle {i}",
+        )
+    a_sleep = soul_sleep.assess_streak_and_boredom()
+    assert a_sleep.plugin_streak == 0
+    assert a_sleep.should_break is False
+
+    # 5. High boredom (> 80) triggers early even with only 6 entries
+    soul_bored = SoulEngine(tmp_path / "soul_bored")
+    for _ in range(6):
+        soul_bored.record_thought(
+            trigger="scheduled",
+            plugin_id="core_hoodie",
+            emotion="bored",
+            caption="Same old line again.",
+        )
+    a_bored = soul_bored.assess_streak_and_boredom()
+    assert a_bored.boredom_score > 80
+    assert a_bored.should_break is True
+
+    # 6. Weighted shuffle excludes current & critical/non-shuffle namespaces, favors priority plugins
+    pool = [
+        "core_hoodie",
+        "stockholm_transit",
+        "weekend_dj",
+        "tech_radar",
+        "system_vitals",
+        "perimeter_defender",
+        "direct_chat",
+        "core",
+    ]
+    picks = [
+        soul.select_weighted_shuffle_plugin(
+            current_plugin="core_hoodie",
+            active_plugins=pool,
+            recent_plugins=[],
+            seed=s,
+        )
+        for s in range(60)
+    ]
+    assert all(p not in STREAK_SHUFFLE_EXCLUDED and p != "core_hoodie" for p in picks)
+    assert len(set(picks)) >= 2
+    assert any(p in {"stockholm_transit", "weekend_dj", "tech_radar"} for p in picks)
+
+    # 7. Core memory recall strips emojis, enforces strictly < 70 plain ASCII, rotates & avoids candles
+    soul.add_memory("Glowing candle hygge ritual in winter.", category="routine")
+    soul.add_memory(
+        "Built a clean Pi Zero diff at 02:15 with black coffee ☕🚀 and zero merge conflicts!",
+        category="coding",
+    )
+    soul.add_memory("Watched SL commuter trains glide past Stockholm Central.", category="routine")
+    _, c1 = soul.recall_core_memory_caption(recent_captions=[], avoid_candle_cliche=True, seed=0)
+    assert c1 and len(c1) < 70 and c1.isascii()
+    assert "candle" not in c1.lower() and "hygge" not in c1.lower()
+    _, c2 = soul.recall_core_memory_caption(recent_captions=[c1], avoid_candle_cliche=True, seed=0)
+    assert c2 and len(c2) < 70 and c2.isascii()
+    assert c2 != c1
+
+
+def test_brain_streak_breaker_offline_online_and_guardrails(tmp_path: Path) -> None:
+    from app.core.brain import SlothBrain
+    from app.core.plugin_base import PluginContext, PluginManifest
+    from app.core.plugin_manager import LoadedPlugin, ResolvedContext
+    from app.core.sprite_registry import SpriteRegistry
+    from app.models import ActiveFrameState
+
+    # Build lightweight dummy sprite files for active shuffle plugins (no PIL buffers kept in RAM)
+    plugins_root = tmp_path / "plugins"
+    test_plugins: dict[str, LoadedPlugin] = {}
+    for pid, sprites in (
+        ("core_hoodie", {"bored": "Bored", "coding": "Coding", "coffee": "Coffee", "sleep": "Sleep"}),
+        ("stockholm_transit", {"bus_driver": "Bus driver", "captain": "Ferry captain"}),
+        ("weekend_dj", {"vibing": "Turntable groove", "chill": "Chill set"}),
+        ("tech_radar", {"scanning": "Scanning PRs", "alert": "Release radar"}),
+        ("system_vitals", {"overheat": "Pi CPU overheat alert"}),
+    ):
+        sdir = plugins_root / pid / "sprites"
+        sdir.mkdir(parents=True, exist_ok=True)
+        for sid in sprites:
+            (sdir / f"{sid}.png").write_bytes(b"PNG")
+        manifest = PluginManifest(id=pid, name=pid.replace("_", " ").title(), sprites=sprites)
+        test_plugins[pid] = LoadedPlugin(
+            plugin=None,  # type: ignore[arg-type]
+            manifest=manifest,
+            plugin_dir=plugins_root / pid,
+            enabled=True,
+            settings={},
+        )
+
+    registry = SpriteRegistry()
+    registry.rebuild(plugins=test_plugins)
+
+    cfg = Settings(
+        data_dir=str(tmp_path / "data"),
+        gemini_api_key="",
+        llm_base_url="",
+        llm_model="",
+    )
+
+    # A. Offline streak > 20 -> weighted shuffle switches into alternate plugin with < 70 ASCII caption
+    soul_a = SoulEngine(cfg.data_path / "soul_a")
+    soul_a.add_memory("Debugging late Stockholm kernel diffs on black filter coffee.", category="coding")
+    for i in range(21):
+        soul_a.record_thought(
+            trigger="scheduled",
+            plugin_id="core_hoodie",
+            emotion="bored",
+            caption=f"Waiting for something interesting #{i}.",
+        )
+    brain_a = SlothBrain(cfg, soul=soul_a, sprite_registry=registry)
+    ctx_idle = ResolvedContext(
+        timestamp_iso="2026-12-21T11:30:00+01:00",
+        local_time_str="11:30",
+        local_date_str="Mon 21 Dec",
+        day_of_week="Monday",
+        hour=11,
+        is_sleep_time=False,
+        active_plugin_id="core_hoodie",
+        active_plugin_name="Core Hoodie",
+        active_context=PluginContext(
+            badge="DESK",
+            summary="Quiet Monday desk loop.",
+            preferred_emotion="bored",
+            fallback_captions=["Nothing new on the desk."],
+        ),
+        ambient_data={"online": True},
+    )
+    prev_stuck = ActiveFrameState(
+        plugin_id="core_hoodie",
+        plugin_name="Core Hoodie",
+        emotion="bored",
+        caption="Waiting for something interesting #20.",
+    )
+    res_offline = asyncio.run(
+        brain_a.decide(
+            ctx_idle,
+            test_plugins["core_hoodie"],
+            recent_captions=["Waiting for something interesting #20."],
+            previous_state=prev_stuck,
+        )
+    )
+    assert res_offline.frame_state.plugin_id in {"stockholm_transit", "weekend_dj", "tech_radar"}
+    assert len(res_offline.frame_state.caption) < 70
+    assert res_offline.frame_state.caption.isascii()
+    assert "Streak-break" in res_offline.reason
+
+    # B. High boredom (> 80) with core memories and NO alternate plugins -> injects recalled core memory & rotates emotion
+    soul_b = SoulEngine(cfg.data_path / "soul_b")
+    soul_b.add_memory("Saved the homelab build with zero-sugar black filter coffee.", category="coding")
+    for _ in range(6):
+        soul_b.record_thought(
+            trigger="scheduled",
+            plugin_id="core_hoodie",
+            emotion="bored",
+            caption="Static idle desk loop.",
+        )
+    brain_b = SlothBrain(cfg, soul=soul_b, sprite_registry=None)
+    res_mem = asyncio.run(
+        brain_b.decide(
+            ctx_idle,
+            test_plugins["core_hoodie"],
+            recent_captions=["Static idle desk loop."],
+            previous_state=prev_stuck,
+            active_plugins=[],
+        )
+    )
+    assert res_mem.frame_state.plugin_id == "core_hoodie"
+    assert res_mem.frame_state.emotion != "bored"
+    assert "black filter coffee" in res_mem.frame_state.caption.lower()
+    assert len(res_mem.frame_state.caption) < 70 and res_mem.frame_state.caption.isascii()
+
+    # C. Online LLM prompt includes STREAK-BREAK DIRECTIVE; stubborn repeat gets broken into shuffled plugin
+    captured_prompt = {"text": ""}
+
+    def llm_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"data": [{"id": "qwen2.5:7b"}]})
+        body = json.loads(request.content.decode("utf-8"))
+        captured_prompt["text"] = body["messages"][-1]["content"]
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": json.dumps(
+                                {
+                                    "emotion": "bored",
+                                    "caption": "Same desk vibe, still bored in hoodie.",
+                                    "memory_note": "",
+                                    "reason": "Kept core_hoodie/bored.",
+                                }
+                            ),
+                        }
+                    }
+                ]
+            },
+        )
+
+    online_cfg = Settings(
+        data_dir=str(tmp_path / "data_online"),
+        gemini_api_key="",
+        llm_base_url="http://local.lan/v1",
+        llm_model="qwen2.5:7b",
+    )
+    online_router = ModelRouter(online_cfg, http_transport=httpx.MockTransport(llm_handler))
+    brain_online = SlothBrain(online_cfg, model_router=online_router, soul=soul_a, sprite_registry=registry)
+    res_online = asyncio.run(
+        brain_online.decide(
+            ctx_idle,
+            test_plugins["core_hoodie"],
+            recent_captions=["Waiting for something interesting #20."],
+            previous_state=prev_stuck,
+        )
+    )
+    assert "STREAK-BREAK DIRECTIVE" in captured_prompt["text"]
+    assert res_online.used_llm is True
+    assert res_online.frame_state.plugin_id in {"stockholm_transit", "weekend_dj", "tech_radar"}
+    assert len(res_online.frame_state.caption) < 70 and res_online.frame_state.caption.isascii()
+
+    # D. Guardrails: sleep, simulated scenarios, and autonomous alerts NEVER get hijacked
+    ctx_sleep = ctx_idle.model_copy(update={"is_sleep_time": True})
+    res_sleep = asyncio.run(
+        brain_a.decide(ctx_sleep, test_plugins["core_hoodie"], recent_captions=[])
+    )
+    assert res_sleep.frame_state.plugin_id == "core_hoodie"
+    assert res_sleep.frame_state.emotion == "sleep"
+
+    ctx_sim = ctx_idle.model_copy(update={"simulated_scenario": "test_sim"})
+    res_sim = asyncio.run(
+        brain_a.decide(ctx_sim, test_plugins["core_hoodie"], recent_captions=[])
+    )
+    assert res_sim.frame_state.plugin_id == "core_hoodie"
+
+    ctx_auto = ResolvedContext(
+        timestamp_iso="2026-12-21T11:30:00+01:00",
+        local_time_str="11:30",
+        local_date_str="Mon 21 Dec",
+        day_of_week="Monday",
+        hour=11,
+        is_sleep_time=False,
+        active_plugin_id="system_vitals",
+        active_plugin_name="System Vitals",
+        active_context=PluginContext(
+            badge="HOT!",
+            summary="Pi CPU overheat at 82C",
+            preferred_emotion="overheat",
+            autonomous=True,
+            fallback_captions=["Pi CPU at 82C. Throttling down cleanly."],
+        ),
+        ambient_data={"online": False},
+    )
+    res_auto = asyncio.run(
+        brain_a.decide(ctx_auto, test_plugins["system_vitals"], recent_captions=[])
+    )
+    assert res_auto.frame_state.plugin_id == "system_vitals"
+    assert res_auto.frame_state.emotion == "overheat"
