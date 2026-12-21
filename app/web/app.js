@@ -63,7 +63,6 @@
   const pluginSelect = document.getElementById("plugin-select");
   const emotionSelect = document.getElementById("emotion-select");
   const spriteDesc = document.getElementById("sprite-description");
-  const scenarioGrid = document.getElementById("scenario-grid");
   const installedPluginsList = document.getElementById("installed-plugins-list");
   const hubRegistryList = document.getElementById("hub-registry-list");
   const hubZipUpload = document.getElementById("hub-zip-upload");
@@ -551,32 +550,6 @@
       ${ageHtml}
       ${vitalsHtml}
     `;
-
-    // Render dynamic scenarios from all installed plugins
-    const scenarios = state.scenarios || [];
-    if (scenarios.length === 0) {
-      scenarioGrid.innerHTML = '<p class="muted">No preview scenarios exposed by installed plugins.</p>';
-    } else {
-      scenarioGrid.innerHTML = scenarios
-        .map(
-          (sc) => `
-          <button class="btn btn-scenario" data-scenario="${escapeHtml(sc.id)}" title="Plugin: ${escapeHtml(sc.plugin_id)}">
-            ${escapeHtml(sc.label)}
-          </button>
-        `
-        )
-        .join("");
-
-      scenarioGrid.querySelectorAll(".btn-scenario").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const id = btn.dataset.scenario;
-          runAction(
-            () => apiJson(`/api/simulate/${encodeURIComponent(id)}`, { method: "POST" }),
-            `Simulated: ${btn.textContent.trim()}`
-          );
-        });
-      });
-    }
 
     pluginsCache = state.plugins || [];
     pluginCountBadge.textContent = String(pluginsCache.length);

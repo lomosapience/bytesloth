@@ -512,24 +512,6 @@ textarea:focus {
   cursor: pointer;
 }
 
-.scenario-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
-}
-
-@media (max-width: 640px) {
-  .scenario-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-.btn-scenario {
-  text-align: center;
-  padding: 11px 10px;
-  font-size: 0.82rem;
-}
-
 /* Plugin Hub Cards */
 .plugin-cards {
   display: flex;
