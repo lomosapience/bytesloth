@@ -424,3 +424,37 @@ def test_wishes_crud_consumption_dismissal_reasons_and_impact_scoring(tmp_path: 
         assert report is not None
         assert report["verdict"] == "improved"
         assert report["boredom_delta"] <= -8
+
+
+def test_evolution_v3_web_ui_smoke(tmp_path: Path) -> None:
+    plugins_dir = _isolated_plugins(tmp_path)
+    cfg = Settings(
+        display_backend="mock",
+        gemini_api_key="",
+        llm_base_url="",
+        llm_model="",
+        plugins_dir=str(plugins_dir),
+        data_dir=str(tmp_path / "data"),
+        hub_registry_dir=str(tmp_path / "hub"),
+        evolution_enabled=False,
+    )
+    pm = PluginManager(cfg)
+    pm.update_plugin("swedish_fika", new_settings={"enable_winter_blues": False})
+    svc = ByteSlothService(cfg, plugin_manager=pm)
+    app = create_app(cfg, service=svc, run_scheduler=False)
+
+    with TestClient(app) as client:
+        r_html = client.get("/")
+        assert r_html.status_code == 200
+        html = r_html.text
+        assert 'id="evolution-wish-form"' in html
+        assert 'id="evolution-wishes-list"' in html
+        assert 'id="evolution-rules-list"' in html
+
+        r_js = client.get("/static/app.js")
+        assert r_js.status_code == 200
+        js = r_js.text
+        assert "/apply-patch" in js
+        assert "/rollback" in js
+        assert "/api/evolution/wishes" in js
+        assert "/api/evolution/rules/" in js
