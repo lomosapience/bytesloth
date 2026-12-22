@@ -37,7 +37,6 @@ from app.models import (
     RouterYamlUpdateRequest,
     SimulateIsolationRequest,
     SimulateReconnectionRequest,
-    TimelineSummarizeRequest,
 )
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
@@ -801,42 +800,6 @@ def create_app(
     @app.post("/api/soul/reflect")
     async def trigger_soul_reflection() -> dict[str, Any]:
         return await app.state.service.trigger_soul_reflection()
-
-    @app.get("/api/soul/timeline")
-    async def get_soul_timeline(
-        tier: str | None = Query(default=None),
-        parent_key: str | None = Query(default=None),
-        limit: int = Query(default=30, ge=1, le=100),
-    ) -> dict[str, Any]:
-        try:
-            return app.state.service.get_timeline_payload(
-                tier=tier,
-                parent_key=parent_key,
-                limit=limit,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    @app.get("/api/soul/timeline/search")
-    async def search_soul_timeline(
-        q: str = Query(default=""),
-        tier: str | None = Query(default=None),
-        limit: int = Query(default=15, ge=1, le=50),
-    ) -> dict[str, Any]:
-        try:
-            return app.state.service.search_timeline(query=q, tier=tier, limit=limit)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    @app.post("/api/soul/timeline/summarize")
-    async def trigger_soul_timeline_summarize(
-        req: TimelineSummarizeRequest | None = None,
-    ) -> dict[str, Any]:
-        body = req or TimelineSummarizeRequest()
-        return await app.state.service.run_timeline_summarize(
-            include_current_hour=body.include_current_hour,
-            max_rollups=body.max_rollups,
-        )
 
     @app.post("/api/soul/simulate-isolation")
     async def simulate_isolation(req: SimulateIsolationRequest | None = None) -> dict[str, Any]:

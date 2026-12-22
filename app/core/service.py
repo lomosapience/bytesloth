@@ -1426,57 +1426,6 @@ class ByteSlothService:
             res = await self.soul.run_reflection(self.model_router)
             return {**res, "soul": self.soul.get_soul_payload()}
 
-    def get_timeline_payload(
-        self,
-        *,
-        tier: str | None = None,
-        parent_key: str | None = None,
-        limit: int = 30,
-    ) -> dict[str, Any]:
-        nodes = self.soul.timeline.list_nodes(tier=tier, parent_key=parent_key, limit=limit)
-        return {
-            "ok": True,
-            "tier": tier,
-            "parent_key": parent_key,
-            "stats": self.soul.timeline.get_stats(),
-            "nodes": [n.model_dump() for n in nodes],
-        }
-
-    def search_timeline(
-        self,
-        *,
-        query: str,
-        tier: str | None = None,
-        limit: int = 15,
-    ) -> dict[str, Any]:
-        results = self.soul.timeline.search(query, tier=tier, limit=limit)
-        return {
-            "ok": True,
-            "query": query,
-            "tier": tier,
-            "results": results,
-        }
-
-    async def run_timeline_summarize(
-        self,
-        *,
-        include_current_hour: bool = False,
-        max_rollups: int = 3,
-    ) -> dict[str, Any]:
-        now_local = datetime.now(self.plugin_manager._tz)
-        res = await self.soul.timeline.run_catchup(
-            self.model_router,
-            now_local=now_local,
-            max_rollups=max_rollups,
-            include_current_hour=include_current_hour,
-        )
-        return {
-            "ok": True,
-            "result": res,
-            "stats": self.soul.timeline.get_stats(),
-            "soul": self.soul.get_soul_payload(),
-        }
-
     async def run_scenario(self, scenario_id: str) -> dict[str, Any]:
         scenario = self.plugin_manager.find_scenario(scenario_id)
         if scenario is None:

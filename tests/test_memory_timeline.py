@@ -399,45 +399,15 @@ def test_brain_evolution_chat_and_timeline_api_integration(tmp_path: Path) -> No
     )
     assert svc.soul.timeline.get_stats()["total_events"] == before_ev + 1
 
-    # 3. FastAPI timeline endpoints + Soul UI smoke assertions
+    # 3. Verify GET /api/soul includes timeline_stats and compact Soul strip wiring
     app = create_app(cfg, service=svc, run_scheduler=False)
     with TestClient(app) as client:
-        r_list = client.get("/api/soul/timeline?tier=hour")
-        assert r_list.status_code == 200
-        d_list = r_list.json()
-        assert d_list["ok"] is True
-        assert d_list["stats"]["counts_by_tier"]["hour"] == 1
-        assert d_list["nodes"][0]["period_key"] == "2026-12-22T14"
-
-        r_bad_tier = client.get("/api/soul/timeline?tier=invalid")
-        assert r_bad_tier.status_code == 400
-
-        r_search = client.get("/api/soul/timeline/search?q=Tarantino")
-        assert r_search.status_code == 200
-        assert len(r_search.json()["results"]) == 1
-
-        r_sum = client.post(
-            "/api/soul/timeline/summarize",
-            json={"include_current_hour": True, "max_rollups": 2},
-        )
-        assert r_sum.status_code == 200
-        assert r_sum.json()["result"]["skipped"] == "no_enabled_providers"
-
         r_soul = client.get("/api/soul")
         assert r_soul.status_code == 200
-        assert "timeline_stats" in r_soul.json()
-
-        r_html = client.get("/")
-        assert r_html.status_code == 200
-        for marker in (
-            "timeline-stats-strip",
-            "timeline-tier-tabs",
-            "timeline-search-form",
-            "soul-timeline-list",
-            "btn-timeline-summarize",
-        ):
-            assert marker in r_html.text
+        stats = r_soul.json()["timeline_stats"]
+        assert stats["counts_by_tier"]["hour"] == 1
+        assert stats["total_events"] >= before_ev + 1
 
         r_js = client.get("/static/app.js")
         assert r_js.status_code == 200
-        assert "loadSoulTimeline" in r_js.text
+        assert "soul.timeline_stats" in r_js.text

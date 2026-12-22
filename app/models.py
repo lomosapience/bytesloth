@@ -382,10 +382,3 @@ class RouterYamlUpdateRequest(BaseModel):
     """Replace `./data/config/llm_router.yaml` after full Pydantic validation."""
 
     yaml_text: str = Field(min_length=1)
-
-
-class TimelineSummarizeRequest(BaseModel):
-    """Trigger catch-up summarization of pending closed periods in the SQLite memory timeline."""
-
-    include_current_hour: bool = False
-    max_rollups: int = Field(default=3, ge=1, le=10)
