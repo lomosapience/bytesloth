@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import asynccontextmanager
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +41,43 @@ from app.models import (
 )
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
+LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+MAX_APP_LOG_BYTES = 2 * 1024 * 1024
+APP_LOG_BACKUPS = 2
+
+
+def _configure_logging(cfg: Settings) -> Path | None:
+    """Configure console + persistent rotating file logging (`./data/logs/bytesloth.log`)."""
+    level = getattr(logging, cfg.log_level.upper(), logging.INFO)
+    logging.basicConfig(level=level, format=LOG_FORMAT)
+    root = logging.getLogger()
+    root.setLevel(level)
+
+    for existing in list(root.handlers):
+        if getattr(existing, "_bytesloth_rotating_log", False):
+            root.removeHandler(existing)
+            try:
+                existing.close()
+            except Exception:
+                pass
+
+    log_path = cfg.data_path / "logs" / "bytesloth.log"
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(
+            log_path,
+            maxBytes=MAX_APP_LOG_BYTES,
+            backupCount=APP_LOG_BACKUPS,
+            encoding="utf-8",
+        )
+        handler.setLevel(level)
+        handler.setFormatter(logging.Formatter(LOG_FORMAT))
+        setattr(handler, "_bytesloth_rotating_log", True)
+        root.addHandler(handler)
+        return log_path
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Persistent file logging disabled (%s): %s", log_path, exc)
+        return None
 
 
 class NoCacheStaticFiles(StaticFiles):
@@ -58,10 +96,7 @@ def create_app(
     run_scheduler: bool = True,
 ) -> FastAPI:
     cfg = settings or get_settings()
-    logging.basicConfig(
-        level=getattr(logging, cfg.log_level.upper(), logging.INFO),
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    )
+    _configure_logging(cfg)
 
     sloth_service = service or ByteSlothService(cfg)
 

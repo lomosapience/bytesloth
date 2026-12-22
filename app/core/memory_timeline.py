@@ -820,6 +820,12 @@ class MemoryTimelineEngine:
             pool=pool,
         )
         if res is None or getattr(res, "parsed", None) is None:
+            logger.warning(
+                "Timeline rollup skipped (%s %s, pool=%s): LLM returned no structured summary",
+                tier,
+                period_key,
+                pool,
+            )
             return None
         model_label = f"{res.provider_name} [{res.model}]" if res.provider_name else str(res.model)
         return res.parsed, sanitize_caption(model_label, max_length=80)
@@ -912,7 +918,15 @@ class MemoryTimelineEngine:
             vitals=vitals_summary,
             source_keys=[hour_key],
         )
-        return self.upsert_node(node)
+        saved = self.upsert_node(node)
+        logger.info(
+            "Timeline rollup saved: hour %s (%d sources, pool=pulse, model=%s, mood=%s)",
+            saved.period_key,
+            saved.source_count,
+            saved.model_used or "unknown",
+            saved.mood,
+        )
+        return saved
 
     async def _rollup_parent_tier(
         self,
@@ -968,7 +982,17 @@ class MemoryTimelineEngine:
             vitals=vitals_summary,
             source_keys=[c.period_key for c in children_asc],
         )
-        return self.upsert_node(node)
+        saved = self.upsert_node(node)
+        logger.info(
+            "Timeline rollup saved: %s %s (%d sources, pool=%s, model=%s, mood=%s)",
+            saved.tier,
+            saved.period_key,
+            saved.source_count,
+            pool,
+            saved.model_used or "unknown",
+            saved.mood,
+        )
+        return saved
 
     async def run_catchup(
         self,
@@ -1031,4 +1055,6 @@ class MemoryTimelineEngine:
         # Prune raw event rows older than retention window
         cutoff_day = format_day_key(local_dt - timedelta(days=RAW_EVENT_RETENTION_DAYS))
         pruned = self.prune_old_events(cutoff_day)
+        if pruned > 0:
+            logger.info("Timeline pruned %d raw event(s) older than %s", pruned, cutoff_day)
         return {"rolled_up": rolled_up, "pruned_events": pruned}
