@@ -1720,3 +1720,239 @@ textarea:focus {
 .dismiss-reason-row input {
   flex: 1 1 220px;
 }
+
+/* Provider-centric Models/Brain drill-down UI */
+.provider-tiles-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 10px;
+}
+
+.provider-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  text-align: left;
+  width: 100%;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, transform 0.1s ease;
+}
+
+.provider-tile:hover {
+  border-color: #58a6ff;
+  background: var(--surface-2);
+}
+
+.provider-tile.provider-tile-selected {
+  border-color: var(--accent);
+  background: rgba(126, 231, 135, 0.08);
+  box-shadow: 0 0 0 1px rgba(126, 231, 135, 0.25);
+}
+
+.provider-tile.disabled-plugin {
+  opacity: 0.72;
+}
+
+.provider-tile-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.provider-tile-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.provider-tile-chevron {
+  color: var(--muted);
+  font-size: 0.85rem;
+  flex-shrink: 0;
+}
+
+.provider-tile-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 0.76rem;
+  color: var(--muted);
+}
+
+.provider-detail-panel {
+  margin-top: 14px;
+  padding: 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.provider-detail-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 16px;
+}
+
+.provider-common-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.provider-presets-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.provider-preset-btn {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 7px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.provider-preset-btn small {
+  font-weight: 400;
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+
+.provider-preset-btn:hover {
+  border-color: #58a6ff;
+}
+
+.provider-preset-btn.active {
+  border-color: var(--accent);
+  background: rgba(126, 231, 135, 0.12);
+}
+
+.provider-advanced-details {
+  margin-top: 10px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.provider-advanced-details > summary {
+  cursor: pointer;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.provider-ping-banner,
+.provider-confirm-banner {
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.82rem;
+}
+
+.provider-ping-banner.ping-ok {
+  border-color: #2ea043;
+  background: rgba(46, 160, 67, 0.1);
+}
+
+.provider-ping-banner.ping-err,
+.provider-confirm-banner {
+  border-color: #f85149;
+  background: rgba(248, 81, 73, 0.1);
+}
+
+.discovered-models-box {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.discovered-models-list {
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.discovered-model-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  font-size: 0.8rem;
+}
+
+.provider-model-editor {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border);
+}
+
+.pool-pill-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.pool-pill-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 0.8rem;
+  cursor: pointer;
+  user-select: none;
+}
+
+.pool-pill-toggle:has(input:checked) {
+  border-color: var(--accent);
+  background: rgba(126, 231, 135, 0.12);
+}
+
+.router-pool-chip-btn {
+  cursor: pointer;
+  font: inherit;
+  transition: border-color 0.15s ease, filter 0.15s ease;
+}
+
+.router-pool-chip-btn:hover {
+  border-color: #58a6ff;
+  filter: brightness(1.1);
+}
