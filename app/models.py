@@ -347,7 +347,7 @@ class RouterProviderUpsertRequest(BaseModel):
 class RouterFetchModelsRequest(BaseModel):
     """Fetch remote/local model IDs for any Pool Router protocol using `api_key_env`."""
 
-    provider_type: str = Field(default="openai_compatible", min_length=1, max_length=40)
+    provider_type: str = Field(default="", max_length=40)
     base_url: str = ""
     api_key_env: str = ""
     provider_id: str | None = None

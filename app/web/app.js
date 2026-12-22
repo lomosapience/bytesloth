@@ -2495,9 +2495,28 @@
                   : st === "cooldown" && m.cooldown_remaining_sec > 0
                     ? `${m.cooldown_remaining_sec}s cd`
                     : st;
-              return `<button type="button" class="tag router-pool-chip-btn ${statusCls}" data-provider="${escapeHtml(m.provider || "")}" data-model="${escapeHtml(mid)}" title="Click to configure ${escapeHtml(mid)} under ${escapeHtml(m.provider || "provider")}">${escapeHtml(mid)} &middot; ${escapeHtml(rpdStr)}${tpmTag} [${escapeHtml(note)}]</button>`;
+              const tipParts = [`Click to configure ${mid} under ${m.provider || "provider"}`];
+              if (m.last_error) {
+                tipParts.push(`Last error: ${String(m.last_error).slice(0, 140)}`);
+              }
+              if (st === "exhausted" && m.exhausted_until_utc) {
+                tipParts.push(`Resets: ${m.exhausted_until_utc}`);
+              }
+              return `<button type="button" class="tag router-pool-chip-btn ${statusCls}" data-provider="${escapeHtml(m.provider || "")}" data-model="${escapeHtml(mid)}" title="${escapeHtml(tipParts.join(" | "))}">${escapeHtml(mid)} &middot; ${escapeHtml(rpdStr)}${tpmTag} [${escapeHtml(note)}]</button>`;
             })
             .join("");
+
+          const readyCount = Number(pool.ready_models ?? 0);
+          const totalCount = Number(pool.total_models ?? 0);
+          const readyBadgeCls =
+            readyCount <= 0
+              ? "status-disabled"
+              : totalCount > 0 && readyCount < totalCount
+                ? "status-cooldown"
+                : "tag-active";
+          const thinkTag = pool.thinking_level
+            ? ` &middot; think: ${escapeHtml(pool.thinking_level)}`
+            : "";
 
           const delBtn =
             poolEntries.length > 1
@@ -2510,9 +2529,9 @@
                 <div>
                   <div class="plugin-title-row">
                     <h3><code>${escapeHtml(name)}</code></h3>
-                    <span class="tag tag-active">${escapeHtml(pool.ready_models ?? 0)}/${escapeHtml(pool.total_models ?? 0)} ready</span>
+                    <span class="tag ${readyBadgeCls}">${escapeHtml(readyCount)}/${escapeHtml(totalCount)} ready</span>
                     ${fallbackBadge}
-                    <span class="tag">${escapeHtml(budget.memory_limit ?? 10)} mem &middot; ${escapeHtml(budget.max_output_tokens ?? 320)} tok &middot; ${escapeHtml(budget.shared_sprite_limit ?? 24)} sprites</span>
+                    <span class="tag">${escapeHtml(budget.memory_limit ?? 10)} mem &middot; ${escapeHtml(budget.max_output_tokens ?? 320)} tok &middot; ${escapeHtml(budget.shared_sprite_limit ?? 24)} sprites${thinkTag}</span>
                   </div>
                   ${pool.description ? `<p class="plugin-desc">${escapeHtml(pool.description)}</p>` : ""}
                   <div class="router-model-chips">${chips || '<span class="muted">No models assigned yet.</span>'}</div>
@@ -2573,6 +2592,9 @@
     const totalModels = Object.keys(poolRouter?.models || {}).length;
     if (modelCountBadge) modelCountBadge.textContent = String(totalModels);
     if (modelsActivePill) {
+      const isLlm = chain.active_brain?.mode === "llm";
+      modelsActivePill.classList.toggle("tag-llm", isLlm);
+      modelsActivePill.classList.toggle("status-cooldown", !isLlm);
       modelsActivePill.textContent = chain.active_brain?.banner || "Fallback: On-Device Autonomous Soul";
     }
   }
@@ -3520,6 +3542,7 @@
         }
         if (res.message) showToast(res.message);
         reply({ type: "bytesloth:response", reqId: msg.reqId, ok: true, data: res });
+        syncAll({ forceDomRefresh: false }).catch(() => {});
       } catch (err) {
         showToast(`Error: ${err.message}`);
         reply({ type: "bytesloth:response", reqId: msg.reqId, ok: false, error: err.message });

@@ -95,8 +95,9 @@ def test_default_and_example_yaml_configs_and_validation() -> None:
 
     assert cfg.pools["smart"].models == [
         "gemini-3.8-flash",
+        "gemini-3.7-flash",
         "gemini-3.6-flash",
-        "gemini-3-flash",
+        "gemini-3.5-flash",
         "gemini-helium",
         "gemini-4-hydrogen",
     ]
@@ -281,19 +282,19 @@ def test_cross_pool_fallback_evolution_to_smart_to_pulse(tmp_path: Path) -> None
         cfg, state_path=tmp_path / "state.json", adapters={"gemini_free": adapter}, clock=clock
     )
 
-    # Exhaust all 3 models in `evolution` -> should fall back to `smart` (`gemini-3.6-flash` / `gemini-3-flash`)
+    # Exhaust all 3 models in `evolution` -> should fall back to `smart` (`gemini-3.7-flash` / `gemini-3.6-flash` / `gemini-3.5-flash`)
     for mid in cfg.pools["evolution"].models:
         adapter.queue_error(mid, RateLimitError("429 RPD limit reached", kind="rpd"))
 
     res_smart = asyncio.run(router.generate("reflect on today", pool="evolution"))
     assert res_smart.requested_pool == "evolution"
     assert res_smart.resolved_pool == "smart"
-    assert res_smart.model_id in {"gemini-3.6-flash", "gemini-3-flash"}
+    assert res_smart.model_id in {"gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash"}
     # Shared model gemini-3.8-flash was NOT retried in smart after failing in evolution!
     assert adapter.calls.count("gemini-3.8-flash") == 1
 
     # Now exhaust the remaining models in `smart` -> should fall all the way back to `pulse`!
-    for mid in ("gemini-3.6-flash", "gemini-3-flash"):
+    for mid in ("gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash"):
         adapter.queue_error(mid, RateLimitError("429 daily limit", kind="rpd"))
 
     res_pulse = asyncio.run(router.generate("still need a reply", pool="evolution"))
@@ -983,19 +984,20 @@ def test_gemini_adapter_single_retry_afc_disabled_and_balanced_thinking(
     assert cfg1.thinking_config.thinking_level == genai_types.ThinkingLevel.LOW
     assert cfg1.max_output_tokens == 1024
 
-    # 2. pulse pool -> MINIMAL thinking + >=512 output token headroom
+    # 2. pulse pool -> MINIMAL thinking + >=512 output token headroom + timeout <10s clamps server deadline to 10000ms
     out2 = asyncio.run(
         adapter.generate(
             "hi",
             "sys",
             ModelSpec(provider="gemini_free", model_name="gemini-3.5-flash-lite"),
             max_output_tokens=260,
-            timeout_sec=10.0,
+            timeout_sec=6.0,
             thinking_level="MINIMAL",
         )
     )
     assert '"ok"' in out2
     cfg2 = recorded_calls[-1]["config"]
+    assert cfg2.http_options.timeout == 10000
     assert cfg2.thinking_config.thinking_level == genai_types.ThinkingLevel.MINIMAL
     assert cfg2.max_output_tokens == 512
 
@@ -1102,3 +1104,58 @@ def test_llm_router_pool_thinking_levels_and_wall_clock_deadline(
     with pytest.raises(RouterExhaustedError, match="wall-clock deadline reached"):
         asyncio.run(router_deadline.generate("hello", pool="smart", total_timeout_sec=10.0))
     assert seen_calls == [("smart-1", "LOW")]
+
+
+def test_404_cooldown_thinking_level_payload_and_fetch_models_inheritance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.models import RouterFetchModelsRequest
+
+    adapter = _ScriptedAdapter("mock")
+    adapter.queue_error(
+        "m-missing",
+        RuntimeError("404 NOT_FOUND. models/m-missing is not found for API version v1beta."),
+    )
+    cfg = LLMRouterConfig(
+        providers={"gemini_free": ProviderSpec(type="gemini", api_key_env="GEMINI_API_KEY")},
+        models={
+            "m-missing": ModelSpec(provider="gemini_free", model_name="m-missing"),
+            "m-ok": ModelSpec(provider="gemini_free", model_name="m-ok"),
+        },
+        pools={
+            "smart": PoolSpec(models=["m-missing", "m-ok"], fallback_pool="pulse"),
+            "pulse": PoolSpec(models=["m-ok"]),
+            "evolution": PoolSpec(models=["m-ok"]),
+        },
+    )
+    clock = _MutableClock(datetime(2026, 12, 22, 18, 0, tzinfo=timezone.utc))
+    router = LLMRouter(
+        cfg,
+        state_path=tmp_path / "state.json",
+        adapters={"gemini_free": adapter},
+        env={"GEMINI_API_KEY": "test-key"},
+        clock=clock,
+    )
+    res = asyncio.run(router.generate("hello", pool="smart"))
+    assert res.model_id == "m-ok"
+    payload = router.get_status_payload()
+    assert payload["models"]["m-missing"]["cooldown_remaining_sec"] >= 21500
+    assert payload["pools"]["pulse"]["thinking_level"] == "MINIMAL"
+    assert payload["pools"]["smart"]["thinking_level"] == "LOW"
+    assert payload["pools"]["evolution"]["thinking_level"] == "MEDIUM"
+
+    # Fetching models with only provider_id="gemini_free" inherits provider_type="gemini"
+    def fake_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/v1beta/models"):
+            return httpx.Response(200, json={"models": [{"name": "models/gemini-3.7-flash"}]})
+        return httpx.Response(404)
+
+    mr = ModelRouter(
+        Settings(display_backend="mock", gemini_api_key="test-key", data_dir=str(tmp_path / "data")),
+        http_transport=httpx.MockTransport(fake_handler),
+    )
+    monkeypatch.setattr(mr, "_clone_pool_router_config", lambda: cfg)
+    found = asyncio.run(
+        mr.fetch_router_provider_models(RouterFetchModelsRequest(provider_id="gemini_free"))
+    )
+    assert "gemini-3.7-flash" in found

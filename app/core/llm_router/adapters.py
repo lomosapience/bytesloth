@@ -197,7 +197,8 @@ def _build_gemini_http_options(types_mod: Any, timeout_sec: float | None = None)
     if hasattr(types_mod, "HttpRetryOptions"):
         kw["retry_options"] = types_mod.HttpRetryOptions(attempts=1)
     if timeout_sec is not None:
-        kw["timeout"] = max(1000, int(float(timeout_sec) * 1000))
+        # Gemini API enforces a 10s minimum server deadline; asyncio.wait_for handles shorter client timeouts.
+        kw["timeout"] = max(10000, int(float(timeout_sec) * 1000))
     return types_mod.HttpOptions(**kw) if kw else None
 
 
