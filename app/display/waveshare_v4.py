@@ -43,6 +43,7 @@ class WaveshareV4DisplayDriver(DisplayDriver):
         full_refresh_every: int = 8,
     ) -> None:
         self._lock = threading.Lock()
+        self._png_lock = threading.Lock()
         self._latest_png: bytes | None = None
         self._initialized_base = False
         self._status = DisplayStatus(
@@ -230,6 +231,8 @@ class WaveshareV4DisplayDriver(DisplayDriver):
         self, image: Image.Image, force_full: bool = False, quiet: bool = False
     ) -> DisplayStatus:
         png_bytes = image_to_png_bytes(image)
+        with self._png_lock:
+            self._latest_png = png_bytes
         buf = self._pack_landscape_buffer(image)
         now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -249,7 +252,6 @@ class WaveshareV4DisplayDriver(DisplayDriver):
                 mode = "partial"
                 self._status.partial_since_full += 1
 
-            self._latest_png = png_bytes
             self._status.total_updates += 1
             self._status.last_refresh_mode = mode
             self._status.last_updated_iso = now_iso
@@ -266,7 +268,7 @@ class WaveshareV4DisplayDriver(DisplayDriver):
         return snapshot
 
     def get_latest_png(self) -> bytes | None:
-        with self._lock:
+        with self._png_lock:
             return self._latest_png
 
     def get_status(self) -> DisplayStatus:
