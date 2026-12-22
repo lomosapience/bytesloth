@@ -8,6 +8,7 @@ Both `lomosapience/bytesloth` and `lomosapience/bytesloth-plugins` enforce branc
 
 - **NEVER** commit or push directly to `main`.
 - Always start from an up-to-date `main`, create a descriptive feature branch (`feat/...`, `fix/...`, `docs/...`, `chore/...`), run `pytest` (and `scripts/build_registry.py` for plugin registry changes), push the branch to `origin`, and open a Pull Request with `gh pr create`.
+- Both repos run **Gemini Code Assist for GitHub** (configured via `.gemini/config.yaml` and `.gemini/styleguide.md`) and GitHub Actions CI (`.github/workflows/ci.yml`) on pull requests. After opening a PR, check CI status and inspect Gemini review comments (`gh api repos/<owner>/<repo>/pulls/<number>/comments`) before merging.
 - Leave merging to the user unless they explicitly ask to merge the PR.
 
 ## Project Skills (Mandatory Reference)
