@@ -530,6 +530,38 @@
 
       <div class="card">
         <div class="card-header">
+          <div>
+            <h2>Memory Timeline <span class="muted">(./data/soul/timeline.db &middot; Hour &rarr; Day &rarr; Week &rarr; Month &rarr; Year &middot; FTS5 Search)</span></h2>
+          </div>
+          <div class="btn-row">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-timeline-summarize">Summarize Now</button>
+          </div>
+        </div>
+        <div class="context-strip" id="timeline-stats-strip">Loading timeline stats...</div>
+
+        <div class="timeline-controls-row">
+          <div id="timeline-tier-tabs" class="timeline-tier-tabs" role="group" aria-label="Timeline granularity">
+            <button type="button" class="btn btn-secondary btn-sm timeline-tier-btn active" data-tier="hour">Hours</button>
+            <button type="button" class="btn btn-secondary btn-sm timeline-tier-btn" data-tier="day">Days</button>
+            <button type="button" class="btn btn-secondary btn-sm timeline-tier-btn" data-tier="week">Weeks</button>
+            <button type="button" class="btn btn-secondary btn-sm timeline-tier-btn" data-tier="month">Months</button>
+            <button type="button" class="btn btn-secondary btn-sm timeline-tier-btn" data-tier="year">Years</button>
+          </div>
+          <form id="timeline-search-form" class="timeline-search-form">
+            <input type="text" id="timeline-search-input" placeholder="Search timeline facts, topics, chats..." aria-label="Search memory timeline" />
+            <button type="submit" class="btn btn-secondary btn-sm" id="btn-timeline-search">Search</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-timeline-search-clear" style="display:none;">Clear</button>
+          </form>
+        </div>
+
+        <div id="timeline-breadcrumb" class="timeline-breadcrumb" style="display:none;"></div>
+        <div id="soul-timeline-list" class="plugin-cards" style="margin-top:10px;">
+          <p class="muted">No timeline summaries yet. Closed awake hours roll up automatically into days, weeks, months, and years.</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
           <h2>Episodic Thought Imprints &amp; Offline Deck <span class="muted">(<a href="/api/soul/episodic-log" target="_blank" style="color:#79c0ff">/api/soul/episodic-log</a>)</span></h2>
           <span class="tag" id="offline-deck-tag">Offline Deck: --</span>
         </div>

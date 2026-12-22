@@ -125,6 +125,17 @@
   const btnSimReconnection = document.getElementById("btn-sim-reconnection");
   const btnRunReflection = document.getElementById("btn-run-reflection");
 
+  // Memory Timeline Pyramid DOM
+  const btnTimelineSummarize = document.getElementById("btn-timeline-summarize");
+  const timelineStatsStrip = document.getElementById("timeline-stats-strip");
+  const timelineTierTabs = document.getElementById("timeline-tier-tabs");
+  const timelineSearchForm = document.getElementById("timeline-search-form");
+  const timelineSearchInput = document.getElementById("timeline-search-input");
+  const btnTimelineSearch = document.getElementById("btn-timeline-search");
+  const btnTimelineSearchClear = document.getElementById("btn-timeline-search-clear");
+  const timelineBreadcrumb = document.getElementById("timeline-breadcrumb");
+  const soulTimelineList = document.getElementById("soul-timeline-list");
+
   const evolutionMetrics = document.getElementById("evolution-metrics");
   const evolutionSheetImg = document.getElementById("evolution-snapshot-sheet");
   const evolutionSheetEmpty = document.getElementById("evolution-snapshot-empty");
@@ -446,6 +457,9 @@
       proposalsList?.querySelectorAll("details.proposal-collapsed").forEach((det) => {
         det.open = false;
       });
+    }
+    if (tabName === "soul" && !timelineLoadedOnce) {
+      loadSoulTimeline();
     }
   }
 
@@ -1465,6 +1479,10 @@
   const providerDiscoveredModels = {};
   let discoveredFilterText = "";
   let addModelIdTouched = false;
+  let timelineTier = "hour";
+  let timelineParentKey = null;
+  let timelineSearchQuery = "";
+  let timelineLoadedOnce = false;
 
   const PROVIDER_PRESETS = [
     {
@@ -2752,6 +2770,149 @@
           })
           .join("");
       }
+    }
+    if (soulTimelineList) {
+      renderTimelineStatsStrip(soul.timeline_stats);
+    }
+  }
+
+  // ---- Hierarchical Memory Timeline Pyramid ----
+
+  const TIMELINE_CHILD_TIER = {
+    day: "hour",
+    week: "day",
+    month: "week",
+    year: "month",
+  };
+
+  function renderTimelineStatsStrip(stats) {
+    if (!timelineStatsStrip || !stats) return;
+    const c = stats.counts_by_tier || {};
+    timelineStatsStrip.innerHTML = `
+      <span><strong>Raw Events:</strong> ${escapeHtml(stats.total_events ?? 0)}</span>
+      <span><strong>Hours:</strong> ${escapeHtml(c.hour ?? 0)}</span>
+      <span><strong>Days:</strong> ${escapeHtml(c.day ?? 0)}</span>
+      <span><strong>Weeks:</strong> ${escapeHtml(c.week ?? 0)}</span>
+      <span><strong>Months:</strong> ${escapeHtml(c.month ?? 0)}</span>
+      <span><strong>Years:</strong> ${escapeHtml(c.year ?? 0)}</span>
+      <span><strong>DB:</strong> ${escapeHtml(stats.db_size_kb ?? 0)} KB</span>
+    `;
+  }
+
+  function updateTimelineTierButtons() {
+    if (!timelineTierTabs) return;
+    timelineTierTabs.querySelectorAll(".timeline-tier-btn").forEach((btn) => {
+      btn.classList.toggle("active", !timelineSearchQuery && btn.dataset.tier === timelineTier);
+    });
+  }
+
+  function renderTimelineNodes(nodes, { isSearch = false } = {}) {
+    if (!soulTimelineList) return;
+    updateTimelineTierButtons();
+
+    if (timelineBreadcrumb) {
+      if (isSearch) {
+        timelineBreadcrumb.style.display = "flex";
+        timelineBreadcrumb.innerHTML = `
+          <span>FTS5 search results for <code>${escapeHtml(timelineSearchQuery)}</code> (${escapeHtml(nodes.length)})</span>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-timeline-crumb-reset">Back to ${escapeHtml(timelineTier)}s</button>`;
+        document.getElementById("btn-timeline-crumb-reset")?.addEventListener("click", () => {
+          timelineSearchQuery = "";
+          if (timelineSearchInput) timelineSearchInput.value = "";
+          if (btnTimelineSearchClear) btnTimelineSearchClear.style.display = "none";
+          loadSoulTimeline();
+        });
+      } else if (timelineParentKey) {
+        timelineBreadcrumb.style.display = "flex";
+        timelineBreadcrumb.innerHTML = `
+          <span>Showing <strong>${escapeHtml(timelineTier)}</strong> summaries inside <code>${escapeHtml(timelineParentKey)}</code></span>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-timeline-crumb-all">Show all ${escapeHtml(timelineTier)}s</button>`;
+        document.getElementById("btn-timeline-crumb-all")?.addEventListener("click", () => {
+          timelineParentKey = null;
+          loadSoulTimeline();
+        });
+      } else {
+        timelineBreadcrumb.style.display = "none";
+      }
+    }
+
+    if (!nodes || !nodes.length) {
+      soulTimelineList.innerHTML = isSearch
+        ? '<p class="muted">No timeline summaries matched that search query.</p>'
+        : `<p class="muted">No <strong>${escapeHtml(timelineTier)}</strong> summaries stored yet. Closed awake periods roll up automatically or via <strong>Summarize Now</strong>.</p>`;
+      return;
+    }
+
+    soulTimelineList.innerHTML = nodes
+      .map((n) => {
+        const payload = n.payload || {};
+        const facts = Array.isArray(payload.facts) ? payload.facts : [];
+        const topics = Array.isArray(payload.topics) ? payload.topics : [];
+        const plugins = Array.isArray(payload.top_plugins) ? payload.top_plugins : [];
+        const childTier = TIMELINE_CHILD_TIER[n.tier];
+        const factsHtml = facts.length
+          ? `<ul class="timeline-facts-list">${facts.map((f) => `<li>${escapeHtml(f)}</li>`).join("")}</ul>`
+          : "";
+        const reflectionHtml = payload.reflection
+          ? `<p class="plugin-desc" style="margin:4px 0;">&ldquo;${escapeHtml(payload.reflection)}&rdquo;</p>`
+          : "";
+        const topicsHtml = topics.map((t) => `<span class="tag">#${escapeHtml(t)}</span>`).join("");
+        const pluginsHtml = plugins.map((p) => `<span class="tag tag-frame">${escapeHtml(p)}</span>`).join("");
+        const drillBtn = childTier
+          ? `<button type="button" class="btn btn-secondary btn-sm btn-timeline-drill" data-child-tier="${escapeHtml(childTier)}" data-parent="${escapeHtml(n.period_key)}">View ${escapeHtml(childTier)}s</button>`
+          : "";
+
+        return `
+          <article class="plugin-card">
+            <div class="plugin-card-top">
+              <div>
+                <div class="plugin-title-row">
+                  <span class="tag tag-active">${escapeHtml(n.tier)}</span>
+                  <h3><code>${escapeHtml(n.period_key)}</code></h3>
+                  <span class="tag">${escapeHtml(n.mood || "idle")}</span>
+                  ${n.model_used ? `<span class="tag tag-llm">${escapeHtml(n.model_used)}</span>` : ""}
+                  <span class="tag">${escapeHtml(n.source_count ?? 0)} sources</span>
+                </div>
+                ${factsHtml}
+                ${reflectionHtml}
+                <div class="router-model-chips">${pluginsHtml}${topicsHtml}</div>
+              </div>
+              <div class="plugin-actions">${drillBtn}</div>
+            </div>
+          </article>`;
+      })
+      .join("");
+
+    soulTimelineList.querySelectorAll(".btn-timeline-drill").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        timelineSearchQuery = "";
+        if (timelineSearchInput) timelineSearchInput.value = "";
+        if (btnTimelineSearchClear) btnTimelineSearchClear.style.display = "none";
+        timelineTier = btn.dataset.childTier;
+        timelineParentKey = btn.dataset.parent;
+        loadSoulTimeline();
+      });
+    });
+  }
+
+  async function loadSoulTimeline() {
+    if (!soulTimelineList) return;
+    timelineLoadedOnce = true;
+    try {
+      if (timelineSearchQuery.trim()) {
+        const res = await apiJson(
+          `/api/soul/timeline/search?q=${encodeURIComponent(timelineSearchQuery.trim())}&limit=20`
+        );
+        renderTimelineNodes(res.results || [], { isSearch: true });
+      } else {
+        const qs = new URLSearchParams({ tier: timelineTier, limit: "30" });
+        if (timelineParentKey) qs.set("parent_key", timelineParentKey);
+        const res = await apiJson(`/api/soul/timeline?${qs.toString()}`);
+        renderTimelineStatsStrip(res.stats);
+        renderTimelineNodes(res.nodes || [], { isSearch: false });
+      }
+    } catch (err) {
+      soulTimelineList.innerHTML = `<p class="muted">Failed to load timeline: ${escapeHtml(err.message)}</p>`;
     }
   }
 
@@ -4496,6 +4657,70 @@
         },
         null,
         { button: btnRunReflection, busyLabel: "Reflecting..." }
+      );
+    });
+  }
+
+  if (timelineTierTabs) {
+    timelineTierTabs.querySelectorAll(".timeline-tier-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        timelineSearchQuery = "";
+        if (timelineSearchInput) timelineSearchInput.value = "";
+        if (btnTimelineSearchClear) btnTimelineSearchClear.style.display = "none";
+        timelineTier = btn.dataset.tier || "hour";
+        timelineParentKey = null;
+        loadSoulTimeline();
+      });
+    });
+  }
+
+  if (timelineSearchForm) {
+    timelineSearchForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const q = timelineSearchInput?.value.trim() || "";
+      if (!q) {
+        timelineSearchQuery = "";
+        if (btnTimelineSearchClear) btnTimelineSearchClear.style.display = "none";
+        loadSoulTimeline();
+        return;
+      }
+      timelineSearchQuery = q;
+      if (btnTimelineSearchClear) btnTimelineSearchClear.style.display = "inline-flex";
+      withButtonLoading(
+        btnTimelineSearch,
+        () => loadSoulTimeline(),
+        "Searching..."
+      );
+    });
+  }
+
+  if (btnTimelineSearchClear) {
+    btnTimelineSearchClear.addEventListener("click", () => {
+      timelineSearchQuery = "";
+      if (timelineSearchInput) timelineSearchInput.value = "";
+      btnTimelineSearchClear.style.display = "none";
+      loadSoulTimeline();
+    });
+  }
+
+  if (btnTimelineSummarize) {
+    btnTimelineSummarize.addEventListener("click", () => {
+      runAction(
+        async () => {
+          const res = await apiJson("/api/soul/timeline/summarize", {
+            method: "POST",
+            body: JSON.stringify({ include_current_hour: true, max_rollups: 4 }),
+          });
+          const count = (res.result?.rolled_up || []).length;
+          showToast(
+            count > 0
+              ? `Summarized ${count} timeline period(s)!`
+              : "Timeline is already up to date."
+          );
+          await loadSoulTimeline();
+        },
+        null,
+        { button: btnTimelineSummarize, busyLabel: "Summarizing..." }
       );
     });
   }

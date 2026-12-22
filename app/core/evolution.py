@@ -933,6 +933,7 @@ class EvolutionEngine:
                 recent_notes.append(f"[{entry.plugin_id}/{entry.emotion}] {note}")
             if len(recent_notes) >= 12:
                 break
+        timeline_ctx = self.soul.timeline.build_pyramid_context(detail="full")
         return {
             "available": True,
             "days_alive": ident.days_alive,
@@ -950,6 +951,7 @@ class EvolutionEngine:
             "active_evolved_rules": [r.model_dump() for r in self.soul.list_evolved_rules()],
             "core_memories": memories,
             "recent_memory_notes": recent_notes,
+            **({"memory_timeline": timeline_ctx} if timeline_ctx else {}),
             "autonomous_soul_health": self.soul.get_autonomous_health_summary(),
             "router_pools": (
                 self.model_router.get_pool_router_status().get("pools")

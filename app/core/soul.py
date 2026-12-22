@@ -22,6 +22,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+from app.core.memory_timeline import MemoryTimelineEngine
 from app.core.model_router import ModelRouter
 from app.core.persistence import append_jsonl_line, atomic_write_json, atomic_write_text
 from app.models import sanitize_caption
@@ -665,7 +666,13 @@ class StreakBreakPlan:
 class SoulEngine:
     """Manages ByteSloth's persistent identity, memories, episodic log, offline deck, and cabin fever."""
 
-    def __init__(self, soul_dir: Path, *, birth_date_iso: str | None = None) -> None:
+    def __init__(
+        self,
+        soul_dir: Path,
+        *,
+        birth_date_iso: str | None = None,
+        tz_name: str = "Europe/Stockholm",
+    ) -> None:
         self.soul_dir = soul_dir
         self.soul_dir.mkdir(parents=True, exist_ok=True)
 
@@ -675,6 +682,7 @@ class SoulEngine:
         self.deck_path = self.soul_dir / "offline_deck.json"
         self.evolved_rules_path = self.soul_dir / "evolved_rules.json"
         self.local_mappings_path = self.soul_dir.parent / "local_plugins" / "vital_mappings.json"
+        self.timeline = MemoryTimelineEngine(self.soul_dir / "timeline.db", tz_name=tz_name)
 
         self.identity: SoulIdentity = self._load_identity(birth_date_iso)
         self.memories: list[CoreMemory] = self._load_memories()
@@ -691,6 +699,10 @@ class SoulEngine:
         }
 
         self.sync_days_alive()
+
+    def close(self) -> None:
+        """Close persistent SQLite resources cleanly on shutdown."""
+        self.timeline.close()
 
     # ---- Persistence ----
 
@@ -1498,6 +1510,8 @@ class SoulEngine:
         ambient_data: dict[str, Any] | None = None,
         plugin_id: str = "",
         hour: int | None = None,
+        query_text: str = "",
+        timeline_detail: str = "compact",
     ) -> dict[str, Any]:
         """Compact soul snapshot injected into every Brain prompt so personality & vitals stay consistent."""
         self.sync_days_alive()
@@ -1552,6 +1566,12 @@ class SoulEngine:
                 "boredom_score": streak.boredom_score,
                 "reason": streak.reason,
             }
+        timeline_ctx = self.timeline.build_pyramid_context(
+            query_text=query_text,
+            detail=timeline_detail,
+        )
+        if timeline_ctx:
+            payload["memory_timeline"] = timeline_ctx
         return payload
 
     # ---- Autonomous Streak-Breaking & Memory Recall Heuristic (Zero-RAM overhead) ----
@@ -1886,7 +1906,42 @@ class SoulEngine:
             self.identity.last_provider_name = provider_name
             self.identity.last_model = model
         self._save_identity()
+        try:
+            self.timeline.record_event(
+                event_type="thought",
+                plugin_id=plugin_id,
+                emotion=emotion,
+                caption=caption,
+                summary=context_summary,
+                memory_note=clean_note,
+                vitals=self.get_vitals_snapshot(),
+            )
+        except Exception as exc:
+            logger.debug("Timeline event recording skipped: %s", exc)
         return entry
+
+    def record_chat_turn(
+        self,
+        *,
+        user_message: str,
+        reply: str,
+        mood: str = "chatting",
+        source: str = "chat",
+    ) -> None:
+        """Record a direct chat exchange into the hierarchical timeline event stream."""
+        try:
+            msg_s = sanitize_caption(user_message, max_length=100)
+            rep_s = sanitize_caption(reply, max_length=100)
+            self.timeline.record_event(
+                event_type="chat",
+                plugin_id="direct_chat",
+                emotion=sanitize_caption(mood or "chatting", max_length=48) or "chatting",
+                caption=rep_s,
+                summary=f"Owner ({source}): {msg_s} | Sloth: {rep_s}",
+                vitals=self.get_vitals_snapshot(),
+            )
+        except Exception as exc:
+            logger.debug("Timeline chat recording skipped: %s", exc)
 
     def get_recent_episodic(self, limit: int = 15) -> list[EpisodicEntry]:
         return list(self._episodic[:limit])
@@ -2704,4 +2759,5 @@ class SoulEngine:
                 "total_captions": sum(deck_counts.values()),
                 "bucket_counts": deck_counts,
             },
+            "timeline_stats": self.timeline.get_stats(),
         }

@@ -64,6 +64,7 @@ class ByteSlothService:
             else SoulEngine(
                 settings.data_path / "soul",
                 birth_date_iso=saved_rt.sloth_birth_date,
+                tz_name=settings.timezone,
             )
         )
         self.brain = brain or SlothBrain(
@@ -105,6 +106,7 @@ class ByteSlothService:
         self._animation_task: asyncio.Task[None] | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._bg_maintenance_enabled: bool = True
+        self._timeline_catchup_running: bool = False
 
         self._current_context: ResolvedContext | None = None
         self._current_frame: ActiveFrameState | None = None
@@ -185,6 +187,10 @@ class ByteSlothService:
         async with self._frame_cond:
             self._frame_cond.notify_all()
         self.display.close()
+        try:
+            self.soul.close()
+        except Exception:
+            pass
 
     def _spawn_bg(self, coro: Any, *, name: str) -> None:
         task = asyncio.create_task(coro, name=name)
@@ -219,6 +225,23 @@ class ByteSlothService:
                     logger.warning("Background offline deck refresh failed: %s", exc)
 
             self._spawn_bg(_run_deck(), name="bytesloth-offline-deck")
+
+        is_sleeping = bool(self._current_frame and self._current_frame.is_sleep)
+        if not self._timeline_catchup_running and not is_sleeping:
+            async def _run_timeline_catchup() -> None:
+                self._timeline_catchup_running = True
+                try:
+                    await self.soul.timeline.run_catchup(
+                        self.model_router,
+                        now_local=datetime.now(self.plugin_manager._tz),
+                        max_rollups=2,
+                    )
+                except Exception as exc:
+                    logger.warning("Background timeline catchup skipped: %s", exc)
+                finally:
+                    self._timeline_catchup_running = False
+
+            self._spawn_bg(_run_timeline_catchup(), name="bytesloth-timeline-catchup")
 
     # ---- Cabin Fever & Reconnection Sprite Helpers ----
 
@@ -1403,6 +1426,57 @@ class ByteSlothService:
             res = await self.soul.run_reflection(self.model_router)
             return {**res, "soul": self.soul.get_soul_payload()}
 
+    def get_timeline_payload(
+        self,
+        *,
+        tier: str | None = None,
+        parent_key: str | None = None,
+        limit: int = 30,
+    ) -> dict[str, Any]:
+        nodes = self.soul.timeline.list_nodes(tier=tier, parent_key=parent_key, limit=limit)
+        return {
+            "ok": True,
+            "tier": tier,
+            "parent_key": parent_key,
+            "stats": self.soul.timeline.get_stats(),
+            "nodes": [n.model_dump() for n in nodes],
+        }
+
+    def search_timeline(
+        self,
+        *,
+        query: str,
+        tier: str | None = None,
+        limit: int = 15,
+    ) -> dict[str, Any]:
+        results = self.soul.timeline.search(query, tier=tier, limit=limit)
+        return {
+            "ok": True,
+            "query": query,
+            "tier": tier,
+            "results": results,
+        }
+
+    async def run_timeline_summarize(
+        self,
+        *,
+        include_current_hour: bool = False,
+        max_rollups: int = 3,
+    ) -> dict[str, Any]:
+        now_local = datetime.now(self.plugin_manager._tz)
+        res = await self.soul.timeline.run_catchup(
+            self.model_router,
+            now_local=now_local,
+            max_rollups=max_rollups,
+            include_current_hour=include_current_hour,
+        )
+        return {
+            "ok": True,
+            "result": res,
+            "stats": self.soul.timeline.get_stats(),
+            "soul": self.soul.get_soul_payload(),
+        }
+
     async def run_scenario(self, scenario_id: str) -> dict[str, Any]:
         scenario = self.plugin_manager.find_scenario(scenario_id)
         if scenario is None:
@@ -2064,7 +2138,14 @@ class ByteSlothService:
         )
         if not isinstance(res, dict) or "chat" not in res:
             raise ValueError("Installed direct_chat plugin returned an invalid response.")
-        return dict(res["chat"])
+        chat = dict(res["chat"])
+        self.soul.record_chat_turn(
+            user_message=message,
+            reply=str(chat.get("reply", "")),
+            mood=str(chat.get("mood", "chatting")),
+            source=source,
+        )
+        return chat
 
     # ---- Generic Plugin Declarative UI & Action Bridge ----
 
