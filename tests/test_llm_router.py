@@ -330,14 +330,15 @@ def test_pool_aware_cadence_adaptive_stretch_reflection_scaling_and_evolution_wi
     assert router.pool_quota_ratio("pulse") == 1.0
     assert router.suggested_pulse_interval_minutes("pulse") == 5
 
-    # Burn most of pulse's daily quota (simulate by recording RPD usage) -> cadence stretches automatically
+    # Burn most of pulse's daily quota (simulate RPD usage without 28k atomic disk writes) -> cadence stretches automatically
     policy = cfg.effective_reset_policy("gemini_free")
     for mid in cfg.pools["pulse"].models:
         limit = cfg.models[mid].rpd
-        for _ in range(int(limit * 0.8)):
-            router.state.record_success(
-                mid, estimated_tokens=10, now_utc=clock.now, policy=policy
-            )
+        router.state.record_success(
+            mid, estimated_tokens=10, now_utc=clock.now, policy=policy
+        )
+        router.state._model_state(mid).requests_today = int(limit * 0.8)
+    router.state.save()
     ratio = router.pool_quota_ratio("pulse")
     assert 0.15 <= ratio <= 0.25
     assert router.suggested_pulse_interval_minutes("pulse") == 20  # 5 min x 4
@@ -345,10 +346,8 @@ def test_pool_aware_cadence_adaptive_stretch_reflection_scaling_and_evolution_wi
     # Nearly exhausted -> capped at max_pulse_interval_minutes (30)
     for mid in cfg.pools["pulse"].models:
         limit = cfg.models[mid].rpd
-        for _ in range(int(limit * 0.15)):
-            router.state.record_success(
-                mid, estimated_tokens=10, now_utc=clock.now, policy=policy
-            )
+        router.state._model_state(mid).requests_today += int(limit * 0.15)
+    router.state.save()
     assert router.suggested_pulse_interval_minutes("pulse") == 30
 
     # Evolution window 00:05 PT -> 09:05 Stockholm (CET) in winter
