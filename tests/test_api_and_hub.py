@@ -201,7 +201,7 @@ def test_api_dashboard_and_plugin_hub_install(tmp_path: Path) -> None:
         assert len(client.get("/api/history?limit=15").json()["items"]) == hist_count_before
 
         # 10. Live MJPEG stream yields valid multipart PNG frame
-        with client.stream("GET", "/api/screen/stream") as resp:
+        with client.stream("GET", "/api/screen/stream?max_frames=1") as resp:
             assert resp.status_code == 200
             assert "multipart/x-mixed-replace" in resp.headers["content-type"]
             chunk = next(resp.iter_bytes())

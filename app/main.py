@@ -115,10 +115,13 @@ def create_app(
         )
 
     @app.get("/api/screen/stream")
-    async def stream_screen() -> StreamingResponse:
+    async def stream_screen(
+        max_frames: int | None = Query(default=None, ge=1, le=1000),
+    ) -> StreamingResponse:
         """Live MJPEG stream of crisp 1-bit 250x122 PNG frames driven by the Animation Ticker."""
 
         async def mjpeg_generator():
+            sent = 0
             async for png_bytes in app.state.service.stream_frames():
                 header = (
                     b"--frame\r\n"
@@ -126,6 +129,9 @@ def create_app(
                     + f"Content-Length: {len(png_bytes)}\r\n\r\n".encode("ascii")
                 )
                 yield header + png_bytes + b"\r\n"
+                sent += 1
+                if max_frames is not None and sent >= max_frames:
+                    break
 
         return StreamingResponse(
             mjpeg_generator(),
