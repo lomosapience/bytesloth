@@ -1278,7 +1278,7 @@ class ModelRouter:
             "max_output_tokens": max_output_tokens,
         }
         if hasattr(types, "HttpOptions"):
-            http_kw: dict[str, Any] = {"timeout": max(1000, int(float(timeout_sec) * 1000))}
+            http_kw: dict[str, Any] = {"timeout": max(10000, int(float(timeout_sec) * 1000))}
             if hasattr(types, "HttpRetryOptions"):
                 http_kw["retry_options"] = types.HttpRetryOptions(attempts=1)
             cfg_kwargs["http_options"] = types.HttpOptions(**http_kw)

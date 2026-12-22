@@ -90,9 +90,17 @@ models:
     rpd: 20
     supports_vision: true
 
-  gemini-3-flash:
+  gemini-3.7-flash:
     provider: gemini_free
-    model_name: gemini-3-flash
+    model_name: gemini-3.7-flash
+    rpm: 5
+    tpm: 250000
+    rpd: 20
+    supports_vision: true
+
+  gemini-3.5-flash:
+    provider: gemini_free
+    model_name: gemini-3.5-flash
     rpm: 5
     tpm: 250000
     rpd: 20
@@ -171,8 +179,9 @@ pools:
     description: "Direct chat / Telegram conversations and deeper thoughts every 15-20 min"
     models:
       - gemini-3.8-flash
+      - gemini-3.7-flash
       - gemini-3.6-flash
-      - gemini-3-flash
+      - gemini-3.5-flash
       - gemini-helium
       - gemini-4-hydrogen
     fallback_pool: pulse

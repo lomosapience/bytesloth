@@ -45,6 +45,14 @@ POOL_THINKING_LEVELS: dict[str, str] = {
 }
 
 
+def _is_model_not_found_error(err_str: str) -> bool:
+    """Return True when the upstream reports an invalid/non-existent model ID (HTTP 404)."""
+    low = (err_str or "").lower()
+    return "404" in low and any(
+        tok in low for tok in ("not_found", "not found", "is not supported for generatecontent")
+    )
+
+
 class RouterExhaustedError(RuntimeError):
     """Raised when no model in the requested pool or its fallback chain can serve the request."""
 
@@ -515,7 +523,12 @@ class LLMRouter:
                                 model_id,
                             )
                     else:
-                        cd_sec = float(mspec.default_cooldown_sec)
+                        is_404 = _is_model_not_found_error(err_str)
+                        cd_sec = (
+                            max(float(mspec.default_cooldown_sec), 21600.0)
+                            if is_404
+                            else float(mspec.default_cooldown_sec)
+                        )
                         self.state.mark_cooldown(
                             model_id,
                             cooldown_sec=cd_sec,
@@ -524,7 +537,8 @@ class LLMRouter:
                             policy=policy,
                         )
                         logger.warning(
-                            "LLMRouter provider error (%ds cooldown): pool='%s' provider='%s' model='%s': %s",
+                            "LLMRouter %s (%ds cooldown): pool='%s' provider='%s' model='%s': %s",
+                            "404 model not found" if is_404 else "provider error",
                             int(cd_sec),
                             current_pool,
                             mspec.provider,
@@ -679,6 +693,7 @@ class LLMRouter:
                 "fallback_pool": pspec.fallback_pool,
                 "description": pspec.description,
                 "budget": self.get_pool_budget(pname).model_dump(),
+                "thinking_level": POOL_THINKING_LEVELS.get(pname, "LOW"),
                 "cursor": self.state.get_pool_cursor(pname),
                 "ready_models": ready_count,
                 "total_models": len(pspec.models),
