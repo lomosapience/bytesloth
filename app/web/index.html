@@ -264,128 +264,225 @@
       <div class="card">
         <div class="card-header">
           <div>
-            <h2>Providers <span class="muted">(generic wire protocols &middot; env-var credentials only)</span></h2>
+            <h2>Providers &amp; Models <span class="muted">(click a provider to manage actions, connection &amp; model settings)</span></h2>
           </div>
-          <button type="button" class="btn btn-ghost btn-sm" id="btn-cancel-router-provider" style="display:none">Cancel Edit</button>
+          <div class="btn-row">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-add-router-provider">+ Add Provider</button>
+          </div>
         </div>
-        <div id="router-providers-list" class="plugin-cards">
+
+        <div id="router-providers-grid" class="provider-tiles-grid">
           <p class="muted">Loading providers...</p>
         </div>
 
-        <div class="router-section-divider"></div>
-        <h3 id="router-provider-form-title" style="margin-bottom:8px;">Add / Update Provider</h3>
-        <form id="router-provider-form">
-          <input type="hidden" id="rprov-orig-id" value="" />
-          <div class="settings-grid">
-            <div class="form-row">
-              <label for="rprov-id">Provider ID <span class="muted">(slug)</span></label>
-              <input type="text" id="rprov-id" placeholder="e.g. local_ollama, openrouter, my_gateway" required />
+        <!-- Guided 2-step Add Provider panel -->
+        <div id="router-add-provider-panel" class="provider-detail-panel" style="display:none;">
+          <div class="provider-detail-header">
+            <div>
+              <h3>Add New Provider</h3>
+              <p class="muted" style="margin:2px 0 0; font-size:0.8rem;">Step 1: Pick a preset (or Custom) &rarr; Step 2: Confirm connection details</p>
             </div>
-            <div class="form-row">
-              <label for="rprov-type">Wire Protocol</label>
-              <select id="rprov-type">
-                <option value="openai_compatible">OpenAI-Compatible (/v1/chat/completions &mdash; Ollama, vLLM, OpenRouter, Groq, etc.)</option>
-                <option value="gemini">Google GenAI Protocol (google-genai)</option>
-                <option value="anthropic_compatible">Anthropic-Compatible (/v1/messages &amp; compatible proxies)</option>
-              </select>
-            </div>
-            <div class="form-row">
-              <label for="rprov-base-url">Base URL <span class="muted">(optional for default cloud hosts)</span></label>
-              <input type="text" id="rprov-base-url" placeholder="http://host.docker.internal:11434/v1" />
-              <span class="setting-help">Leave blank for default Gemini / Anthropic endpoints, or set any custom endpoint URL.</span>
-            </div>
-            <div class="form-row">
-              <label for="rprov-api-key-env">API Key Env Var Name <span class="muted">(blank = keyless local)</span></label>
-              <input type="text" id="rprov-api-key-env" placeholder="e.g. OPENAI_API_KEY, OPENROUTER_API_KEY, GEMINI_API_KEY" autocomplete="off" />
-              <span class="setting-help">YAML stores only the environment variable name &mdash; never the secret itself.</span>
-            </div>
-            <div class="form-row">
-              <label for="rprov-timeout">Timeout (seconds)</label>
-              <input type="number" id="rprov-timeout" min="1" max="180" step="1" value="15" required />
-            </div>
-            <div class="form-row">
-              <label for="rprov-reset-tz">Quota Reset Timezone &amp; Time <span class="muted">(optional override)</span></label>
-              <div class="model-fetch-row">
-                <input type="text" id="rprov-reset-tz" placeholder="e.g. UTC or America/Los_Angeles" />
-                <input type="text" id="rprov-reset-time" placeholder="00:00" style="max-width:96px;" />
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-cancel-add-provider">Cancel</button>
+          </div>
+
+          <div class="form-row" style="margin-top:10px;">
+            <label>1. Quick Presets <span class="muted">(generic protocol templates &mdash; pre-fills fields below)</span></label>
+            <div id="router-provider-presets" class="provider-presets-row"></div>
+          </div>
+
+          <form id="router-provider-form">
+            <div class="settings-grid">
+              <div class="form-row">
+                <label for="rprov-id">Provider ID <span class="muted">(slug)</span></label>
+                <input type="text" id="rprov-id" placeholder="e.g. local_ollama, openrouter, my_gateway" required />
+              </div>
+              <div class="form-row">
+                <label for="rprov-type">Wire Protocol</label>
+                <select id="rprov-type">
+                  <option value="openai_compatible">OpenAI-Compatible (/v1/chat/completions &mdash; Ollama, vLLM, OpenRouter, Groq, etc.)</option>
+                  <option value="gemini">Google GenAI Protocol (google-genai)</option>
+                  <option value="anthropic_compatible">Anthropic-Compatible (/v1/messages &amp; compatible proxies)</option>
+                </select>
+              </div>
+              <div class="form-row" id="rprov-base-url-row">
+                <label for="rprov-base-url">Base URL <span class="muted">(blank for default cloud host)</span></label>
+                <input type="text" id="rprov-base-url" placeholder="http://host.docker.internal:11434/v1" />
+              </div>
+              <div class="form-row">
+                <label for="rprov-api-key-env">API Key Env Var Name <span class="muted">(blank = keyless local)</span></label>
+                <input type="text" id="rprov-api-key-env" placeholder="e.g. OPENROUTER_API_KEY, GEMINI_API_KEY" autocomplete="off" />
+                <span class="setting-help">YAML stores only the env var name &mdash; never raw secrets.</span>
               </div>
             </div>
-            <div class="form-row" style="grid-column: 1 / -1;">
-              <label for="rprov-extra-headers">Extra HTTP Headers <span class="muted">(optional, one <code>Header: value</code> per line)</span></label>
-              <textarea id="rprov-extra-headers" rows="2" placeholder="HTTP-Referer: https://github.com/lomosapience/bytesloth"></textarea>
-            </div>
-          </div>
-          <div class="btn-row">
-            <button type="submit" class="btn btn-primary" id="btn-save-router-provider">Save Provider</button>
-          </div>
-        </form>
-      </div>
 
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <h2>Models &amp; Quotas <span class="muted">(bind any model to any provider &amp; assign to pools)</span></h2>
-          </div>
-          <button type="button" class="btn btn-ghost btn-sm" id="btn-cancel-router-model" style="display:none">Cancel Edit</button>
-        </div>
-        <div id="router-models-list" class="plugin-cards">
-          <p class="muted">Loading models...</p>
-        </div>
-
-        <div class="router-section-divider"></div>
-        <h3 id="router-model-form-title" style="margin-bottom:8px;">Add / Update Model</h3>
-        <form id="router-model-form">
-          <input type="hidden" id="rmod-orig-id" value="" />
-          <div class="settings-grid">
-            <div class="form-row">
-              <label for="rmod-id">Model ID <span class="muted">(unique router key)</span></label>
-              <input type="text" id="rmod-id" placeholder="e.g. local-qwen-7b or fast-reasoner" required />
-            </div>
-            <div class="form-row">
-              <label for="rmod-provider">Provider</label>
-              <select id="rmod-provider" required>
-                <option value="">Select a provider...</option>
-              </select>
-            </div>
-            <div class="form-row" style="grid-column: 1 / -1;">
-              <label for="rmod-name">Remote / Local Model Name</label>
-              <div class="model-fetch-row">
-                <input type="text" id="rmod-name" placeholder="Exact model identifier expected by the provider" required />
-                <button type="button" class="btn btn-secondary btn-sm" id="btn-fetch-router-models">Fetch Models</button>
+            <details class="provider-advanced-details" id="rprov-advanced-details">
+              <summary>Advanced connection &amp; quota reset settings</summary>
+              <div class="settings-grid" style="margin-top:10px;">
+                <div class="form-row">
+                  <label for="rprov-timeout">Timeout (seconds)</label>
+                  <input type="number" id="rprov-timeout" min="1" max="180" step="1" value="15" required />
+                </div>
+                <div class="form-row">
+                  <label for="rprov-reset-tz">Quota Reset Timezone &amp; Time <span class="muted">(optional)</span></label>
+                  <div class="model-fetch-row">
+                    <input type="text" id="rprov-reset-tz" placeholder="e.g. UTC or America/Los_Angeles" />
+                    <input type="text" id="rprov-reset-time" placeholder="00:00" style="max-width:96px;" />
+                  </div>
+                </div>
+                <div class="form-row" style="grid-column: 1 / -1;">
+                  <label for="rprov-extra-headers">Extra HTTP Headers <span class="muted">(optional, one <code>Header: value</code> per line)</span></label>
+                  <textarea id="rprov-extra-headers" rows="2" placeholder="HTTP-Referer: https://github.com/lomosapience/bytesloth"></textarea>
+                </div>
               </div>
-              <select id="rmod-fetched-select" style="display:none; margin-top:6px;" aria-label="Fetched router models dropdown"></select>
+            </details>
+
+            <div class="btn-row" style="margin-top:12px;">
+              <button type="submit" class="btn btn-primary btn-sm" id="btn-save-router-provider">Save &amp; Open Provider</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-cancel-router-provider">Cancel</button>
             </div>
-            <div class="form-row">
-              <label for="rmod-rpm">RPM Limit <span class="muted">(blank = unlimited)</span></label>
-              <input type="number" id="rmod-rpm" min="1" step="1" placeholder="Unlimited" />
+          </form>
+        </div>
+
+        <!-- Contextual Provider Drill-Down Workspace -->
+        <div id="router-provider-detail" class="provider-detail-panel" style="display:none;">
+          <div id="router-provider-detail-header"></div>
+          <div id="router-provider-ping-banner" class="provider-ping-banner" style="display:none;"></div>
+          <div id="router-provider-delete-confirm" class="provider-confirm-banner" style="display:none;"></div>
+
+          <!-- Sub-view 1: Provider Models & Discovery -->
+          <div id="router-provider-models-view">
+            <div class="router-section-divider" style="margin-top:12px;"></div>
+            <div class="card-header" style="margin-bottom:8px;">
+              <h4 id="router-provider-models-title" style="margin:0;">Models</h4>
+              <div class="btn-row">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-provider-fetch-models">Fetch Available Models</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btn-provider-add-model">+ Add Model</button>
+              </div>
             </div>
-            <div class="form-row">
-              <label for="rmod-tpm">TPM Limit <span class="muted">(blank = unlimited)</span></label>
-              <input type="number" id="rmod-tpm" min="1000" step="1000" placeholder="Unlimited" />
+
+            <div id="router-provider-discovered-box" class="discovered-models-box" style="display:none;">
+              <div class="plugin-card-top" style="margin-bottom:8px;">
+                <input type="text" id="router-discovered-filter" placeholder="Filter discovered models..." style="max-width:280px;" aria-label="Filter discovered models" />
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-close-discovered">Hide</button>
+              </div>
+              <div id="router-discovered-list" class="discovered-models-list"></div>
             </div>
-            <div class="form-row">
-              <label for="rmod-rpd">RPD Limit <span class="muted">(blank = unlimited)</span></label>
-              <input type="number" id="rmod-rpd" min="1" step="1" placeholder="Unlimited" />
-            </div>
-            <div class="form-row">
-              <label for="rmod-max-input">Max Input Tokens <span class="muted">(optional guard)</span></label>
-              <input type="number" id="rmod-max-input" min="100" step="500" placeholder="Auto (85% TPM)" />
-            </div>
+
+            <div id="router-provider-models-list" class="plugin-cards"></div>
           </div>
-          <div class="checkbox-row">
-            <label class="toggle-label">
-              <input type="checkbox" id="rmod-vision" checked />
-              <span>Supports Vision (multimodal images)</span>
-            </label>
+
+          <!-- Sub-view 2: Add Model to Selected Provider -->
+          <div id="router-provider-add-model-view" style="display:none;">
+            <div class="router-section-divider" style="margin-top:12px;"></div>
+            <div class="card-header" style="margin-bottom:8px;">
+              <h4 style="margin:0;">Add Model to <code id="rmod-provider-badge"></code></h4>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-cancel-router-model">Back to Models</button>
+            </div>
+            <form id="router-model-form">
+              <div class="settings-grid">
+                <div class="form-row">
+                  <label for="rmod-name">Remote / Local Model Name</label>
+                  <input type="text" id="rmod-name" placeholder="Exact model identifier expected by the provider" required />
+                </div>
+                <div class="form-row">
+                  <label for="rmod-id">Model ID <span class="muted">(unique router key)</span></label>
+                  <input type="text" id="rmod-id" placeholder="Auto-filled from model name or custom slug" required />
+                </div>
+              </div>
+
+              <div class="form-row" style="margin-top:6px;">
+                <label>Assign to Pools <span class="muted">(click to toggle membership)</span></label>
+                <div id="rmod-pools-pills" class="pool-pill-group"></div>
+              </div>
+
+              <div class="card-header" style="margin:10px 0 6px;">
+                <label style="margin:0; font-size:0.84rem; font-weight:600;">Usage Limits &amp; Capabilities <span class="muted">(blank = unlimited)</span></label>
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-rmod-unlimited">Set Unlimited</button>
+              </div>
+              <div class="settings-grid">
+                <div class="form-row">
+                  <label for="rmod-rpm">RPM Limit</label>
+                  <input type="number" id="rmod-rpm" min="1" step="1" placeholder="Unlimited" />
+                </div>
+                <div class="form-row">
+                  <label for="rmod-tpm">TPM Limit</label>
+                  <input type="number" id="rmod-tpm" min="1000" step="1000" placeholder="Unlimited" />
+                </div>
+                <div class="form-row">
+                  <label for="rmod-rpd">RPD Limit</label>
+                  <input type="number" id="rmod-rpd" min="1" step="1" placeholder="Unlimited" />
+                </div>
+                <div class="form-row">
+                  <label for="rmod-max-input">Max Input Tokens</label>
+                  <input type="number" id="rmod-max-input" min="100" step="500" placeholder="Auto (85% TPM)" />
+                </div>
+              </div>
+              <div class="checkbox-row">
+                <label class="toggle-label">
+                  <input type="checkbox" id="rmod-vision" checked />
+                  <span>Supports Vision (multimodal images)</span>
+                </label>
+              </div>
+              <div class="btn-row" style="margin-top:12px;">
+                <button type="submit" class="btn btn-primary btn-sm" id="btn-save-router-model">Save Model</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-cancel-router-model-2">Cancel</button>
+              </div>
+            </form>
           </div>
-          <div class="form-row" style="margin-top:8px;">
-            <label>Assign to Pools</label>
-            <div id="rmod-pools-checkboxes" class="pool-checkbox-group"></div>
+
+          <!-- Sub-view 3: Edit Connection Settings for Selected Provider -->
+          <div id="router-provider-settings-view" style="display:none;">
+            <div class="router-section-divider" style="margin-top:12px;"></div>
+            <div class="card-header" style="margin-bottom:8px;">
+              <h4 style="margin:0;">Connection Settings: <code id="rprov-edit-badge"></code></h4>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-cancel-provider-edit">Back to Models</button>
+            </div>
+            <form id="router-provider-edit-form">
+              <div class="settings-grid">
+                <div class="form-row">
+                  <label for="rprov-edit-type">Wire Protocol</label>
+                  <select id="rprov-edit-type">
+                    <option value="openai_compatible">OpenAI-Compatible (/v1/chat/completions &mdash; Ollama, vLLM, OpenRouter, Groq, etc.)</option>
+                    <option value="gemini">Google GenAI Protocol (google-genai)</option>
+                    <option value="anthropic_compatible">Anthropic-Compatible (/v1/messages &amp; compatible proxies)</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label for="rprov-edit-api-key-env">API Key Env Var Name <span class="muted">(blank = keyless)</span></label>
+                  <input type="text" id="rprov-edit-api-key-env" placeholder="e.g. OPENAI_API_KEY, GEMINI_API_KEY" autocomplete="off" />
+                </div>
+                <div class="form-row" style="grid-column: 1 / -1;">
+                  <label for="rprov-edit-base-url">Base URL <span class="muted">(blank for default cloud host)</span></label>
+                  <input type="text" id="rprov-edit-base-url" placeholder="http://host.docker.internal:11434/v1" />
+                </div>
+              </div>
+              <details class="provider-advanced-details" id="rprov-edit-advanced-details">
+                <summary>Advanced connection &amp; quota reset settings</summary>
+                <div class="settings-grid" style="margin-top:10px;">
+                  <div class="form-row">
+                    <label for="rprov-edit-timeout">Timeout (seconds)</label>
+                    <input type="number" id="rprov-edit-timeout" min="1" max="180" step="1" value="15" required />
+                  </div>
+                  <div class="form-row">
+                    <label for="rprov-edit-reset-tz">Quota Reset Timezone &amp; Time <span class="muted">(optional)</span></label>
+                    <div class="model-fetch-row">
+                      <input type="text" id="rprov-edit-reset-tz" placeholder="e.g. UTC or America/Los_Angeles" />
+                      <input type="text" id="rprov-edit-reset-time" placeholder="00:00" style="max-width:96px;" />
+                    </div>
+                  </div>
+                  <div class="form-row" style="grid-column: 1 / -1;">
+                    <label for="rprov-edit-extra-headers">Extra HTTP Headers <span class="muted">(one <code>Header: value</code> per line)</span></label>
+                    <textarea id="rprov-edit-extra-headers" rows="2" placeholder="HTTP-Referer: https://github.com/lomosapience/bytesloth"></textarea>
+                  </div>
+                </div>
+              </details>
+              <div class="btn-row" style="margin-top:12px;">
+                <button type="submit" class="btn btn-primary btn-sm" id="btn-save-provider-edit">Save Connection</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-back-provider-models">Back to Models</button>
+              </div>
+            </form>
           </div>
-          <div class="btn-row" style="margin-top:12px;">
-            <button type="submit" class="btn btn-primary" id="btn-save-router-model">Save Model</button>
-          </div>
-        </form>
+        </div>
       </div>
     </section>
 

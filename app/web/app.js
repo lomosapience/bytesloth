@@ -46,40 +46,70 @@
   const rpModelsSelector = document.getElementById("rp-models-selector");
   const btnSaveRouterPool = document.getElementById("btn-save-router-pool");
 
-  // Provider CRUD DOM
-  const routerProvidersList = document.getElementById("router-providers-list");
+  // Providers & Models Drill-Down DOM
+  const btnAddRouterProvider = document.getElementById("btn-add-router-provider");
+  const routerProvidersGrid = document.getElementById("router-providers-grid");
+  const routerAddProviderPanel = document.getElementById("router-add-provider-panel");
+  const btnCancelAddProvider = document.getElementById("btn-cancel-add-provider");
+  const routerProviderPresets = document.getElementById("router-provider-presets");
   const routerProviderForm = document.getElementById("router-provider-form");
-  const routerProviderFormTitle = document.getElementById("router-provider-form-title");
   const btnCancelRouterProvider = document.getElementById("btn-cancel-router-provider");
-  const rprovOrigIdInput = document.getElementById("rprov-orig-id");
   const rprovIdInput = document.getElementById("rprov-id");
   const rprovTypeSelect = document.getElementById("rprov-type");
   const rprovBaseUrlInput = document.getElementById("rprov-base-url");
   const rprovApiKeyEnvInput = document.getElementById("rprov-api-key-env");
+  const rprovAdvancedDetails = document.getElementById("rprov-advanced-details");
   const rprovTimeoutInput = document.getElementById("rprov-timeout");
   const rprovResetTzInput = document.getElementById("rprov-reset-tz");
   const rprovResetTimeInput = document.getElementById("rprov-reset-time");
   const rprovExtraHeadersInput = document.getElementById("rprov-extra-headers");
   const btnSaveRouterProvider = document.getElementById("btn-save-router-provider");
 
-  // Model CRUD DOM
-  const routerModelsList = document.getElementById("router-models-list");
-  const routerModelForm = document.getElementById("router-model-form");
-  const routerModelFormTitle = document.getElementById("router-model-form-title");
+  const routerProviderDetail = document.getElementById("router-provider-detail");
+  const routerProviderDetailHeader = document.getElementById("router-provider-detail-header");
+  const routerProviderPingBanner = document.getElementById("router-provider-ping-banner");
+  const routerProviderDeleteConfirm = document.getElementById("router-provider-delete-confirm");
+
+  const routerProviderModelsView = document.getElementById("router-provider-models-view");
+  const routerProviderModelsTitle = document.getElementById("router-provider-models-title");
+  const btnProviderFetchModels = document.getElementById("btn-provider-fetch-models");
+  const btnProviderAddModel = document.getElementById("btn-provider-add-model");
+  const routerProviderDiscoveredBox = document.getElementById("router-provider-discovered-box");
+  const routerDiscoveredFilter = document.getElementById("router-discovered-filter");
+  const btnCloseDiscovered = document.getElementById("btn-close-discovered");
+  const routerDiscoveredList = document.getElementById("router-discovered-list");
+  const routerProviderModelsList = document.getElementById("router-provider-models-list");
+
+  const routerProviderAddModelView = document.getElementById("router-provider-add-model-view");
+  const rmodProviderBadge = document.getElementById("rmod-provider-badge");
   const btnCancelRouterModel = document.getElementById("btn-cancel-router-model");
-  const rmodOrigIdInput = document.getElementById("rmod-orig-id");
-  const rmodIdInput = document.getElementById("rmod-id");
-  const rmodProviderSelect = document.getElementById("rmod-provider");
+  const btnCancelRouterModel2 = document.getElementById("btn-cancel-router-model-2");
+  const routerModelForm = document.getElementById("router-model-form");
   const rmodNameInput = document.getElementById("rmod-name");
-  const btnFetchRouterModels = document.getElementById("btn-fetch-router-models");
-  const rmodFetchedSelect = document.getElementById("rmod-fetched-select");
+  const rmodIdInput = document.getElementById("rmod-id");
+  const rmodPoolsPills = document.getElementById("rmod-pools-pills");
+  const btnRmodUnlimited = document.getElementById("btn-rmod-unlimited");
   const rmodRpmInput = document.getElementById("rmod-rpm");
   const rmodTpmInput = document.getElementById("rmod-tpm");
   const rmodRpdInput = document.getElementById("rmod-rpd");
   const rmodMaxInput = document.getElementById("rmod-max-input");
   const rmodVisionCheckbox = document.getElementById("rmod-vision");
-  const rmodPoolsCheckboxes = document.getElementById("rmod-pools-checkboxes");
   const btnSaveRouterModel = document.getElementById("btn-save-router-model");
+
+  const routerProviderSettingsView = document.getElementById("router-provider-settings-view");
+  const rprovEditBadge = document.getElementById("rprov-edit-badge");
+  const btnCancelProviderEdit = document.getElementById("btn-cancel-provider-edit");
+  const btnBackProviderModels = document.getElementById("btn-back-provider-models");
+  const routerProviderEditForm = document.getElementById("router-provider-edit-form");
+  const rprovEditTypeSelect = document.getElementById("rprov-edit-type");
+  const rprovEditApiKeyEnvInput = document.getElementById("rprov-edit-api-key-env");
+  const rprovEditBaseUrlInput = document.getElementById("rprov-edit-base-url");
+  const rprovEditAdvancedDetails = document.getElementById("rprov-edit-advanced-details");
+  const rprovEditTimeoutInput = document.getElementById("rprov-edit-timeout");
+  const rprovEditResetTzInput = document.getElementById("rprov-edit-reset-tz");
+  const rprovEditResetTimeInput = document.getElementById("rprov-edit-reset-time");
+  const rprovEditExtraHeadersInput = document.getElementById("rprov-edit-extra-headers");
+  const btnSaveProviderEdit = document.getElementById("btn-save-provider-edit");
 
   // Soul & Memory DOM
   const soulStatsStrip = document.getElementById("soul-stats-strip");
@@ -1424,135 +1454,874 @@
       .join("\n");
   }
 
-  function resetRouterProviderForm() {
-    if (!routerProviderForm) return;
-    rprovOrigIdInput.value = "";
-    rprovIdInput.value = "";
-    rprovIdInput.readOnly = false;
-    rprovTypeSelect.value = "openai_compatible";
-    rprovBaseUrlInput.value = "";
-    rprovApiKeyEnvInput.value = "";
-    rprovTimeoutInput.value = "15";
-    rprovResetTzInput.value = "";
-    rprovResetTimeInput.value = "";
-    rprovExtraHeadersInput.value = "";
-    if (routerProviderFormTitle) routerProviderFormTitle.textContent = "Add / Update Provider";
-    if (btnSaveRouterProvider) btnSaveRouterProvider.textContent = "Save Provider";
-    if (btnCancelRouterProvider) btnCancelRouterProvider.style.display = "none";
+  let selectedProviderId = null;
+  let providerPanelMode = "models"; // "models" | "add-model" | "settings"
+  let showAddProviderPanel = false;
+  let activeProviderPreset = "";
+  let expandedModelId = null;
+  let confirmDeleteProviderId = null;
+  let confirmDeleteModelId = null;
+  const providerPingResults = {};
+  const providerDiscoveredModels = {};
+  let discoveredFilterText = "";
+  let addModelIdTouched = false;
+
+  const PROVIDER_PRESETS = [
+    {
+      id: "ollama",
+      label: "Local Ollama / LM Studio",
+      hint: "Keyless local OpenAI API",
+      slug: "local_ollama",
+      type: "openai_compatible",
+      base_url: "http://host.docker.internal:11434/v1",
+      api_key_env: "",
+      reset_tz: "",
+      reset_time: "",
+    },
+    {
+      id: "openrouter",
+      label: "OpenRouter",
+      hint: "Multi-vendor OpenAI endpoint",
+      slug: "openrouter",
+      type: "openai_compatible",
+      base_url: "https://openrouter.ai/api/v1",
+      api_key_env: "OPENROUTER_API_KEY",
+      reset_tz: "UTC",
+      reset_time: "00:00",
+    },
+    {
+      id: "groq",
+      label: "Groq",
+      hint: "Fast OpenAI-compatible inference",
+      slug: "groq",
+      type: "openai_compatible",
+      base_url: "https://api.groq.com/openai/v1",
+      api_key_env: "GROQ_API_KEY",
+      reset_tz: "UTC",
+      reset_time: "00:00",
+    },
+    {
+      id: "gemini",
+      label: "Google Gemini",
+      hint: "Google GenAI SDK",
+      slug: "gemini",
+      type: "gemini",
+      base_url: "",
+      api_key_env: "GEMINI_API_KEY",
+      reset_tz: "America/Los_Angeles",
+      reset_time: "00:00",
+    },
+    {
+      id: "anthropic",
+      label: "Anthropic",
+      hint: "Claude /v1/messages API",
+      slug: "anthropic",
+      type: "anthropic_compatible",
+      base_url: "https://api.anthropic.com/v1",
+      api_key_env: "ANTHROPIC_API_KEY",
+      reset_tz: "",
+      reset_time: "",
+    },
+    {
+      id: "custom",
+      label: "Custom Endpoint",
+      hint: "Any compatible host URL",
+      slug: "custom_provider",
+      type: "openai_compatible",
+      base_url: "",
+      api_key_env: "",
+      reset_tz: "",
+      reset_time: "",
+    },
+  ];
+
+  function nextUniqueProviderSlug(baseSlug) {
+    const existing = poolRouterCache?.providers || {};
+    const clean = String(baseSlug || "provider").replace(/[^a-zA-Z0-9_-]+/g, "_");
+    if (!existing[clean]) return clean;
+    let idx = 2;
+    while (existing[`${clean}_${idx}`]) idx += 1;
+    return `${clean}_${idx}`;
   }
 
-  function startEditRouterProvider(providerId) {
-    const prov = poolRouterCache?.providers?.[providerId];
-    if (!prov || !routerProviderForm) return;
-    rprovOrigIdInput.value = providerId;
-    rprovIdInput.value = providerId;
-    rprovIdInput.readOnly = true;
-    rprovTypeSelect.value = prov.type || "openai_compatible";
-    rprovBaseUrlInput.value = prov.base_url || "";
-    rprovApiKeyEnvInput.value = prov.api_key_env || "";
-    rprovTimeoutInput.value = String(prov.timeout_sec ?? 15);
-    rprovResetTzInput.value = prov.reset_policy?.timezone || "";
-    rprovResetTimeInput.value = prov.reset_policy?.reset_time || "";
-    rprovExtraHeadersInput.value = formatExtraHeadersText(prov.extra_headers);
-    if (routerProviderFormTitle) routerProviderFormTitle.textContent = `Edit Provider: ${providerId}`;
-    if (btnSaveRouterProvider) btnSaveRouterProvider.textContent = "Save Provider Changes";
-    if (btnCancelRouterProvider) btnCancelRouterProvider.style.display = "inline-flex";
-    routerProviderForm.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  function suggestModelSlug(remoteName) {
+    let clean = String(remoteName || "").trim();
+    if (clean.includes("/")) clean = clean.split("/").pop();
+    clean = clean
+      .replace(/^models\//, "")
+      .replace(/[^a-zA-Z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .toLowerCase();
+    return clean;
   }
 
-  function syncModelFormSelectors(poolRouter, selectedProvider = null, checkedPools = null) {
-    if (!poolRouter) return;
-    const providers = poolRouter.providers || {};
-    const pools = poolRouter.pools || {};
+  function renderProviderPresets() {
+    if (!routerProviderPresets) return;
+    routerProviderPresets.innerHTML = PROVIDER_PRESETS.map(
+      (preset) => `
+        <button type="button" class="provider-preset-btn ${activeProviderPreset === preset.id ? "active" : ""}" data-preset="${escapeHtml(preset.id)}">
+          <span>${escapeHtml(preset.label)}</span>
+          <small>${escapeHtml(preset.hint)}</small>
+        </button>`
+    ).join("");
 
-    if (rmodProviderSelect) {
-      const prev = selectedProvider !== null ? selectedProvider : rmodProviderSelect.value;
-      const provEntries = Object.entries(providers);
-      if (!provEntries.length) {
-        rmodProviderSelect.innerHTML = '<option value="">Create a provider first...</option>';
-      } else {
-        rmodProviderSelect.innerHTML = provEntries
-          .map(
-            ([pid, p]) =>
-              `<option value="${escapeHtml(pid)}">${escapeHtml(pid)} (${escapeHtml(formatProtocolLabel(p.type))})</option>`
-          )
-          .join("");
-        if (prev && providers[prev]) {
-          rmodProviderSelect.value = prev;
-        }
-      }
+    routerProviderPresets.querySelectorAll(".provider-preset-btn").forEach((btn) => {
+      btn.addEventListener("click", () => applyProviderPreset(btn.dataset.preset));
+    });
+  }
+
+  function applyProviderPreset(presetId) {
+    const preset = PROVIDER_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return;
+    activeProviderPreset = presetId;
+    if (rprovIdInput) rprovIdInput.value = nextUniqueProviderSlug(preset.slug);
+    if (rprovTypeSelect) rprovTypeSelect.value = preset.type;
+    if (rprovBaseUrlInput) rprovBaseUrlInput.value = preset.base_url;
+    if (rprovApiKeyEnvInput) rprovApiKeyEnvInput.value = preset.api_key_env;
+    if (rprovTimeoutInput) rprovTimeoutInput.value = "15";
+    if (rprovResetTzInput) rprovResetTzInput.value = preset.reset_tz || "";
+    if (rprovResetTimeInput) rprovResetTimeInput.value = preset.reset_time || "";
+    if (rprovExtraHeadersInput) rprovExtraHeadersInput.value = "";
+    if (rprovAdvancedDetails) rprovAdvancedDetails.open = Boolean(preset.reset_tz);
+    updateProtocolPlaceholders(preset.type, rprovBaseUrlInput, rprovApiKeyEnvInput);
+    renderProviderPresets();
+  }
+
+  function updateProtocolPlaceholders(ptype, baseInput, keyInput) {
+    if (!baseInput || !keyInput) return;
+    if (ptype === "openai_compatible") {
+      baseInput.placeholder = "http://host.docker.internal:11434/v1";
+      keyInput.placeholder = "e.g. OPENROUTER_API_KEY, GROQ_API_KEY (or blank)";
+    } else if (ptype === "anthropic_compatible") {
+      baseInput.placeholder = "https://api.anthropic.com/v1 (or custom proxy URL)";
+      keyInput.placeholder = "e.g. ANTHROPIC_API_KEY";
+    } else {
+      baseInput.placeholder = "Leave blank for default Google GenAI host";
+      keyInput.placeholder = "e.g. GEMINI_API_KEY";
     }
-
-    if (rmodPoolsCheckboxes) {
-      const activeChecked =
-        checkedPools !== null
-          ? new Set(checkedPools)
-          : new Set(
-              Array.from(rmodPoolsCheckboxes.querySelectorAll('input[type="checkbox"]:checked')).map(
-                (el) => el.value
-              )
-            );
-      const poolNames = Object.keys(pools);
-      if (!poolNames.length) {
-        rmodPoolsCheckboxes.innerHTML = '<span class="muted">No pools defined yet.</span>';
-      } else {
-        rmodPoolsCheckboxes.innerHTML = poolNames
-          .map(
-            (pname) => `
-            <label class="toggle-label">
-              <input type="checkbox" value="${escapeHtml(pname)}" ${activeChecked.has(pname) ? "checked" : ""} />
-              <span><code>${escapeHtml(pname)}</code></span>
-            </label>`
-          )
-          .join("");
-      }
-    }
   }
 
-  function resetRouterModelForm() {
+  function openAddProviderPanel() {
+    showAddProviderPanel = true;
+    selectedProviderId = null;
+    confirmDeleteProviderId = null;
+    confirmDeleteModelId = null;
+    if (routerProviderDetail) routerProviderDetail.style.display = "none";
+    if (routerAddProviderPanel) routerAddProviderPanel.style.display = "block";
+    if (!activeProviderPreset) {
+      applyProviderPreset(poolRouterCache?.providers?.local_ollama ? "custom" : "ollama");
+    } else {
+      renderProviderPresets();
+    }
+    renderProvidersGrid(poolRouterCache);
+    routerAddProviderPanel?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
+  function closeAddProviderPanel() {
+    showAddProviderPanel = false;
+    activeProviderPreset = "";
+    if (routerAddProviderPanel) routerAddProviderPanel.style.display = "none";
+    renderProvidersGrid(poolRouterCache);
+  }
+
+  function renderAddModelPoolPills(checkedPools = null) {
+    if (!rmodPoolsPills) return;
+    const poolNames = Object.keys(poolRouterCache?.pools || {});
+    if (!poolNames.length) {
+      rmodPoolsPills.innerHTML = '<span class="muted">No pools configured yet.</span>';
+      return;
+    }
+    const activeSet =
+      checkedPools !== null
+        ? new Set(checkedPools)
+        : new Set(
+            Array.from(rmodPoolsPills.querySelectorAll('input[type="checkbox"]:checked')).map(
+              (el) => el.value
+            )
+          );
+    rmodPoolsPills.innerHTML = poolNames
+      .map(
+        (pname) => `
+          <label class="pool-pill-toggle">
+            <input type="checkbox" value="${escapeHtml(pname)}" ${activeSet.has(pname) ? "checked" : ""} />
+            <code>${escapeHtml(pname)}</code>
+          </label>`
+      )
+      .join("");
+  }
+
+  function resetAddModelForm(prefillName = "") {
     if (!routerModelForm) return;
-    rmodOrigIdInput.value = "";
-    rmodIdInput.value = "";
-    rmodIdInput.readOnly = false;
-    rmodNameInput.value = "";
-    rmodRpmInput.value = "";
-    rmodTpmInput.value = "";
-    rmodRpdInput.value = "";
-    rmodMaxInput.value = "";
+    addModelIdTouched = false;
+    const cleanName = String(prefillName || "").trim();
+    if (rmodNameInput) rmodNameInput.value = cleanName;
+    if (rmodIdInput) rmodIdInput.value = cleanName ? suggestModelSlug(cleanName) : "";
+    if (rmodRpmInput) rmodRpmInput.value = "";
+    if (rmodTpmInput) rmodTpmInput.value = "";
+    if (rmodRpdInput) rmodRpdInput.value = "";
+    if (rmodMaxInput) rmodMaxInput.value = "";
     if (rmodVisionCheckbox) rmodVisionCheckbox.checked = true;
-    if (rmodFetchedSelect) {
-      rmodFetchedSelect.style.display = "none";
-      rmodFetchedSelect.innerHTML = "";
-    }
-    if (routerModelFormTitle) routerModelFormTitle.textContent = "Add / Update Model";
-    if (btnSaveRouterModel) btnSaveRouterModel.textContent = "Save Model";
-    if (btnCancelRouterModel) btnCancelRouterModel.style.display = "none";
-    syncModelFormSelectors(poolRouterCache, null, []);
+    const defaultPools = poolRouterCache?.pools?.pulse ? ["pulse"] : [];
+    renderAddModelPoolPills(defaultPools);
   }
 
-  function startEditRouterModel(modelId) {
-    const m = poolRouterCache?.models?.[modelId];
-    if (!m || !routerModelForm) return;
-    const lim = m.limits || {};
-    rmodOrigIdInput.value = modelId;
-    rmodIdInput.value = modelId;
-    rmodIdInput.readOnly = true;
-    rmodNameInput.value = m.model_name || "";
-    rmodRpmInput.value = lim.rpm != null ? String(lim.rpm) : "";
-    rmodTpmInput.value = lim.tpm != null ? String(lim.tpm) : "";
-    rmodRpdInput.value = lim.rpd != null ? String(lim.rpd) : "";
-    rmodMaxInput.value = lim.max_input_tokens != null ? String(lim.max_input_tokens) : "";
-    if (rmodVisionCheckbox) rmodVisionCheckbox.checked = m.supports_vision !== false;
+  function openAddModelView(prefillName = "") {
+    if (!selectedProviderId) return;
+    providerPanelMode = "add-model";
+    if (rmodProviderBadge) rmodProviderBadge.textContent = selectedProviderId;
+    resetAddModelForm(prefillName);
+    renderProviderDetail(poolRouterCache, { preserveEditing: false });
+    rmodNameInput?.focus();
+  }
 
-    const memberPools = Object.entries(poolRouterCache?.pools || {})
-      .filter(([_pname, p]) => (p.models || []).includes(modelId))
-      .map(([pname]) => pname);
-    syncModelFormSelectors(poolRouterCache, m.provider || "", memberPools);
+  function populateProviderEditForm(providerId) {
+    const prov = poolRouterCache?.providers?.[providerId];
+    if (!prov || !routerProviderEditForm) return;
+    if (rprovEditBadge) rprovEditBadge.textContent = providerId;
+    if (rprovEditTypeSelect) rprovEditTypeSelect.value = prov.type || "openai_compatible";
+    if (rprovEditBaseUrlInput) rprovEditBaseUrlInput.value = prov.base_url || "";
+    if (rprovEditApiKeyEnvInput) rprovEditApiKeyEnvInput.value = prov.api_key_env || "";
+    if (rprovEditTimeoutInput) rprovEditTimeoutInput.value = String(prov.timeout_sec ?? 15);
+    if (rprovEditResetTzInput) rprovEditResetTzInput.value = prov.reset_policy?.timezone || "";
+    if (rprovEditResetTimeInput) rprovEditResetTimeInput.value = prov.reset_policy?.reset_time || "";
+    if (rprovEditExtraHeadersInput) rprovEditExtraHeadersInput.value = formatExtraHeadersText(prov.extra_headers);
+    if (rprovEditAdvancedDetails) {
+      rprovEditAdvancedDetails.open = Boolean(
+        prov.reset_policy?.timezone ||
+          (prov.extra_headers && Object.keys(prov.extra_headers).length) ||
+          (prov.timeout_sec && prov.timeout_sec !== 15)
+      );
+    }
+    updateProtocolPlaceholders(prov.type || "openai_compatible", rprovEditBaseUrlInput, rprovEditApiKeyEnvInput);
+  }
 
-    if (routerModelFormTitle) routerModelFormTitle.textContent = `Edit Model: ${modelId}`;
-    if (btnSaveRouterModel) btnSaveRouterModel.textContent = "Save Model Changes";
-    if (btnCancelRouterModel) btnCancelRouterModel.style.display = "inline-flex";
-    routerModelForm.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  function selectRouterProvider(providerId, mode = "models", focusModelId = null) {
+    showAddProviderPanel = false;
+    if (routerAddProviderPanel) routerAddProviderPanel.style.display = "none";
+    selectedProviderId = providerId || null;
+    providerPanelMode = mode;
+    confirmDeleteProviderId = null;
+    confirmDeleteModelId = null;
+    expandedModelId = focusModelId;
+    if (providerId && mode === "settings") {
+      populateProviderEditForm(providerId);
+    } else if (providerId && mode === "add-model") {
+      if (rmodProviderBadge) rmodProviderBadge.textContent = providerId;
+      resetAddModelForm("");
+    }
+    renderProvidersGrid(poolRouterCache);
+    renderProviderDetail(poolRouterCache, { preserveEditing: false });
+    if (providerId && routerProviderDetail) {
+      routerProviderDetail.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }
+
+  function renderProvidersGrid(poolRouter) {
+    if (!routerProvidersGrid) return;
+    const providersMap = poolRouter?.providers || {};
+    const modelsMap = poolRouter?.models || {};
+    const poolsMap = poolRouter?.pools || {};
+    const provEntries = Object.entries(providersMap);
+
+    if (!provEntries.length) {
+      routerProvidersGrid.innerHTML =
+        '<p class="muted">No providers configured yet. Click <strong>+ Add Provider</strong> above to connect Gemini, Ollama, OpenRouter, or any custom endpoint.</p>';
+      return;
+    }
+
+    routerProvidersGrid.innerHTML = provEntries
+      .map(([pid, p]) => {
+        const provModels = Object.entries(modelsMap).filter(([_mid, m]) => m.provider === pid);
+        const provModelIds = new Set(provModels.map(([mid]) => mid));
+        const readyCount = provModels.filter(
+          ([_mid, m]) => m.enabled !== false && m.credentials_ready !== false && (m.status || "ready") === "ready"
+        ).length;
+        const usedInPools = Object.entries(poolsMap)
+          .filter(([_pname, pool]) => (pool.models || []).some((mid) => provModelIds.has(mid)))
+          .map(([pname]) => pname);
+
+        const credTag = !p.api_key_env
+          ? '<span class="tag status-online">KEYLESS</span>'
+          : p.credentials_ready
+            ? `<span class="tag status-online">${escapeHtml(p.api_key_env)} ready</span>`
+            : `<span class="tag status-disabled">Missing ${escapeHtml(p.api_key_env)}</span>`;
+        const disabledTag = p.enabled ? "" : '<span class="tag status-disabled">Disabled</span>';
+        const isSelected = selectedProviderId === pid;
+        const poolSummary = usedInPools.length ? `pools: ${usedInPools.join(", ")}` : "not in pools";
+
+        return `
+          <button type="button" class="provider-tile ${p.enabled ? "" : "disabled-plugin"} ${isSelected ? "provider-tile-selected" : ""}" data-id="${escapeHtml(pid)}">
+            <div class="provider-tile-top">
+              <div class="provider-tile-title">
+                <strong><code>${escapeHtml(pid)}</code></strong>
+                <span class="tag">${escapeHtml(formatProtocolLabel(p.type))}</span>
+              </div>
+              <span class="provider-tile-chevron">${isSelected ? "&#9660; Open" : "Configure &rsaquo;"}</span>
+            </div>
+            <div class="provider-tile-title">
+              ${credTag}
+              ${disabledTag}
+            </div>
+            <div class="provider-tile-meta">
+              <span>${escapeHtml(readyCount)}/${escapeHtml(provModels.length)} models ready</span>
+              <span>&middot;</span>
+              <span>${escapeHtml(poolSummary)}</span>
+            </div>
+          </button>`;
+      })
+      .join("");
+
+    routerProvidersGrid.querySelectorAll(".provider-tile").forEach((tile) => {
+      tile.addEventListener("click", () => {
+        const pid = tile.dataset.id;
+        if (selectedProviderId === pid && !showAddProviderPanel) {
+          selectRouterProvider(null);
+        } else {
+          selectRouterProvider(pid, "models");
+        }
+      });
+    });
+  }
+
+  function renderDiscoveredModelsBox(providerId) {
+    if (!routerProviderDiscoveredBox || !routerDiscoveredList) return;
+    const discovered = providerDiscoveredModels[providerId];
+    if (!Array.isArray(discovered) || !discovered.length) {
+      routerProviderDiscoveredBox.style.display = "none";
+      return;
+    }
+    routerProviderDiscoveredBox.style.display = "block";
+    if (routerDiscoveredFilter && routerDiscoveredFilter.value !== discoveredFilterText) {
+      routerDiscoveredFilter.value = discoveredFilterText;
+    }
+    const existingRemoteNames = new Set(
+      Object.values(poolRouterCache?.models || {})
+        .filter((m) => m.provider === providerId)
+        .map((m) => String(m.model_name || "").trim())
+    );
+    const q = discoveredFilterText.trim().toLowerCase();
+    const filtered = q
+      ? discovered.filter((name) => String(name).toLowerCase().includes(q))
+      : discovered;
+
+    if (!filtered.length) {
+      routerDiscoveredList.innerHTML = '<p class="muted" style="margin:4px 0;">No discovered models match that filter.</p>';
+      return;
+    }
+
+    routerDiscoveredList.innerHTML = filtered
+      .slice(0, 80)
+      .map((name) => {
+        const added = existingRemoteNames.has(name);
+        const actionHtml = added
+          ? '<span class="tag status-online">Added</span>'
+          : `<button type="button" class="btn btn-secondary btn-sm btn-pick-discovered-model" data-name="${escapeHtml(name)}">+ Add</button>`;
+        return `
+          <div class="discovered-model-row">
+            <code>${escapeHtml(name)}</code>
+            ${actionHtml}
+          </div>`;
+      })
+      .join("");
+
+    routerDiscoveredList.querySelectorAll(".btn-pick-discovered-model").forEach((btn) => {
+      btn.addEventListener("click", () => openAddModelView(btn.dataset.name));
+    });
+  }
+
+  function renderProviderModelsList(providerId, poolRouter) {
+    if (!routerProviderModelsList) return;
+    const modelsMap = poolRouter?.models || {};
+    const poolEntries = Object.entries(poolRouter?.pools || {});
+    const provModels = Object.entries(modelsMap).filter(([_mid, m]) => m.provider === providerId);
+
+    if (routerProviderModelsTitle) {
+      routerProviderModelsTitle.textContent = `Models for ${providerId} (${provModels.length})`;
+    }
+
+    if (!provModels.length) {
+      routerProviderModelsList.innerHTML =
+        '<p class="muted">No models bound to this provider yet. Click <strong>Fetch Available Models</strong> or <strong>+ Add Model</strong> above.</p>';
+      return;
+    }
+
+    routerProviderModelsList.innerHTML = provModels
+      .map(([mid, m]) => {
+        const lim = m.limits || {};
+        const st = m.enabled === false ? "disabled" : m.credentials_ready === false ? "no-key" : m.status || "ready";
+        const statusCls =
+          st === "ready"
+            ? "status-online"
+            : st === "cooldown"
+              ? "status-cooldown"
+              : "status-disabled";
+        const quotaParts = [
+          lim.rpm != null ? `${lim.rpm} RPM` : "RPM unlim",
+          lim.tpm != null ? `${Math.round(lim.tpm / 1000)}K TPM` : "TPM unlim",
+          lim.rpd != null
+            ? `${m.remaining_rpd != null ? m.remaining_rpd : lim.rpd}/${lim.rpd} RPD`
+            : "RPD unlim",
+        ];
+        const memberPoolNames = poolEntries
+          .filter(([_pname, p]) => (p.models || []).includes(mid))
+          .map(([pname]) => pname);
+        const memberPoolsHtml = memberPoolNames
+          .map((pname) => `<span class="tag">${escapeHtml(pname)}</span>`)
+          .join("");
+        const errLine = m.last_error
+          ? `<div class="date-event-reason vitals-warn">Last error: ${escapeHtml(m.last_error)}</div>`
+          : "";
+        const isExpanded = expandedModelId === mid;
+
+        let editorHtml = "";
+        if (isExpanded) {
+          const poolPillsHtml = poolEntries.length
+            ? poolEntries
+                .map(([pname]) => {
+                  const checked = memberPoolNames.includes(pname) ? "checked" : "";
+                  return `
+                    <label class="pool-pill-toggle">
+                      <input type="checkbox" class="im-pool-check" value="${escapeHtml(pname)}" ${checked} />
+                      <code>${escapeHtml(pname)}</code>
+                    </label>`;
+                })
+                .join("")
+            : '<span class="muted">No pools configured.</span>';
+
+          const deleteConfirmHtml =
+            confirmDeleteModelId === mid
+              ? `
+                <div class="provider-confirm-banner" style="margin-top:8px;">
+                  <span>Remove model <code>${escapeHtml(mid)}</code> from provider and all pools?</span>
+                  <div class="btn-row">
+                    <button type="button" class="btn btn-danger btn-sm btn-confirm-delete-model" data-id="${escapeHtml(mid)}">Confirm Remove</button>
+                    <button type="button" class="btn btn-ghost btn-sm btn-cancel-delete-model">Cancel</button>
+                  </div>
+                </div>`
+              : "";
+
+          editorHtml = `
+            <form class="provider-model-editor" data-id="${escapeHtml(mid)}">
+              <div class="form-row">
+                <label>Assigned Pools</label>
+                <div class="pool-pill-group">${poolPillsHtml}</div>
+              </div>
+              <div class="settings-grid" style="margin-top:8px;">
+                <div class="form-row" style="grid-column: 1 / -1;">
+                  <label>Remote / Local Model Name</label>
+                  <input type="text" class="im-model-name" value="${escapeHtml(m.model_name || mid)}" required />
+                </div>
+                <div class="form-row">
+                  <label>RPM Limit <span class="muted">(blank = unlim)</span></label>
+                  <input type="number" class="im-rpm" min="1" step="1" placeholder="Unlimited" value="${lim.rpm != null ? escapeHtml(lim.rpm) : ""}" />
+                </div>
+                <div class="form-row">
+                  <label>TPM Limit <span class="muted">(blank = unlim)</span></label>
+                  <input type="number" class="im-tpm" min="1000" step="1000" placeholder="Unlimited" value="${lim.tpm != null ? escapeHtml(lim.tpm) : ""}" />
+                </div>
+                <div class="form-row">
+                  <label>RPD Limit <span class="muted">(blank = unlim)</span></label>
+                  <input type="number" class="im-rpd" min="1" step="1" placeholder="Unlimited" value="${lim.rpd != null ? escapeHtml(lim.rpd) : ""}" />
+                </div>
+                <div class="form-row">
+                  <label>Max Input Tokens</label>
+                  <input type="number" class="im-max-input" min="100" step="500" placeholder="Auto (85% TPM)" value="${lim.max_input_tokens != null ? escapeHtml(lim.max_input_tokens) : ""}" />
+                </div>
+                <div class="form-row">
+                  <label>429 Cooldown (seconds)</label>
+                  <input type="number" class="im-cooldown" min="1" max="3600" step="1" value="${escapeHtml(m.default_cooldown_sec ?? 60)}" required />
+                </div>
+                <div class="form-row" style="justify-content:flex-end;">
+                  <label class="toggle-label" style="margin-top:6px;">
+                    <input type="checkbox" class="im-vision" ${m.supports_vision !== false ? "checked" : ""} />
+                    <span>Supports Vision</span>
+                  </label>
+                </div>
+              </div>
+              <div class="plugin-card-top" style="margin-top:10px;">
+                <div class="btn-row">
+                  <button type="submit" class="btn btn-primary btn-sm">Save Settings</button>
+                  <button type="button" class="btn btn-secondary btn-sm btn-im-unlimited">Set Unlimited</button>
+                  <button type="button" class="btn btn-ghost btn-sm btn-im-close">Close</button>
+                </div>
+                <button type="button" class="btn btn-danger btn-sm btn-im-ask-delete" data-id="${escapeHtml(mid)}">Remove Model</button>
+              </div>
+              ${deleteConfirmHtml}
+            </form>`;
+        }
+
+        return `
+          <article class="plugin-card ${m.enabled === false ? "disabled-plugin" : ""}">
+            <div class="plugin-card-top">
+              <div>
+                <div class="plugin-title-row">
+                  <h3><code>${escapeHtml(mid)}</code></h3>
+                  <span class="tag tag-frame">${escapeHtml(m.model_name || mid)}</span>
+                  <span class="tag ${statusCls}">${escapeHtml(st)}</span>
+                  ${m.supports_vision !== false ? '<span class="tag">vision</span>' : ""}
+                </div>
+                <p class="plugin-desc">
+                  ${escapeHtml(quotaParts.join(" · "))}
+                  ${memberPoolsHtml ? ` &middot; Pools: ${memberPoolsHtml}` : " &middot; Not in any pool"}
+                </p>
+                ${errLine}
+              </div>
+              <div class="plugin-actions">
+                <label class="toggle-label">
+                  <input type="checkbox" class="router-model-enable-toggle" data-id="${escapeHtml(mid)}" ${m.model_enabled !== false ? "checked" : ""} />
+                  <span>${m.model_enabled !== false ? "Enabled" : "Disabled"}</span>
+                </label>
+                <button type="button" class="btn ${isExpanded ? "btn-primary" : "btn-secondary"} btn-sm btn-toggle-model-settings" data-id="${escapeHtml(mid)}">${isExpanded ? "Hide Settings" : "Settings"}</button>
+              </div>
+            </div>
+            ${editorHtml}
+          </article>`;
+      })
+      .join("");
+
+    routerProviderModelsList.querySelectorAll(".router-model-enable-toggle").forEach((chk) => {
+      chk.addEventListener("change", () => {
+        const mid = chk.dataset.id;
+        const m = poolRouterCache?.models?.[mid];
+        if (!m) return;
+        const lim = m.limits || {};
+        runAction(
+          () =>
+            apiJson(`/api/llm-router/models/${encodeURIComponent(mid)}`, {
+              method: "PUT",
+              body: JSON.stringify({
+                provider: m.provider,
+                model_name: m.model_name,
+                rpm: lim.rpm ?? null,
+                tpm: lim.tpm ?? null,
+                rpd: lim.rpd ?? null,
+                max_input_tokens: lim.max_input_tokens ?? null,
+                supports_vision: m.supports_vision !== false,
+                default_cooldown_sec: m.default_cooldown_sec ?? 60,
+                enabled: chk.checked,
+                pools: null,
+              }),
+            }),
+          `Model '${mid}' ${chk.checked ? "enabled" : "disabled"}`
+        );
+      });
+    });
+
+    routerProviderModelsList.querySelectorAll(".btn-toggle-model-settings").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mid = btn.dataset.id;
+        expandedModelId = expandedModelId === mid ? null : mid;
+        confirmDeleteModelId = null;
+        renderProviderModelsList(providerId, poolRouterCache);
+      });
+    });
+
+    routerProviderModelsList.querySelectorAll(".btn-im-close").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        expandedModelId = null;
+        confirmDeleteModelId = null;
+        renderProviderModelsList(providerId, poolRouterCache);
+      });
+    });
+
+    routerProviderModelsList.querySelectorAll(".btn-im-unlimited").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const form = btn.closest(".provider-model-editor");
+        if (!form) return;
+        form.querySelector(".im-rpm").value = "";
+        form.querySelector(".im-tpm").value = "";
+        form.querySelector(".im-rpd").value = "";
+        form.querySelector(".im-max-input").value = "";
+        showToast("Cleared limits (Unlimited) — click Save Settings to apply.");
+      });
+    });
+
+    routerProviderModelsList.querySelectorAll(".btn-im-ask-delete").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        confirmDeleteModelId = btn.dataset.id;
+        renderProviderModelsList(providerId, poolRouterCache);
+      });
+    });
+
+    routerProviderModelsList.querySelectorAll(".btn-cancel-delete-model").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        confirmDeleteModelId = null;
+        renderProviderModelsList(providerId, poolRouterCache);
+      });
+    });
+
+    routerProviderModelsList.querySelectorAll(".btn-confirm-delete-model").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mid = btn.dataset.id;
+        runAction(
+          async () => {
+            await apiJson(`/api/llm-router/models/${encodeURIComponent(mid)}`, { method: "DELETE" });
+            if (expandedModelId === mid) expandedModelId = null;
+            confirmDeleteModelId = null;
+          },
+          `Removed model '${mid}'`,
+          { button: btn, busyLabel: "Removing..." }
+        );
+      });
+    });
+
+    routerProviderModelsList.querySelectorAll(".provider-model-editor").forEach((form) => {
+      form.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const mid = form.dataset.id;
+        const m = poolRouterCache?.models?.[mid];
+        if (!m) return;
+        const saveBtn = form.querySelector('button[type="submit"]');
+        const pools = Array.from(form.querySelectorAll(".im-pool-check:checked")).map((el) => el.value);
+        const rpmRaw = form.querySelector(".im-rpm").value.trim();
+        const tpmRaw = form.querySelector(".im-tpm").value.trim();
+        const rpdRaw = form.querySelector(".im-rpd").value.trim();
+        const maxInRaw = form.querySelector(".im-max-input").value.trim();
+        const cdRaw = form.querySelector(".im-cooldown").value.trim();
+        runAction(
+          async () => {
+            await apiJson(`/api/llm-router/models/${encodeURIComponent(mid)}`, {
+              method: "PUT",
+              body: JSON.stringify({
+                provider: m.provider,
+                model_name: form.querySelector(".im-model-name").value.trim(),
+                rpm: rpmRaw ? Number(rpmRaw) : null,
+                tpm: tpmRaw ? Number(tpmRaw) : null,
+                rpd: rpdRaw ? Number(rpdRaw) : null,
+                max_input_tokens: maxInRaw ? Number(maxInRaw) : null,
+                supports_vision: Boolean(form.querySelector(".im-vision").checked),
+                default_cooldown_sec: cdRaw ? Number(cdRaw) : 60,
+                enabled: m.model_enabled !== false,
+                pools,
+              }),
+            });
+            expandedModelId = null;
+          },
+          `Saved settings for '${mid}'`,
+          { button: saveBtn, busyLabel: "Saving..." }
+        );
+      });
+    });
+  }
+
+  function renderProviderDetail(poolRouter, { preserveEditing = true } = {}) {
+    if (!routerProviderDetail) return;
+    const providersMap = poolRouter?.providers || {};
+    if (!selectedProviderId || !providersMap[selectedProviderId] || showAddProviderPanel) {
+      routerProviderDetail.style.display = "none";
+      return;
+    }
+
+    const pid = selectedProviderId;
+    const p = providersMap[pid];
+    const provModels = Object.entries(poolRouter?.models || {}).filter(([_mid, m]) => m.provider === pid);
+    routerProviderDetail.style.display = "block";
+
+    // Header + Common Actions bar
+    if (routerProviderDetailHeader) {
+      const credTag = !p.api_key_env
+        ? '<span class="tag status-online">KEYLESS</span>'
+        : p.credentials_ready
+          ? `<span class="tag status-online">ENV READY (${escapeHtml(p.api_key_env)})</span>`
+          : `<span class="tag status-disabled">MISSING ENV (${escapeHtml(p.api_key_env)})</span>`;
+      const rpNote = p.reset_policy
+        ? ` &middot; Reset: ${escapeHtml(p.reset_policy.reset_time)} ${escapeHtml(p.reset_policy.timezone)}`
+        : "";
+      routerProviderDetailHeader.innerHTML = `
+        <div class="provider-detail-header">
+          <div>
+            <div class="plugin-title-row">
+              <h3 style="margin:0;"><code>${escapeHtml(pid)}</code></h3>
+              <span class="tag">${escapeHtml(formatProtocolLabel(p.type))}</span>
+              ${credTag}
+              ${p.enabled ? "" : '<span class="tag status-disabled">Disabled</span>'}
+            </div>
+            <p class="plugin-desc" style="margin:4px 0 0;">
+              <code>${escapeHtml(p.base_url || "(protocol default endpoint)")}</code>
+              &middot; Timeout: ${escapeHtml(p.timeout_sec ?? 15)}s${rpNote}
+            </p>
+          </div>
+          <div class="provider-common-actions">
+            <label class="toggle-label">
+              <input type="checkbox" id="chk-detail-provider-enabled" ${p.enabled ? "checked" : ""} />
+              <span>${p.enabled ? "Enabled" : "Disabled"}</span>
+            </label>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-detail-ping-provider">Test Connection</button>
+            <button type="button" class="btn ${providerPanelMode === "settings" ? "btn-primary" : "btn-secondary"} btn-sm" id="btn-detail-provider-settings">Connection Settings</button>
+            <button type="button" class="btn btn-danger btn-sm" id="btn-detail-delete-provider">Remove Provider</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-close-provider-detail">Close</button>
+          </div>
+        </div>
+      `;
+
+      const chkEnabled = document.getElementById("chk-detail-provider-enabled");
+      chkEnabled?.addEventListener("change", () => {
+        runAction(
+          () =>
+            apiJson(`/api/llm-router/providers/${encodeURIComponent(pid)}`, {
+              method: "PUT",
+              body: JSON.stringify({
+                type: p.type,
+                base_url: p.base_url || "",
+                api_key_env: p.api_key_env || "",
+                timeout_sec: p.timeout_sec ?? 15,
+                extra_headers: p.extra_headers || {},
+                reset_policy: p.reset_policy || null,
+                enabled: chkEnabled.checked,
+              }),
+            }),
+          `Provider '${pid}' ${chkEnabled.checked ? "enabled" : "disabled"}`
+        );
+      });
+
+      const btnPing = document.getElementById("btn-detail-ping-provider");
+      btnPing?.addEventListener("click", () => {
+        withButtonLoading(
+          btnPing,
+          async () => {
+            setBusy(true);
+            try {
+              const res = await apiJson(`/api/llm-router/providers/${encodeURIComponent(pid)}/ping`, {
+                method: "POST",
+              });
+              providerPingResults[pid] = res;
+              renderProviderDetail(poolRouterCache);
+              showToast(
+                res.ok
+                  ? `Ping '${pid}' OK: ${res.latency_ms} ms (${res.models_count} models)`
+                  : `Ping '${pid}' failed: ${res.error || "Unreachable"}`
+              );
+            } catch (err) {
+              providerPingResults[pid] = { ok: false, latency_ms: 0, error: err.message };
+              renderProviderDetail(poolRouterCache);
+              showToast(`Ping error: ${err.message}`);
+            } finally {
+              setBusy(false);
+            }
+          },
+          "Testing..."
+        );
+      });
+
+      document.getElementById("btn-detail-provider-settings")?.addEventListener("click", () => {
+        confirmDeleteProviderId = null;
+        if (providerPanelMode === "settings") {
+          providerPanelMode = "models";
+        } else {
+          providerPanelMode = "settings";
+          populateProviderEditForm(pid);
+        }
+        renderProviderDetail(poolRouterCache, { preserveEditing: false });
+      });
+
+      document.getElementById("btn-detail-delete-provider")?.addEventListener("click", () => {
+        confirmDeleteProviderId = confirmDeleteProviderId === pid ? null : pid;
+        renderProviderDetail(poolRouterCache);
+      });
+
+      document.getElementById("btn-close-provider-detail")?.addEventListener("click", () => {
+        selectRouterProvider(null);
+      });
+    }
+
+    // Ping banner
+    if (routerProviderPingBanner) {
+      const ping = providerPingResults[pid];
+      if (!ping) {
+        routerProviderPingBanner.style.display = "none";
+      } else {
+        routerProviderPingBanner.style.display = "flex";
+        routerProviderPingBanner.className = `provider-ping-banner ${ping.ok ? "ping-ok" : "ping-err"}`;
+        const msg = ping.ok
+          ? `Connection OK (${ping.latency_ms} ms) — discovered ${ping.models_count} model(s).`
+          : `Connection failed (${ping.latency_ms ?? 0} ms): ${ping.error || "Unreachable"}`;
+        routerProviderPingBanner.innerHTML = `
+          <span>${escapeHtml(msg)}</span>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-dismiss-ping-banner">Dismiss</button>`;
+        document.getElementById("btn-dismiss-ping-banner")?.addEventListener("click", () => {
+          delete providerPingResults[pid];
+          renderProviderDetail(poolRouterCache);
+        });
+      }
+    }
+
+    // Delete confirmation banner
+    if (routerProviderDeleteConfirm) {
+      if (confirmDeleteProviderId !== pid) {
+        routerProviderDeleteConfirm.style.display = "none";
+      } else {
+        routerProviderDeleteConfirm.style.display = "flex";
+        routerProviderDeleteConfirm.innerHTML = `
+          <span>Remove provider <code>${escapeHtml(pid)}</code>? This will also delete its <strong>${escapeHtml(provModels.length)}</strong> model(s) and remove them from all pools.</span>
+          <div class="btn-row">
+            <button type="button" class="btn btn-danger btn-sm" id="btn-confirm-delete-provider">Confirm Remove</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-cancel-delete-provider">Cancel</button>
+          </div>`;
+        const btnConfirmDel = document.getElementById("btn-confirm-delete-provider");
+        btnConfirmDel?.addEventListener("click", () => {
+          runAction(
+            async () => {
+              await apiJson(`/api/llm-router/providers/${encodeURIComponent(pid)}`, { method: "DELETE" });
+              delete providerPingResults[pid];
+              delete providerDiscoveredModels[pid];
+              selectedProviderId = null;
+              confirmDeleteProviderId = null;
+              expandedModelId = null;
+            },
+            `Removed provider '${pid}'`,
+            { button: btnConfirmDel, busyLabel: "Removing..." }
+          );
+        });
+        document.getElementById("btn-cancel-delete-provider")?.addEventListener("click", () => {
+          confirmDeleteProviderId = null;
+          renderProviderDetail(poolRouterCache);
+        });
+      }
+    }
+
+    // Sub-view visibility
+    if (routerProviderModelsView) {
+      routerProviderModelsView.style.display = providerPanelMode === "models" ? "block" : "none";
+    }
+    if (routerProviderAddModelView) {
+      routerProviderAddModelView.style.display = providerPanelMode === "add-model" ? "block" : "none";
+    }
+    if (routerProviderSettingsView) {
+      routerProviderSettingsView.style.display = providerPanelMode === "settings" ? "block" : "none";
+    }
+
+    if (providerPanelMode === "models") {
+      renderDiscoveredModelsBox(pid);
+      const typingInsideModelEditor =
+        preserveEditing &&
+        expandedModelId !== null &&
+        routerProviderModelsList &&
+        routerProviderModelsList.contains(document.activeElement);
+      if (!typingInsideModelEditor) {
+        renderProviderModelsList(pid, poolRouter);
+      }
+    } else if (providerPanelMode === "add-model") {
+      if (rmodProviderBadge) rmodProviderBadge.textContent = pid;
+      const typingInsideAddForm =
+        preserveEditing && routerModelForm && routerModelForm.contains(document.activeElement);
+      if (!typingInsideAddForm) {
+        renderAddModelPoolPills(null);
+      }
+    } else if (providerPanelMode === "settings") {
+      if (rprovEditBadge) rprovEditBadge.textContent = pid;
+      const typingInsideSettings =
+        preserveEditing &&
+        routerProviderEditForm &&
+        routerProviderEditForm.contains(document.activeElement);
+      if (!typingInsideSettings) {
+        populateProviderEditForm(pid);
+      }
+    }
+  }
+
+  function openModelFromPoolChip(providerId, modelId) {
+    if (!providerId) return;
+    selectRouterProvider(providerId, "models", modelId);
   }
 
   function renderPoolModelsSelector() {
@@ -1663,9 +2432,9 @@
       }
       if (btnResetLlmRouter) btnResetLlmRouter.style.display = "none";
       llmRouterPools.innerHTML =
-        '<p class="muted">Add a provider and model below, or click <strong>Edit YAML</strong> to create <code>./data/config/llm_router.yaml</code>.</p>';
-      if (routerProvidersList) routerProvidersList.innerHTML = '<p class="muted">No providers configured.</p>';
-      if (routerModelsList) routerModelsList.innerHTML = '<p class="muted">No models configured.</p>';
+        '<p class="muted">Click <strong>+ Add Provider</strong> below or <strong>Edit YAML</strong> to create <code>./data/config/llm_router.yaml</code>.</p>';
+      if (routerProvidersGrid) routerProvidersGrid.innerHTML = '<p class="muted">No providers configured.</p>';
+      if (routerProviderDetail) routerProviderDetail.style.display = "none";
       return;
     }
 
@@ -1726,7 +2495,7 @@
                   : st === "cooldown" && m.cooldown_remaining_sec > 0
                     ? `${m.cooldown_remaining_sec}s cd`
                     : st;
-              return `<span class="tag ${statusCls}" title="${escapeHtml(m.provider || "")} (${escapeHtml(m.model_name || mid)})">${escapeHtml(mid)} &middot; ${escapeHtml(rpdStr)}${tpmTag} [${escapeHtml(note)}]</span>`;
+              return `<button type="button" class="tag router-pool-chip-btn ${statusCls}" data-provider="${escapeHtml(m.provider || "")}" data-model="${escapeHtml(mid)}" title="Click to configure ${escapeHtml(mid)} under ${escapeHtml(m.provider || "provider")}">${escapeHtml(mid)} &middot; ${escapeHtml(rpdStr)}${tpmTag} [${escapeHtml(note)}]</button>`;
             })
             .join("");
 
@@ -1758,6 +2527,11 @@
         })
         .join("");
 
+      llmRouterPools.querySelectorAll(".router-pool-chip-btn").forEach((chip) => {
+        chip.addEventListener("click", () => {
+          openModelFromPoolChip(chip.dataset.provider, chip.dataset.model);
+        });
+      });
       llmRouterPools.querySelectorAll(".btn-edit-router-pool").forEach((btn) => {
         btn.addEventListener("click", () => openRouterPoolForm(btn.dataset.pool));
       });
@@ -1773,229 +2547,23 @@
       });
     }
 
-    // Render Providers card
-    if (routerProvidersList) {
-      const provEntries = Object.entries(providersMap);
-      if (!provEntries.length) {
-        routerProvidersList.innerHTML = '<p class="muted">No providers configured yet. Add one below.</p>';
-      } else {
-        routerProvidersList.innerHTML = provEntries
-          .map(([pid, p]) => {
-            const credTag = !p.api_key_env
-              ? '<span class="tag status-online">KEYLESS</span>'
-              : p.credentials_ready
-                ? `<span class="tag status-online">ENV READY (${escapeHtml(p.api_key_env)})</span>`
-                : `<span class="tag status-disabled">MISSING ENV (${escapeHtml(p.api_key_env)})</span>`;
-            const enabledTag = p.enabled ? "" : '<span class="tag status-disabled">Disabled</span>';
-            const rpNote = p.reset_policy
-              ? ` &middot; Reset: ${escapeHtml(p.reset_policy.reset_time)} ${escapeHtml(p.reset_policy.timezone)}`
-              : "";
-            return `
-              <article class="plugin-card ${p.enabled ? "" : "disabled-plugin"}">
-                <div class="plugin-card-top">
-                  <div>
-                    <div class="plugin-title-row">
-                      <h3><code>${escapeHtml(pid)}</code></h3>
-                      <span class="tag">${escapeHtml(formatProtocolLabel(p.type))}</span>
-                      ${credTag}
-                      <span class="tag">${escapeHtml(p.model_count ?? 0)} models</span>
-                      ${enabledTag}
-                    </div>
-                    <p class="plugin-desc">
-                      <code>${escapeHtml(p.base_url || "(protocol default endpoint)")}</code>
-                      &middot; Timeout: ${escapeHtml(p.timeout_sec ?? 15)}s${rpNote}
-                    </p>
-                  </div>
-                  <div class="plugin-actions">
-                    <label class="toggle-label">
-                      <input type="checkbox" class="router-provider-enable-toggle" data-id="${escapeHtml(pid)}" ${p.enabled ? "checked" : ""} />
-                      <span>${p.enabled ? "Enabled" : "Disabled"}</span>
-                    </label>
-                    <button type="button" class="btn btn-secondary btn-sm btn-ping-router-provider" data-id="${escapeHtml(pid)}">Ping</button>
-                    <button type="button" class="btn btn-secondary btn-sm btn-edit-router-provider" data-id="${escapeHtml(pid)}">Edit</button>
-                    <button type="button" class="btn btn-danger btn-sm btn-delete-router-provider" data-id="${escapeHtml(pid)}">Delete</button>
-                  </div>
-                </div>
-              </article>
-            `;
-          })
-          .join("");
-
-        routerProvidersList.querySelectorAll(".router-provider-enable-toggle").forEach((chk) => {
-          chk.addEventListener("change", () => {
-            const pid = chk.dataset.id;
-            const prov = poolRouterCache?.providers?.[pid];
-            if (!prov) return;
-            runAction(
-              () =>
-                apiJson(`/api/llm-router/providers/${encodeURIComponent(pid)}`, {
-                  method: "PUT",
-                  body: JSON.stringify({
-                    type: prov.type,
-                    base_url: prov.base_url || "",
-                    api_key_env: prov.api_key_env || "",
-                    timeout_sec: prov.timeout_sec ?? 15,
-                    extra_headers: prov.extra_headers || {},
-                    reset_policy: prov.reset_policy || null,
-                    enabled: chk.checked,
-                  }),
-                }),
-              `Provider '${pid}' ${chk.checked ? "enabled" : "disabled"}`
-            );
-          });
-        });
-
-        routerProvidersList.querySelectorAll(".btn-ping-router-provider").forEach((btn) => {
-          btn.addEventListener("click", () => {
-            const pid = btn.dataset.id;
-            withButtonLoading(
-              btn,
-              async () => {
-                setBusy(true);
-                try {
-                  const res = await apiJson(`/api/llm-router/providers/${encodeURIComponent(pid)}/ping`, {
-                    method: "POST",
-                  });
-                  if (res.ok) {
-                    showToast(`Ping '${pid}' OK: ${res.latency_ms} ms (${res.models_count} models)`);
-                  } else {
-                    showToast(`Ping '${pid}' failed (${res.latency_ms} ms): ${res.error || "Unreachable"}`);
-                  }
-                } catch (err) {
-                  showToast(`Ping error: ${err.message}`);
-                } finally {
-                  setBusy(false);
-                }
-              },
-              "Pinging..."
-            );
-          });
-        });
-
-        routerProvidersList.querySelectorAll(".btn-edit-router-provider").forEach((btn) => {
-          btn.addEventListener("click", () => startEditRouterProvider(btn.dataset.id));
-        });
-
-        routerProvidersList.querySelectorAll(".btn-delete-router-provider").forEach((btn) => {
-          btn.addEventListener("click", () => {
-            const pid = btn.dataset.id;
-            runAction(
-              () => apiJson(`/api/llm-router/providers/${encodeURIComponent(pid)}`, { method: "DELETE" }),
-              `Removed provider '${pid}'`,
-              { button: btn, busyLabel: "Removing..." }
-            );
-          });
-        });
-      }
+    if (selectedProviderId && !providersMap[selectedProviderId]) {
+      selectedProviderId = null;
+      expandedModelId = null;
+      confirmDeleteProviderId = null;
+      confirmDeleteModelId = null;
+      providerPanelMode = "models";
+    }
+    if (expandedModelId && !modelsMap[expandedModelId]) {
+      expandedModelId = null;
+      confirmDeleteModelId = null;
     }
 
-    // Render Models & Quotas card
-    if (routerModelsList) {
-      const modelEntries = Object.entries(modelsMap);
-      if (!modelEntries.length) {
-        routerModelsList.innerHTML = '<p class="muted">No models configured yet. Add one below.</p>';
-      } else {
-        routerModelsList.innerHTML = modelEntries
-          .map(([mid, m]) => {
-            const lim = m.limits || {};
-            const st = m.enabled === false ? "disabled" : m.credentials_ready === false ? "no-key" : m.status || "ready";
-            const statusCls =
-              st === "ready"
-                ? "status-online"
-                : st === "cooldown"
-                  ? "status-cooldown"
-                  : "status-disabled";
-            const quotaParts = [
-              lim.rpm != null ? `${lim.rpm} RPM` : "RPM unlim",
-              lim.tpm != null ? `${Math.round(lim.tpm / 1000)}K TPM` : "TPM unlim",
-              lim.rpd != null
-                ? `${m.remaining_rpd != null ? m.remaining_rpd : lim.rpd}/${lim.rpd} RPD`
-                : "RPD unlim",
-            ];
-            const memberPools = poolEntries
-              .filter(([_pname, p]) => (p.models || []).includes(mid))
-              .map(([pname]) => `<span class="tag">${escapeHtml(pname)}</span>`)
-              .join("");
-            const errLine = m.last_error
-              ? `<div class="date-event-reason vitals-warn">Last error: ${escapeHtml(m.last_error)}</div>`
-              : "";
-            return `
-              <article class="plugin-card ${m.enabled === false ? "disabled-plugin" : ""}">
-                <div class="plugin-card-top">
-                  <div>
-                    <div class="plugin-title-row">
-                      <h3><code>${escapeHtml(mid)}</code></h3>
-                      <span class="tag">${escapeHtml(m.provider || "")}</span>
-                      <span class="tag tag-frame">${escapeHtml(m.model_name || mid)}</span>
-                      <span class="tag ${statusCls}">${escapeHtml(st)}</span>
-                      ${m.supports_vision ? '<span class="tag">vision</span>' : ""}
-                    </div>
-                    <p class="plugin-desc">
-                      ${escapeHtml(quotaParts.join(" · "))}
-                      ${memberPools ? ` &middot; Pools: ${memberPools}` : " &middot; Not assigned to any pool"}
-                    </p>
-                    ${errLine}
-                  </div>
-                  <div class="plugin-actions">
-                    <label class="toggle-label">
-                      <input type="checkbox" class="router-model-enable-toggle" data-id="${escapeHtml(mid)}" ${m.model_enabled !== false ? "checked" : ""} />
-                      <span>${m.model_enabled !== false ? "Enabled" : "Disabled"}</span>
-                    </label>
-                    <button type="button" class="btn btn-secondary btn-sm btn-edit-router-model" data-id="${escapeHtml(mid)}">Edit</button>
-                    <button type="button" class="btn btn-danger btn-sm btn-delete-router-model" data-id="${escapeHtml(mid)}">Delete</button>
-                  </div>
-                </div>
-              </article>
-            `;
-          })
-          .join("");
-
-        routerModelsList.querySelectorAll(".router-model-enable-toggle").forEach((chk) => {
-          chk.addEventListener("change", () => {
-            const mid = chk.dataset.id;
-            const m = poolRouterCache?.models?.[mid];
-            if (!m) return;
-            const lim = m.limits || {};
-            runAction(
-              () =>
-                apiJson(`/api/llm-router/models/${encodeURIComponent(mid)}`, {
-                  method: "PUT",
-                  body: JSON.stringify({
-                    provider: m.provider,
-                    model_name: m.model_name,
-                    rpm: lim.rpm ?? null,
-                    tpm: lim.tpm ?? null,
-                    rpd: lim.rpd ?? null,
-                    max_input_tokens: lim.max_input_tokens ?? null,
-                    supports_vision: m.supports_vision !== false,
-                    default_cooldown_sec: m.default_cooldown_sec ?? 60,
-                    enabled: chk.checked,
-                    pools: null,
-                  }),
-                }),
-              `Model '${mid}' ${chk.checked ? "enabled" : "disabled"}`
-            );
-          });
-        });
-
-        routerModelsList.querySelectorAll(".btn-edit-router-model").forEach((btn) => {
-          btn.addEventListener("click", () => startEditRouterModel(btn.dataset.id));
-        });
-
-        routerModelsList.querySelectorAll(".btn-delete-router-model").forEach((btn) => {
-          btn.addEventListener("click", () => {
-            const mid = btn.dataset.id;
-            runAction(
-              () => apiJson(`/api/llm-router/models/${encodeURIComponent(mid)}`, { method: "DELETE" }),
-              `Removed model '${mid}'`,
-              { button: btn, busyLabel: "Removing..." }
-            );
-          });
-        });
-      }
+    renderProvidersGrid(poolRouter);
+    if (showAddProviderPanel) {
+      renderProviderPresets();
     }
-
-    syncModelFormSelectors(poolRouter);
+    renderProviderDetail(poolRouter, { preserveEditing: true });
   }
 
   function renderModelsChain(chain) {
@@ -3622,34 +4190,36 @@
     });
   }
 
+  if (btnAddRouterProvider) {
+    btnAddRouterProvider.addEventListener("click", () => {
+      if (showAddProviderPanel) {
+        closeAddProviderPanel();
+      } else {
+        openAddProviderPanel();
+      }
+    });
+  }
+  if (btnCancelAddProvider) {
+    btnCancelAddProvider.addEventListener("click", () => closeAddProviderPanel());
+  }
   if (btnCancelRouterProvider) {
-    btnCancelRouterProvider.addEventListener("click", () => resetRouterProviderForm());
+    btnCancelRouterProvider.addEventListener("click", () => closeAddProviderPanel());
   }
   if (rprovTypeSelect) {
     rprovTypeSelect.addEventListener("change", () => {
-      if (rprovTypeSelect.value === "openai_compatible") {
-        rprovBaseUrlInput.placeholder = "http://host.docker.internal:11434/v1";
-        rprovApiKeyEnvInput.placeholder = "e.g. OPENAI_API_KEY, OPENROUTER_API_KEY (or blank)";
-      } else if (rprovTypeSelect.value === "anthropic_compatible") {
-        rprovBaseUrlInput.placeholder = "https://api.anthropic.com/v1 (or custom proxy URL)";
-        rprovApiKeyEnvInput.placeholder = "e.g. ANTHROPIC_API_KEY";
-      } else {
-        rprovBaseUrlInput.placeholder = "Leave blank for default endpoint";
-        rprovApiKeyEnvInput.placeholder = "e.g. GEMINI_API_KEY";
-      }
+      updateProtocolPlaceholders(rprovTypeSelect.value, rprovBaseUrlInput, rprovApiKeyEnvInput);
     });
   }
   if (routerProviderForm) {
     routerProviderForm.addEventListener("submit", (e) => {
       e.preventDefault();
-      const pid = (rprovOrigIdInput.value.trim() || rprovIdInput.value.trim());
+      const pid = rprovIdInput.value.trim();
       if (!pid) return;
       const tz = rprovResetTzInput?.value.trim() || "";
       const rt = rprovResetTimeInput?.value.trim() || "";
       const reset_policy = tz
         ? { timezone: tz, reset_time: rt || "00:00", buffer_minutes: 1 }
         : null;
-      const existingEnabled = poolRouterCache?.providers?.[pid]?.enabled;
       runAction(
         async () => {
           await apiJson(`/api/llm-router/providers/${encodeURIComponent(pid)}`, {
@@ -3661,10 +4231,14 @@
               timeout_sec: Number(rprovTimeoutInput.value || 15),
               extra_headers: parseExtraHeadersText(rprovExtraHeadersInput?.value || ""),
               reset_policy,
-              enabled: existingEnabled !== undefined ? existingEnabled : true,
+              enabled: true,
             }),
           });
-          resetRouterProviderForm();
+          showAddProviderPanel = false;
+          activeProviderPreset = "";
+          if (routerAddProviderPanel) routerAddProviderPanel.style.display = "none";
+          selectedProviderId = pid;
+          providerPanelMode = "models";
         },
         `Saved provider '${pid}'`,
         { button: btnSaveRouterProvider, busyLabel: "Saving..." }
@@ -3672,30 +4246,77 @@
     });
   }
 
-  if (btnCancelRouterModel) {
-    btnCancelRouterModel.addEventListener("click", () => resetRouterModelForm());
+  if (rprovEditTypeSelect) {
+    rprovEditTypeSelect.addEventListener("change", () => {
+      updateProtocolPlaceholders(rprovEditTypeSelect.value, rprovEditBaseUrlInput, rprovEditApiKeyEnvInput);
+    });
   }
-  if (btnFetchRouterModels) {
-    btnFetchRouterModels.addEventListener("click", () => {
-      const providerId = rmodProviderSelect?.value || "";
-      if (!providerId) {
+  if (btnCancelProviderEdit) {
+    btnCancelProviderEdit.addEventListener("click", () => {
+      providerPanelMode = "models";
+      renderProviderDetail(poolRouterCache, { preserveEditing: false });
+    });
+  }
+  if (btnBackProviderModels) {
+    btnBackProviderModels.addEventListener("click", () => {
+      providerPanelMode = "models";
+      renderProviderDetail(poolRouterCache, { preserveEditing: false });
+    });
+  }
+  if (routerProviderEditForm) {
+    routerProviderEditForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const pid = selectedProviderId;
+      if (!pid) return;
+      const tz = rprovEditResetTzInput?.value.trim() || "";
+      const rt = rprovEditResetTimeInput?.value.trim() || "";
+      const reset_policy = tz
+        ? { timezone: tz, reset_time: rt || "00:00", buffer_minutes: 1 }
+        : null;
+      const existingEnabled = poolRouterCache?.providers?.[pid]?.enabled;
+      runAction(
+        async () => {
+          await apiJson(`/api/llm-router/providers/${encodeURIComponent(pid)}`, {
+            method: "PUT",
+            body: JSON.stringify({
+              type: rprovEditTypeSelect.value,
+              base_url: rprovEditBaseUrlInput.value.trim(),
+              api_key_env: rprovEditApiKeyEnvInput.value.trim(),
+              timeout_sec: Number(rprovEditTimeoutInput.value || 15),
+              extra_headers: parseExtraHeadersText(rprovEditExtraHeadersInput?.value || ""),
+              reset_policy,
+              enabled: existingEnabled !== undefined ? existingEnabled : true,
+            }),
+          });
+          providerPanelMode = "models";
+        },
+        `Updated connection for '${pid}'`,
+        { button: btnSaveProviderEdit, busyLabel: "Saving..." }
+      );
+    });
+  }
+
+  if (btnProviderFetchModels) {
+    btnProviderFetchModels.addEventListener("click", () => {
+      const pid = selectedProviderId;
+      const prov = pid ? poolRouterCache?.providers?.[pid] : null;
+      if (!pid || !prov) {
         showToast("Select a provider first.");
         return;
       }
-      const prov = poolRouterCache?.providers?.[providerId];
       withButtonLoading(
-        btnFetchRouterModels,
+        btnProviderFetchModels,
         async () => {
           setBusy(true);
           try {
             const res = await apiJson("/api/llm-router/providers/fetch-models", {
               method: "POST",
               body: JSON.stringify({
-                provider_type: prov?.type || "openai_compatible",
-                base_url: prov?.base_url || "",
-                api_key_env: prov?.api_key_env || "",
-                provider_id: providerId,
-                extra_headers: prov?.extra_headers || {},
+                provider_type: prov.type || "openai_compatible",
+                base_url: prov.base_url || "",
+                api_key_env: prov.api_key_env || "",
+                provider_id: pid,
+                extra_headers: prov.extra_headers || {},
               }),
             });
             const models = res.models || [];
@@ -3703,18 +4324,10 @@
               showToast("Endpoint responded but returned 0 models.");
               return;
             }
-            if (rmodFetchedSelect) {
-              rmodFetchedSelect.innerHTML = models
-                .map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`)
-                .join("");
-              rmodFetchedSelect.style.display = "block";
-              if (!rmodNameInput.value.trim()) {
-                rmodNameInput.value = models[0];
-              } else if (models.includes(rmodNameInput.value.trim())) {
-                rmodFetchedSelect.value = rmodNameInput.value.trim();
-              }
-            }
-            showToast(`Fetched ${models.length} model(s) from '${providerId}'!`);
+            providerDiscoveredModels[pid] = models;
+            discoveredFilterText = "";
+            renderDiscoveredModelsBox(pid);
+            showToast(`Fetched ${models.length} model(s) from '${pid}'!`);
           } catch (err) {
             showToast(`Fetch failed: ${err.message}`);
           } finally {
@@ -3725,34 +4338,76 @@
       );
     });
   }
-  if (rmodFetchedSelect) {
-    rmodFetchedSelect.addEventListener("change", () => {
-      if (rmodFetchedSelect.value && rmodNameInput) {
-        rmodNameInput.value = rmodFetchedSelect.value;
+
+  if (routerDiscoveredFilter) {
+    routerDiscoveredFilter.addEventListener("input", () => {
+      discoveredFilterText = routerDiscoveredFilter.value || "";
+      if (selectedProviderId) renderDiscoveredModelsBox(selectedProviderId);
+    });
+  }
+  if (btnCloseDiscovered) {
+    btnCloseDiscovered.addEventListener("click", () => {
+      if (selectedProviderId) delete providerDiscoveredModels[selectedProviderId];
+      if (routerProviderDiscoveredBox) routerProviderDiscoveredBox.style.display = "none";
+    });
+  }
+  if (btnProviderAddModel) {
+    btnProviderAddModel.addEventListener("click", () => openAddModelView(""));
+  }
+  if (btnCancelRouterModel) {
+    btnCancelRouterModel.addEventListener("click", () => {
+      providerPanelMode = "models";
+      renderProviderDetail(poolRouterCache, { preserveEditing: false });
+    });
+  }
+  if (btnCancelRouterModel2) {
+    btnCancelRouterModel2.addEventListener("click", () => {
+      providerPanelMode = "models";
+      renderProviderDetail(poolRouterCache, { preserveEditing: false });
+    });
+  }
+  if (rmodIdInput) {
+    rmodIdInput.addEventListener("input", () => {
+      addModelIdTouched = Boolean(rmodIdInput.value.trim());
+    });
+  }
+  if (rmodNameInput) {
+    rmodNameInput.addEventListener("input", () => {
+      if (!addModelIdTouched && rmodIdInput) {
+        rmodIdInput.value = suggestModelSlug(rmodNameInput.value);
       }
+    });
+  }
+  if (btnRmodUnlimited) {
+    btnRmodUnlimited.addEventListener("click", () => {
+      if (rmodRpmInput) rmodRpmInput.value = "";
+      if (rmodTpmInput) rmodTpmInput.value = "";
+      if (rmodRpdInput) rmodRpdInput.value = "";
+      if (rmodMaxInput) rmodMaxInput.value = "";
+      showToast("Limits set to Unlimited.");
     });
   }
   if (routerModelForm) {
     routerModelForm.addEventListener("submit", (e) => {
       e.preventDefault();
-      const mid = (rmodOrigIdInput.value.trim() || rmodIdInput.value.trim());
-      if (!mid) return;
-      const checkedPools = rmodPoolsCheckboxes
-        ? Array.from(rmodPoolsCheckboxes.querySelectorAll('input[type="checkbox"]:checked')).map(
+      const pid = selectedProviderId;
+      const mid = rmodIdInput?.value.trim() || "";
+      if (!pid || !mid) return;
+      const checkedPools = rmodPoolsPills
+        ? Array.from(rmodPoolsPills.querySelectorAll('input[type="checkbox"]:checked')).map(
             (el) => el.value
           )
-        : null;
+        : [];
       const rpmVal = rmodRpmInput?.value.trim() ? Number(rmodRpmInput.value.trim()) : null;
       const tpmVal = rmodTpmInput?.value.trim() ? Number(rmodTpmInput.value.trim()) : null;
       const rpdVal = rmodRpdInput?.value.trim() ? Number(rmodRpdInput.value.trim()) : null;
       const maxInVal = rmodMaxInput?.value.trim() ? Number(rmodMaxInput.value.trim()) : null;
-      const existingModelEnabled = poolRouterCache?.models?.[mid]?.model_enabled;
       runAction(
         async () => {
           await apiJson(`/api/llm-router/models/${encodeURIComponent(mid)}`, {
             method: "PUT",
             body: JSON.stringify({
-              provider: rmodProviderSelect.value,
+              provider: pid,
               model_name: rmodNameInput.value.trim(),
               rpm: rpmVal,
               tpm: tpmVal,
@@ -3760,13 +4415,14 @@
               max_input_tokens: maxInVal,
               supports_vision: rmodVisionCheckbox ? rmodVisionCheckbox.checked : true,
               default_cooldown_sec: 60,
-              enabled: existingModelEnabled !== undefined ? existingModelEnabled : true,
+              enabled: true,
               pools: checkedPools,
             }),
           });
-          resetRouterModelForm();
+          providerPanelMode = "models";
+          expandedModelId = mid;
         },
-        `Saved model '${mid}'`,
+        `Added model '${mid}' to '${pid}'`,
         { button: btnSaveRouterModel, busyLabel: "Saving..." }
       );
     });

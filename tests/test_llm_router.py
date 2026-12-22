@@ -880,3 +880,47 @@ def test_unified_llm_router_crud_yaml_and_ping_api(tmp_path: Path, monkeypatch: 
 
     # Ensure tracked repo config was never modified
     assert tracked_default.read_text(encoding="utf-8") == default_snapshot
+
+
+def test_models_tab_provider_drilldown_ui_smoke(tmp_path: Path) -> None:
+    import shutil
+    from fastapi.testclient import TestClient
+    from app.core.plugin_manager import PluginManager
+    from app.core.service import ByteSlothService
+    from app.main import create_app
+
+    plugins_dir = tmp_path / "plugins"
+    shutil.copytree(PROJECT_ROOT / "plugins" / "core_hoodie", plugins_dir / "core_hoodie")
+    cfg = Settings(
+        display_backend="mock",
+        gemini_api_key="",
+        plugins_dir=str(plugins_dir),
+        data_dir=str(tmp_path / "data"),
+        hub_registry_dir=str(tmp_path / "hub"),
+    )
+    pm = PluginManager(cfg)
+    app = create_app(cfg, service=ByteSlothService(cfg, plugin_manager=pm), run_scheduler=False)
+
+    with TestClient(app) as client:
+        r_html = client.get("/")
+        assert r_html.status_code == 200
+        for marker in (
+            "router-providers-grid",
+            "btn-add-router-provider",
+            "router-add-provider-panel",
+            "router-provider-detail",
+            "router-provider-presets",
+            "router-provider-models-view",
+            "router-provider-add-model-view",
+            "router-provider-settings-view",
+        ):
+            assert marker in r_html.text
+
+        r_js = client.get("/static/app.js")
+        assert r_js.status_code == 200
+        for marker in ("PROVIDER_PRESETS", "selectRouterProvider", "renderProviderDetail"):
+            assert marker in r_js.text
+
+        r_css = client.get("/static/style.css")
+        assert r_css.status_code == 200
+        assert ".provider-tiles-grid" in r_css.text
