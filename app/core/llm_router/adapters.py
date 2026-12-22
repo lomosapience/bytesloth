@@ -7,6 +7,7 @@ import base64
 import json
 import os
 import re
+import time
 from collections.abc import Mapping
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -179,6 +180,27 @@ class LLMProviderAdapter(Protocol):
         ...
 
 
+_THINKING_MIN_OUTPUT_TOKENS: dict[str, int] = {
+    "MINIMAL": 512,
+    "LOW": 1024,
+    "MEDIUM": 2048,
+    "HIGH": 2048,
+    "XHIGH": 2048,
+}
+
+
+def _build_gemini_http_options(types_mod: Any, timeout_sec: float | None = None) -> Any | None:
+    """Build single-attempt HttpOptions so LLMRouter controls failover instead of SDK retries."""
+    if not hasattr(types_mod, "HttpOptions"):
+        return None
+    kw: dict[str, Any] = {}
+    if hasattr(types_mod, "HttpRetryOptions"):
+        kw["retry_options"] = types_mod.HttpRetryOptions(attempts=1)
+    if timeout_sec is not None:
+        kw["timeout"] = max(1000, int(float(timeout_sec) * 1000))
+    return types_mod.HttpOptions(**kw) if kw else None
+
+
 class GeminiAdapter:
     """Google AI Studio (`google-genai` SDK) adapter resolving credentials from `api_key_env`."""
 
@@ -191,12 +213,18 @@ class GeminiAdapter:
         self.provider_spec = provider_spec
         self._env = env
         self._clients: dict[str, Any] = {}
+        self._unsupported_thinking_models: set[str] = set()
 
     def _get_client(self, api_key: str) -> Any:
         if api_key not in self._clients:
             from google import genai
+            from google.genai import types
 
-            self._clients[api_key] = genai.Client(api_key=api_key)
+            http_opts = _build_gemini_http_options(types)
+            if http_opts is not None:
+                self._clients[api_key] = genai.Client(api_key=api_key, http_options=http_opts)
+            else:
+                self._clients[api_key] = genai.Client(api_key=api_key)
         return self._clients[api_key]
 
     @staticmethod
@@ -242,6 +270,14 @@ class GeminiAdapter:
             "temperature": temperature,
             "max_output_tokens": max_output_tokens,
         }
+        http_opts = _build_gemini_http_options(types, timeout_sec=timeout_sec)
+        if http_opts is not None:
+            cfg_kwargs["http_options"] = http_opts
+        if hasattr(types, "AutomaticFunctionCallingConfig"):
+            cfg_kwargs["automatic_function_calling"] = types.AutomaticFunctionCallingConfig(
+                disable=True
+            )
+
         # Some Gemma models reject system_instruction; prepend safely if needed or pass normally
         is_gemma = model_config.model_name.lower().startswith("gemma-")
         if system_prompt.strip():
@@ -253,6 +289,27 @@ class GeminiAdapter:
                     contents = prefix + str(contents)
             else:
                 cfg_kwargs["system_instruction"] = system_prompt.strip()
+
+        thinking_level = str(kwargs.get("thinking_level") or "").strip().upper()
+        model_low = model_config.model_name.lower()
+        supports_thinking = (
+            not is_gemma
+            and not model_low.startswith(("gemini-1.5-", "gemini-2.0-"))
+            and model_config.model_name not in self._unsupported_thinking_models
+        )
+        if (
+            thinking_level
+            and supports_thinking
+            and hasattr(types, "ThinkingConfig")
+            and hasattr(types, "ThinkingLevel")
+            and hasattr(types.ThinkingLevel, thinking_level)
+        ):
+            cfg_kwargs["thinking_config"] = types.ThinkingConfig(
+                thinking_level=getattr(types.ThinkingLevel, thinking_level)
+            )
+            min_toks = _THINKING_MIN_OUTPUT_TOKENS.get(thinking_level, 1024)
+            if int(cfg_kwargs["max_output_tokens"]) < min_toks:
+                cfg_kwargs["max_output_tokens"] = min_toks
 
         if response_schema is not None and not is_gemma:
             cfg_kwargs["response_mime_type"] = "application/json"
@@ -267,14 +324,47 @@ class GeminiAdapter:
             else:
                 contents = str(contents) + schema_note
 
+        t_start = time.monotonic()
         try:
-            coro = asyncio.to_thread(
-                client.models.generate_content,
-                model=model_config.model_name,
-                contents=contents,
-                config=types.GenerateContentConfig(**cfg_kwargs),
-            )
-            response = await asyncio.wait_for(coro, timeout=timeout_sec)
+            try:
+                coro = asyncio.to_thread(
+                    client.models.generate_content,
+                    model=model_config.model_name,
+                    contents=contents,
+                    config=types.GenerateContentConfig(**cfg_kwargs),
+                )
+                response = await asyncio.wait_for(coro, timeout=timeout_sec)
+            except Exception as exc:
+                low_err = f"{type(exc).__name__}: {exc}".lower()
+                if (
+                    "thinking_config" in cfg_kwargs
+                    and "thinking" in low_err
+                    and any(
+                        tok in low_err
+                        for tok in (
+                            "400",
+                            "invalid_argument",
+                            "not supported",
+                            "unsupported",
+                            "unknown field",
+                        )
+                    )
+                ):
+                    self._unsupported_thinking_models.add(model_config.model_name)
+                    cfg_kwargs.pop("thinking_config", None)
+                    rem_timeout = max(1.5, timeout_sec - (time.monotonic() - t_start))
+                    retry_http = _build_gemini_http_options(types, timeout_sec=rem_timeout)
+                    if retry_http is not None:
+                        cfg_kwargs["http_options"] = retry_http
+                    coro_retry = asyncio.to_thread(
+                        client.models.generate_content,
+                        model=model_config.model_name,
+                        contents=contents,
+                        config=types.GenerateContentConfig(**cfg_kwargs),
+                    )
+                    response = await asyncio.wait_for(coro_retry, timeout=rem_timeout)
+                else:
+                    raise
         except Exception as exc:
             err_str = f"{type(exc).__name__}: {exc}"
             if is_rate_limit_exception(exc):
@@ -290,7 +380,14 @@ class GeminiAdapter:
                 if hasattr(parsed, "model_dump_json"):
                     return str(parsed.model_dump_json())
                 return json.dumps(parsed, ensure_ascii=True)
-            raise ProviderError(f"Gemini model '{model_config.model_name}' returned empty text.")
+            finish_reason = None
+            cands = getattr(response, "candidates", None)
+            if isinstance(cands, (list, tuple)) and cands:
+                finish_reason = getattr(cands[0], "finish_reason", None)
+            detail = f" (finish_reason={finish_reason})" if finish_reason is not None else ""
+            raise ProviderError(
+                f"Gemini model '{model_config.model_name}' returned empty text{detail}."
+            )
         return text
 
 

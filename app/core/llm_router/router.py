@@ -38,6 +38,12 @@ logger = logging.getLogger(__name__)
 
 TModel = TypeVar("TModel", bound=BaseModel)
 
+POOL_THINKING_LEVELS: dict[str, str] = {
+    "pulse": "MINIMAL",
+    "smart": "LOW",
+    "evolution": "MEDIUM",
+}
+
 
 class RouterExhaustedError(RuntimeError):
     """Raised when no model in the requested pool or its fallback chain can serve the request."""
@@ -376,6 +382,7 @@ class LLMRouter:
         image_mime: str = "image/png",
         response_schema: dict[str, Any] | None = None,
         timeout_sec: float | None = None,
+        total_timeout_sec: float | None = None,
         **kwargs: Any,
     ) -> RouterResponse:
         """Route a prompt through `pool` (with round-robin, TPM guard, 429 breaker & fallback pools)."""
@@ -383,8 +390,21 @@ class LLMRouter:
         est_tokens = estimate_input_tokens(prompt, system_prompt, image_bytes=image_bytes)
         attempted_models: set[str] = set()
         errors: list[str] = []
+        explicit_thinking = kwargs.pop("thinking_level", None)
+        if total_timeout_sec is not None:
+            eff_total_timeout = float(total_timeout_sec)
+        elif pool == "evolution":
+            eff_total_timeout = 60.0
+        elif timeout_sec is not None:
+            eff_total_timeout = max(float(timeout_sec) * 2.0, 22.0)
+        else:
+            eff_total_timeout = 35.0
+        deadline = time.monotonic() + max(1.5, eff_total_timeout)
+        deadline_exceeded = False
 
         for pool_idx, current_pool in enumerate(pool_chain):
+            if deadline_exceeded:
+                break
             if pool_idx > 0:
                 logger.info(
                     "LLMRouter fallback transition: pool '%s' -> '%s' (requested='%s')",
@@ -394,9 +414,16 @@ class LLMRouter:
                 )
 
             candidates = self._ordered_pool_candidates(current_pool)
+            pool_thinking = explicit_thinking or POOL_THINKING_LEVELS.get(current_pool, "LOW")
             for model_id, next_cursor in candidates:
                 if model_id in attempted_models:
                     continue
+
+                remaining = deadline - time.monotonic()
+                if remaining < 1.5:
+                    errors.append("wall-clock deadline reached")
+                    deadline_exceeded = True
+                    break
 
                 mspec = self.config.models[model_id]
                 pspec = self.config.providers[mspec.provider]
@@ -422,7 +449,8 @@ class LLMRouter:
                 self.state.set_pool_cursor(current_pool, next_cursor)
 
                 adapter = self._adapters[mspec.provider]
-                eff_timeout = float(timeout_sec) if timeout_sec is not None else pspec.timeout_sec
+                base_timeout = float(timeout_sec) if timeout_sec is not None else pspec.timeout_sec
+                eff_timeout = min(base_timeout, remaining)
                 t0 = time.perf_counter()
                 try:
                     raw_text = await adapter.generate(
@@ -435,6 +463,7 @@ class LLMRouter:
                         image_bytes=image_bytes,
                         image_mime=image_mime,
                         response_schema=response_schema,
+                        thinking_level=pool_thinking,
                         **kwargs,
                     )
                 except MissingCredentialsError as exc:
@@ -555,6 +584,7 @@ class LLMRouter:
         image_bytes: bytes | None = None,
         image_mime: str = "image/png",
         timeout_sec: float | None = None,
+        total_timeout_sec: float | None = None,
         **kwargs: Any,
     ) -> RouterStructuredResponse:
         """Route a structured JSON request through `pool` and validate against Pydantic `schema_cls`."""
@@ -568,6 +598,7 @@ class LLMRouter:
             image_mime=image_mime,
             response_schema=schema_cls.model_json_schema(),
             timeout_sec=timeout_sec,
+            total_timeout_sec=total_timeout_sec,
             **kwargs,
         )
         data = _extract_json_object(resp.text)

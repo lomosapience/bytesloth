@@ -98,6 +98,8 @@ class ByteSlothService:
         self._attach_plugin_runtimes()
 
         self._lock = asyncio.Lock()
+        self._refresh_lock = asyncio.Lock()
+        self._interactive_push_seq: int = 0
         self._frame_cond = asyncio.Condition()
         self._frame_version: int = 0
 
@@ -832,7 +834,8 @@ class ByteSlothService:
 
     async def check_live_events(self, now: datetime | None = None) -> dict[str, Any] | None:
         """Poll plugins (respecting live TTLs); immediately update display/AI if `event_signature` changed."""
-        async with self._lock:
+        async with self._refresh_lock:
+            start_push_seq = self._interactive_push_seq
             resolved = await self.plugin_manager.poll_and_resolve(now=now, force=False)
             self._attach_sloth_identity(resolved, now_local=now)
             if resolved.is_sleep_time and not resolved.active_context.override_sleep:
@@ -850,26 +853,33 @@ class ByteSlothService:
             if not live_event_ended and (not new_sig or new_sig == self._last_event_signature):
                 # Even without a major event transition (zero LLM calls), immediately repaint
                 # if the active plugin refreshed its live info_line (e.g. live match minute 42' -> 43').
-                if (
-                    self._current_context is not None
-                    and self._current_frame is not None
-                    and not self._current_context.simulated_scenario
-                    and resolved.active_plugin_id == self._current_context.active_plugin_id
-                    and resolved.active_context.info_line
-                    and resolved.active_context.info_line
-                    != self._current_context.active_context.info_line
-                ):
-                    updated_act = self._current_context.active_context.model_copy(
-                        update={"info_line": resolved.active_context.info_line}
-                    )
-                    self._current_context = self._current_context.model_copy(
-                        update={"active_context": updated_act}
-                    )
-                    self._sync_live_clock_and_vitals(now=now)
-                    img = self.renderer.render(
-                        self._current_frame, self._current_context, anim_frame=self._tick_counter
-                    )
-                    self.display.update(img, force_full=False, quiet=True)
+                updated_live_info = False
+                async with self._lock:
+                    if (
+                        self._interactive_push_seq == start_push_seq
+                        and self._current_context is not None
+                        and self._current_frame is not None
+                        and not self._current_context.simulated_scenario
+                        and resolved.active_plugin_id == self._current_context.active_plugin_id
+                        and resolved.active_context.info_line
+                        and resolved.active_context.info_line
+                        != self._current_context.active_context.info_line
+                    ):
+                        updated_act = self._current_context.active_context.model_copy(
+                            update={"info_line": resolved.active_context.info_line}
+                        )
+                        self._current_context = self._current_context.model_copy(
+                            update={"active_context": updated_act}
+                        )
+                        self._sync_live_clock_and_vitals(now=now)
+                        img = self.renderer.render(
+                            self._current_frame,
+                            self._current_context,
+                            anim_frame=self._tick_counter,
+                        )
+                        await asyncio.to_thread(self.display.update, img, force_full=False, quiet=True)
+                        updated_live_info = True
+                if updated_live_info:
                     await self._notify_frame_updated()
                 return None
 
@@ -890,20 +900,23 @@ class ByteSlothService:
                 previous_state=self._current_frame,
                 recent_log_json=recent_log_json,
             )
-            return await self._apply_and_record(
-                resolved=resolved,
-                frame_state=result.frame_state,
-                source=f"live_event:{resolved.active_plugin_id}",
-                reason=result.reason,
-                used_llm=result.used_llm,
-                model=result.model,
-                provider_id=result.provider_id,
-                provider_name=result.provider_name,
-                memory_note=result.memory_note,
-                context_summary=result.context_summary,
-                prompt_preview=result.prompt_preview,
-                force_full=True,
-            )
+            async with self._lock:
+                if self._interactive_push_seq != start_push_seq:
+                    return None
+                return await self._apply_and_record(
+                    resolved=resolved,
+                    frame_state=result.frame_state,
+                    source=f"live_event:{resolved.active_plugin_id}",
+                    reason=result.reason,
+                    used_llm=result.used_llm,
+                    model=result.model,
+                    provider_id=result.provider_id,
+                    provider_name=result.provider_name,
+                    memory_note=result.memory_note,
+                    context_summary=result.context_summary,
+                    prompt_preview=result.prompt_preview,
+                    force_full=True,
+                )
 
     # ---- Loop 2: Fast Animation Ticker Loop ----
 
@@ -995,7 +1008,7 @@ class ByteSlothService:
             img = self.renderer.render(
                 self._current_frame, self._current_context, anim_frame=self._tick_counter
             )
-            self.display.update(img, force_full=False, quiet=True)
+            await asyncio.to_thread(self.display.update, img, force_full=False, quiet=True)
             updated = True
         if updated:
             await self._notify_frame_updated()
@@ -1022,7 +1035,7 @@ class ByteSlothService:
             img = self.renderer.render(
                 self._current_frame, self._current_context, anim_frame=self._tick_counter
             )
-            self.display.update(img, force_full=False, quiet=True)
+            await asyncio.to_thread(self.display.update, img, force_full=False, quiet=True)
             updated = True
 
         if updated:
@@ -1134,7 +1147,7 @@ class ByteSlothService:
         self._tick_counter = 0
 
         img = self.renderer.render(frame_state, resolved, anim_frame=0)
-        display_status = self.display.update(img, force_full=should_full)
+        display_status = await asyncio.to_thread(self.display.update, img, force_full=should_full)
 
         self._current_context = resolved
         self._current_frame = frame_state
@@ -1228,7 +1241,8 @@ class ByteSlothService:
 
     async def refresh(self, source: str = "manual_refresh", force_full: bool = False) -> dict[str, Any]:
         """Slow AI Brain refresh: polls plugins, routes through model chain, handles isolation & reconnection."""
-        async with self._lock:
+        async with self._refresh_lock:
+            start_push_seq = self._interactive_push_seq
             resolved = await self.plugin_manager.poll_and_resolve(
                 force=(source in {"manual_refresh", "startup"}),
                 advance_rotation=True,
@@ -1242,13 +1256,14 @@ class ByteSlothService:
                 and resolved.ambient_data.get("online") is not False
                 and self.model_router.has_enabled_providers()
             ):
-                reconn_payload = await self._attempt_reconnection_euphoria(
-                    isolation_minutes=self.soul.identity.offline_minutes,
-                    allow_offline_fallback=False,
-                    source="RECONNECTED_AFTER_ISOLATION",
-                )
-                if reconn_payload is not None:
-                    return reconn_payload
+                async with self._lock:
+                    reconn_payload = await self._attempt_reconnection_euphoria(
+                        isolation_minutes=self.soul.identity.offline_minutes,
+                        allow_offline_fallback=False,
+                        source="RECONNECTED_AFTER_ISOLATION",
+                    )
+                    if reconn_payload is not None:
+                        return reconn_payload
 
             active_lp = self.plugin_manager.get_plugin(resolved.active_plugin_id)
             pulse_budget = self.model_router.get_pool_budget("pulse")
@@ -1263,46 +1278,51 @@ class ByteSlothService:
                 recent_log_json=recent_log_json,
             )
 
-            if result.used_llm:
-                if self.soul.identity.offline_minutes > 0 or self.soul.identity.cabin_fever > 0:
-                    self.soul.clear_short_offline_streak()
-            elif not result.frame_state.is_sleep:
-                # Only treat as cheerful Local Brain Mode when connectivity was explicitly confirmed online
-                network_online = resolved.ambient_data.get("online") is True
-                # Offline survival tracking when configured providers are unreachable or network is down
-                if self.model_router.has_enabled_providers() or not network_online:
-                    self.soul.record_offline_cycle(
-                        step_minutes=self._effective_refresh_minutes(),
-                        force_step=(source == "scheduled"),
-                        network_online=network_online,
-                    )
-                    resolved.ambient_data["cabin_fever"] = self.soul.identity.cabin_fever
-                    resolved.ambient_data["offline_minutes"] = self.soul.identity.offline_minutes
-                self.soul.tick_local_autonomy(
-                    plugin_id=result.frame_state.plugin_id,
-                    emotion=result.frame_state.emotion,
-                    hour=resolved.hour,
-                    ambient_data=resolved.ambient_data,
-                    apply_trait_drift=False,
-                )
-                resolved, result = self._apply_cabin_fever_to_offline_result(
-                    resolved, result, recent_captions
-                )
+            async with self._lock:
+                if source == "scheduled" and self._interactive_push_seq != start_push_seq:
+                    logger.debug("Skipping scheduled refresh frame apply: superseded by interactive push")
+                    return self.get_state_payload()
 
-            payload = await self._apply_and_record(
-                resolved=resolved,
-                frame_state=result.frame_state,
-                source=source,
-                reason=result.reason,
-                used_llm=result.used_llm,
-                model=result.model,
-                provider_id=result.provider_id,
-                provider_name=result.provider_name,
-                memory_note=result.memory_note,
-                context_summary=result.context_summary,
-                prompt_preview=result.prompt_preview,
-                force_full=force_full,
-            )
+                if result.used_llm:
+                    if self.soul.identity.offline_minutes > 0 or self.soul.identity.cabin_fever > 0:
+                        self.soul.clear_short_offline_streak()
+                elif not result.frame_state.is_sleep:
+                    # Only treat as cheerful Local Brain Mode when connectivity was explicitly confirmed online
+                    network_online = resolved.ambient_data.get("online") is True
+                    # Offline survival tracking when configured providers are unreachable or network is down
+                    if self.model_router.has_enabled_providers() or not network_online:
+                        self.soul.record_offline_cycle(
+                            step_minutes=self._effective_refresh_minutes(),
+                            force_step=(source == "scheduled"),
+                            network_online=network_online,
+                        )
+                        resolved.ambient_data["cabin_fever"] = self.soul.identity.cabin_fever
+                        resolved.ambient_data["offline_minutes"] = self.soul.identity.offline_minutes
+                    self.soul.tick_local_autonomy(
+                        plugin_id=result.frame_state.plugin_id,
+                        emotion=result.frame_state.emotion,
+                        hour=resolved.hour,
+                        ambient_data=resolved.ambient_data,
+                        apply_trait_drift=False,
+                    )
+                    resolved, result = self._apply_cabin_fever_to_offline_result(
+                        resolved, result, recent_captions
+                    )
+
+                payload = await self._apply_and_record(
+                    resolved=resolved,
+                    frame_state=result.frame_state,
+                    source=source,
+                    reason=result.reason,
+                    used_llm=result.used_llm,
+                    model=result.model,
+                    provider_id=result.provider_id,
+                    provider_name=result.provider_name,
+                    memory_note=result.memory_note,
+                    context_summary=result.context_summary,
+                    prompt_preview=result.prompt_preview,
+                    force_full=force_full,
+                )
             if result.used_llm:
                 self._schedule_soul_maintenance(context_summary=result.context_summary)
             return payload
@@ -1993,6 +2013,7 @@ class ByteSlothService:
         clean_info = sanitize_caption(info_line, max_length=22) if info_line else ""
 
         async with self._lock:
+            self._interactive_push_seq += 1
             lp.cached_at = None
             lp.cached_context = None
             base_ctx = self._current_context or await self.plugin_manager.poll_and_resolve(force=False)

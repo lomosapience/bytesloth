@@ -924,3 +924,181 @@ def test_models_tab_provider_drilldown_ui_smoke(tmp_path: Path) -> None:
         r_css = client.get("/static/style.css")
         assert r_css.status_code == 200
         assert ".provider-tiles-grid" in r_css.text
+
+
+def test_gemini_adapter_single_retry_afc_disabled_and_balanced_thinking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types as py_types
+    from google.genai import types as genai_types
+    from app.core.llm_router.adapters import GeminiAdapter
+
+    recorded_clients: list[dict[str, Any]] = []
+    recorded_calls: list[dict[str, Any]] = []
+    call_state = {"fail_thinking_once": False}
+
+    class _FakeModels:
+        def generate_content(self, *, model: str, contents: Any, config: Any) -> Any:
+            recorded_calls.append({"model": model, "contents": contents, "config": config})
+            if call_state["fail_thinking_once"] and getattr(config, "thinking_config", None) is not None:
+                call_state["fail_thinking_once"] = False
+                raise RuntimeError("400 INVALID_ARGUMENT: thinking_config is not supported by this model")
+            return py_types.SimpleNamespace(text='{"reply": "ok"}', parsed=None)
+
+    class _FakeClient:
+        def __init__(self, *, api_key: str, http_options: Any = None) -> None:
+            recorded_clients.append({"api_key": api_key, "http_options": http_options})
+            self.models = _FakeModels()
+
+    fake_genai_mod = py_types.ModuleType("google.genai")
+    fake_genai_mod.Client = _FakeClient
+    fake_genai_mod.types = genai_types
+    import google
+
+    monkeypatch.setattr(google, "genai", fake_genai_mod, raising=False)
+    monkeypatch.setitem(__import__("sys").modules, "google.genai", fake_genai_mod)
+
+    pspec = ProviderSpec(type="gemini", api_key_env="GEMINI_API_KEY", timeout_sec=15.0)
+    adapter = GeminiAdapter(pspec, env={"GEMINI_API_KEY": "test-key"})
+
+    # 1. smart pool -> LOW thinking + >=1024 output token headroom + attempts=1 + AFC disabled + timeout ms
+    smart_model = ModelSpec(provider="gemini_free", model_name="gemini-4-hydrogen")
+    out1 = asyncio.run(
+        adapter.generate(
+            "hi",
+            "sys",
+            smart_model,
+            max_output_tokens=380,
+            timeout_sec=12.0,
+            thinking_level="LOW",
+            response_schema=_SimpleOutput.model_json_schema(),
+        )
+    )
+    assert '"ok"' in out1
+    assert recorded_clients[0]["http_options"].retry_options.attempts == 1
+    cfg1 = recorded_calls[-1]["config"]
+    assert cfg1.http_options.retry_options.attempts == 1
+    assert cfg1.http_options.timeout == 12000
+    assert cfg1.automatic_function_calling.disable is True
+    assert cfg1.thinking_config.thinking_level == genai_types.ThinkingLevel.LOW
+    assert cfg1.max_output_tokens == 1024
+
+    # 2. pulse pool -> MINIMAL thinking + >=512 output token headroom
+    out2 = asyncio.run(
+        adapter.generate(
+            "hi",
+            "sys",
+            ModelSpec(provider="gemini_free", model_name="gemini-3.5-flash-lite"),
+            max_output_tokens=260,
+            timeout_sec=10.0,
+            thinking_level="MINIMAL",
+        )
+    )
+    assert '"ok"' in out2
+    cfg2 = recorded_calls[-1]["config"]
+    assert cfg2.thinking_config.thinking_level == genai_types.ThinkingLevel.MINIMAL
+    assert cfg2.max_output_tokens == 512
+
+    # 3. gemma-* skips thinking_config cleanly
+    asyncio.run(
+        adapter.generate(
+            "hi",
+            "sys",
+            ModelSpec(provider="gemini_free", model_name="gemma-4-31b-it"),
+            max_output_tokens=260,
+            thinking_level="MINIMAL",
+        )
+    )
+    cfg3 = recorded_calls[-1]["config"]
+    assert getattr(cfg3, "thinking_config", None) is None
+
+    # 4. Graceful retry + cache when a Gemini model rejects thinking_config with 400
+    call_state["fail_thinking_once"] = True
+    no_think_model = ModelSpec(provider="gemini_free", model_name="gemini-custom-no-think")
+    out4 = asyncio.run(adapter.generate("hi", "sys", no_think_model, thinking_level="LOW"))
+    assert '"ok"' in out4
+    assert "gemini-custom-no-think" in adapter._unsupported_thinking_models
+    assert getattr(recorded_calls[-2]["config"], "thinking_config", None) is not None
+    assert getattr(recorded_calls[-1]["config"], "thinking_config", None) is None
+
+
+def test_llm_router_pool_thinking_levels_and_wall_clock_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_calls: list[tuple[str, str | None]] = []
+
+    class _ThinkingCaptureAdapter:
+        def __init__(self, *, fail_smart: bool = False) -> None:
+            self.fail_smart = fail_smart
+
+        async def generate(
+            self,
+            prompt: str,
+            system_prompt: str,
+            model_config: ModelSpec,
+            **kwargs: Any,
+        ) -> str:
+            seen_calls.append((model_config.model_name, kwargs.get("thinking_level")))
+            if self.fail_smart and model_config.model_name.startswith("smart-"):
+                raise RuntimeError("503 smart busy")
+            return f"ok:{model_config.model_name}"
+
+    cfg = LLMRouterConfig(
+        providers={"p": ProviderSpec(type="custom", api_key_env="", base_url="http://localhost:11434")},
+        models={
+            "evo-m": ModelSpec(provider="p", model_name="evo-m"),
+            "smart-1": ModelSpec(provider="p", model_name="smart-1"),
+            "smart-2": ModelSpec(provider="p", model_name="smart-2"),
+            "pulse-1": ModelSpec(provider="p", model_name="pulse-1"),
+        },
+        pools={
+            "evolution": PoolSpec(models=["evo-m"], fallback_pool="smart"),
+            "smart": PoolSpec(models=["smart-1", "smart-2"], fallback_pool="pulse"),
+            "pulse": PoolSpec(models=["pulse-1"]),
+        },
+    )
+
+    router_ok = LLMRouter(cfg, adapters={"custom": _ThinkingCaptureAdapter()})
+    asyncio.run(router_ok.generate("hello", pool="smart"))
+    asyncio.run(router_ok.generate("hello", pool="pulse"))
+    asyncio.run(router_ok.generate("hello", pool="evolution"))
+    assert seen_calls == [
+        ("smart-1", "LOW"),
+        ("pulse-1", "MINIMAL"),
+        ("evo-m", "MEDIUM"),
+    ]
+
+    # Fallback smart -> pulse switches thinking_level from LOW to MINIMAL automatically
+    seen_calls.clear()
+    router_fb = LLMRouter(cfg, adapters={"custom": _ThinkingCaptureAdapter(fail_smart=True)})
+    resp_fb = asyncio.run(router_fb.generate("hello", pool="smart"))
+    assert resp_fb.resolved_pool == "pulse"
+    assert seen_calls == [
+        ("smart-1", "LOW"),
+        ("smart-2", "LOW"),
+        ("pulse-1", "MINIMAL"),
+    ]
+
+    # Wall-clock total_timeout_sec stops failover loop once remaining budget < 1.5s
+    import app.core.llm_router.router as router_mod
+
+    fake_now = {"t": 0.0}
+
+    class _SlowFailAdapter:
+        async def generate(
+            self,
+            prompt: str,
+            system_prompt: str,
+            model_config: ModelSpec,
+            **kwargs: Any,
+        ) -> str:
+            seen_calls.append((model_config.model_name, kwargs.get("thinking_level")))
+            fake_now["t"] = 9.0  # Simulate 9s elapsed during first failed attempt
+            raise RuntimeError("503 smart busy")
+
+    monkeypatch.setattr(router_mod.time, "monotonic", lambda: fake_now["t"])
+    router_deadline = LLMRouter(cfg, adapters={"custom": _SlowFailAdapter()})
+    seen_calls.clear()
+    with pytest.raises(RouterExhaustedError, match="wall-clock deadline reached"):
+        asyncio.run(router_deadline.generate("hello", pool="smart", total_timeout_sec=10.0))
+    assert seen_calls == [("smart-1", "LOW")]

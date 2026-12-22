@@ -1233,8 +1233,18 @@ class ModelRouter:
         key = api_key.strip()
         if key not in self._genai_clients:
             from google import genai
+            from google.genai import types
 
-            self._genai_clients[key] = genai.Client(api_key=key)
+            http_kw: dict[str, Any] = {}
+            if hasattr(types, "HttpRetryOptions"):
+                http_kw["retry_options"] = types.HttpRetryOptions(attempts=1)
+            if http_kw and hasattr(types, "HttpOptions"):
+                self._genai_clients[key] = genai.Client(
+                    api_key=key,
+                    http_options=types.HttpOptions(**http_kw),
+                )
+            else:
+                self._genai_clients[key] = genai.Client(api_key=key)
         return self._genai_clients[key]
 
     async def _invoke_gemini_native(
@@ -1260,17 +1270,27 @@ class ModelRouter:
             contents = [user_prompt, types.Part.from_bytes(data=image_bytes, mime_type=image_mime)]
 
         safe_schema = gemini_safe_json_schema(schema_cls)
+        cfg_kwargs: dict[str, Any] = {
+            "system_instruction": system_instruction,
+            "response_mime_type": "application/json",
+            "response_schema": safe_schema,
+            "temperature": temperature,
+            "max_output_tokens": max_output_tokens,
+        }
+        if hasattr(types, "HttpOptions"):
+            http_kw: dict[str, Any] = {"timeout": max(1000, int(float(timeout_sec) * 1000))}
+            if hasattr(types, "HttpRetryOptions"):
+                http_kw["retry_options"] = types.HttpRetryOptions(attempts=1)
+            cfg_kwargs["http_options"] = types.HttpOptions(**http_kw)
+        if hasattr(types, "AutomaticFunctionCallingConfig"):
+            cfg_kwargs["automatic_function_calling"] = types.AutomaticFunctionCallingConfig(
+                disable=True
+            )
         coro = asyncio.to_thread(
             client.models.generate_content,
             model=provider.model,
             contents=contents,
-            config=types.GenerateContentConfig(
-                system_instruction=system_instruction,
-                response_mime_type="application/json",
-                response_schema=safe_schema,
-                temperature=temperature,
-                max_output_tokens=max_output_tokens,
-            ),
+            config=types.GenerateContentConfig(**cfg_kwargs),
         )
         response = await asyncio.wait_for(coro, timeout=timeout_sec)
         parsed = getattr(response, "parsed", None)
