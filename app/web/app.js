@@ -2589,11 +2589,16 @@
     if (memoryCountBadge) memoryCountBadge.textContent = String(memories.length);
 
     if (soulStatsStrip) {
+      const tc = soul.timeline_stats?.counts_by_tier || {};
+      const timelineParts = [`${tc.hour ?? 0}h`, `${tc.day ?? 0}d`, `${tc.week ?? 0}w`];
+      if (tc.month) timelineParts.push(`${tc.month}m`);
+      if (tc.year) timelineParts.push(`${tc.year}y`);
       soulStatsStrip.innerHTML = `
         <span><strong>Days Alive:</strong> ${escapeHtml(id.days_alive ?? 0)} (born ${escapeHtml(id.birth_date || "--")})</span>
         <span><strong>Total Thoughts:</strong> ${escapeHtml(id.total_thoughts ?? 0)}</span>
         <span><strong>Offline Streak:</strong> ${escapeHtml(id.offline_minutes ?? 0)} min</span>
         <span><strong>Reflection Cycle:</strong> ${escapeHtml(id.llm_cycles_since_reflection ?? 0)} / ${escapeHtml(soul.reflection_interval ?? 6)}</span>
+        <span><strong>Timeline:</strong> ${escapeHtml(timelineParts.join(" · "))}</span>
         <span><strong>Last Brain:</strong> ${escapeHtml(id.last_provider_name ? `${id.last_provider_name} [${id.last_model}]` : "On-Device Autonomous Soul")}</span>
       `;
     }

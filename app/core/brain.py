@@ -45,6 +45,7 @@ Strict Rules:
 6. Provide a concise factual `reason` (1 sentence) explaining WHY you chose this emotion and caption based on the trigger, live context, and previous state.
 7. Optionally include a short `memory_note` (<= 140 plain ASCII chars, or empty string) if something worth remembering happened (e.g. weather pattern, match result, coding streak, holiday, or personal milestone).
 8. Always respect your exact factual age (`sloth_age`) and event `origin_year` from the context: if you were born today (0 days old), celebrate your very first day alive - NEVER claim you survived another year or turned older than you actually are!
+9. When `memory_timeline` (hierarchical hour/day/week/month/year summaries or `recalled_past`) appears inside `Living Soul & Core Memories`, weave that continuity naturally into your mood and captions without inventing facts.
 """
 
 
@@ -382,11 +383,21 @@ class SlothBrain:
             else "pulse"
         )
         budget = self.router.get_pool_budget(target_pool)
+        timeline_query = " ".join(
+            [
+                active_lp.manifest.id,
+                resolved.active_context.summary,
+                resolved.active_context.details,
+                " ".join(resolved.secondary_summaries),
+            ]
+        )
         soul_obj = self.soul.format_soul_context_for_prompt(
             memory_limit=budget.memory_limit,
             ambient_data=resolved.ambient_data,
             plugin_id=active_lp.manifest.id,
             hour=resolved.hour,
+            query_text=timeline_query,
+            timeline_detail="full" if target_pool == "smart" else "compact",
         )
         directive_parts: list[str] = []
         if extra_directive:
