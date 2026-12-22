@@ -1917,7 +1917,7 @@ class SoulEngine:
                 vitals=self.get_vitals_snapshot(),
             )
         except Exception as exc:
-            logger.debug("Timeline event recording skipped: %s", exc)
+            logger.warning("Timeline event recording skipped: %s", exc)
         return entry
 
     def record_chat_turn(
@@ -1941,7 +1941,7 @@ class SoulEngine:
                 vitals=self.get_vitals_snapshot(),
             )
         except Exception as exc:
-            logger.debug("Timeline chat recording skipped: %s", exc)
+            logger.warning("Timeline chat recording skipped: %s", exc)
 
     def get_recent_episodic(self, limit: int = 15) -> list[EpisodicEntry]:
         return list(self._episodic[:limit])

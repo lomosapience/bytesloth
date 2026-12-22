@@ -411,3 +411,77 @@ def test_brain_evolution_chat_and_timeline_api_integration(tmp_path: Path) -> No
         r_js = client.get("/static/app.js")
         assert r_js.status_code == 200
         assert "soul.timeline_stats" in r_js.text
+
+
+def test_timeline_rollup_logging_and_rotating_file_log(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    class _NullRouter:
+        def has_enabled_providers(self) -> bool:
+            return True
+
+        async def generate_structured(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+    db_path = tmp_path / "soul" / "timeline.db"
+    engine = MemoryTimelineEngine(db_path, tz_name="Europe/Stockholm")
+    now_local = datetime(2026, 12, 22, 16, 10, tzinfo=TZ)
+    engine.record_event(
+        event_type="thought",
+        plugin_id="core_hoodie",
+        emotion="coding",
+        caption="Testing timeline logs.",
+        now_local=datetime(2026, 12, 21, 14, 15, tzinfo=TZ),
+    )
+
+    caplog.set_level(logging.INFO)
+    stub_router = _StubTimelineRouter()
+    asyncio.run(engine.run_catchup(stub_router, now_local=now_local, max_rollups=2))
+    assert "Timeline rollup saved: hour 2026-12-21T14" in caplog.text
+    assert "pool=pulse" in caplog.text
+    assert "Timeline rollup saved: day 2026-12-21" in caplog.text
+    assert "pool=smart" in caplog.text
+
+    # Empty LLM response logs a clear WARNING
+    engine.record_event(
+        event_type="thought",
+        plugin_id="core_hoodie",
+        emotion="coding",
+        caption="Another closed hour.",
+        now_local=datetime(2026, 12, 22, 14, 15, tzinfo=TZ),
+    )
+    caplog.clear()
+    asyncio.run(engine.run_catchup(_NullRouter(), now_local=now_local, max_rollups=1))
+    assert "Timeline rollup skipped (hour 2026-12-22T14, pool=pulse)" in caplog.text
+    engine.close()
+
+    # Persistent rotating file log under ./data/logs/bytesloth.log without handler duplication
+    plugins_dir = tmp_path / "plugins"
+    shutil.copytree(PROJECT_ROOT / "plugins" / "core_hoodie", plugins_dir / "core_hoodie")
+    cfg = Settings(
+        display_backend="mock",
+        gemini_api_key="",
+        plugins_dir=str(plugins_dir),
+        data_dir=str(tmp_path / "data"),
+        hub_registry_dir=str(PROJECT_ROOT / "hub_registry"),
+    )
+    app1 = create_app(cfg, run_scheduler=False)
+    app2 = create_app(cfg, run_scheduler=False)
+    assert app1 is not None and app2 is not None
+
+    root = logging.getLogger()
+    rotating_handlers = [h for h in root.handlers if getattr(h, "_bytesloth_rotating_log", False)]
+    assert len(rotating_handlers) == 1
+    try:
+        logging.getLogger("bytesloth.test").info("Rotating file log verification line")
+        rotating_handlers[0].flush()
+        log_file = tmp_path / "data" / "logs" / "bytesloth.log"
+        assert log_file.exists()
+        assert "Rotating file log verification line" in log_file.read_text(encoding="utf-8")
+    finally:
+        for h in rotating_handlers:
+            root.removeHandler(h)
+            h.close()
