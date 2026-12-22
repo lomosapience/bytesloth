@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import random
+import re
 import uuid
 from collections import Counter
 from dataclasses import dataclass
@@ -33,8 +34,20 @@ RECONNECTION_THRESHOLD_MINUTES = 30
 MAX_CORE_MEMORIES = 40
 MAX_EPISODIC_ENTRIES = 250
 MAX_CAPTIONS_PER_BUCKET = 12
+MAX_EVOLVED_RULES = 25
 LOCAL_BRAIN_MAX_CABIN_FEVER = 30
 LOCAL_VITAL_MAPPINGS_MAX_BYTES = 64 * 1024
+EVOLVED_RULE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+
+
+def _hour_to_time_block(hour: int) -> str:
+    if 6 <= hour < 12:
+        return "morning"
+    if 12 <= hour < 17:
+        return "afternoon"
+    if 17 <= hour < 22:
+        return "evening"
+    return "night"
 
 LOCAL_CUSTOM_STAT_SPECS: dict[str, dict[str, Any]] = {
     "network_curiosity": {
@@ -595,6 +608,49 @@ class StreakAssessment:
     reason: str = ""
 
 
+class EvolvedDialogueRule(BaseModel):
+    """Micro-evolved conditional persona & offline quip rule stored in `./data/soul/evolved_rules.json`."""
+
+    id: str = Field(min_length=1, max_length=64)
+    plugin_id: str = Field(default="", max_length=64)
+    time_block: Literal["", "morning", "afternoon", "evening", "night"] = ""
+    min_sarcasm: int | None = Field(default=None, ge=0, le=100)
+    max_restfulness: int | None = Field(default=None, ge=0, le=100)
+    min_stress: int | None = Field(default=None, ge=0, le=100)
+    directive: str = Field(min_length=4, max_length=180)
+    offline_quips: list[str] = Field(default_factory=list)
+    enabled: bool = True
+    source_proposal_id: str = ""
+
+    @field_validator("id")
+    @classmethod
+    def _validate_id(cls, value: str) -> str:
+        clean = str(value or "").strip()
+        if not EVOLVED_RULE_ID_RE.match(clean):
+            raise ValueError(f"Invalid evolved rule ID '{value}'.")
+        return clean
+
+    @field_validator("directive")
+    @classmethod
+    def _clean_directive(cls, value: str) -> str:
+        clean = sanitize_caption(str(value or ""), max_length=180)
+        if len(clean) < 4:
+            raise ValueError("Evolved rule directive must be at least 4 ASCII chars.")
+        return clean
+
+    @field_validator("offline_quips")
+    @classmethod
+    def _clean_quips(cls, value: list[str]) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+        for raw in (value or [])[:5]:
+            cq = sanitize_caption(str(raw or ""), max_length=69)
+            if cq and cq.lower() not in seen:
+                seen.add(cq.lower())
+                out.append(cq)
+        return out
+
+
 @dataclass(frozen=True, slots=True)
 class StreakBreakPlan:
     """Actionable streak-breaking directive chosen for the next cycle."""
@@ -617,11 +673,13 @@ class SoulEngine:
         self.memories_path = self.soul_dir / "core_memories.json"
         self.episodic_path = self.soul_dir / "episodic_log.jsonl"
         self.deck_path = self.soul_dir / "offline_deck.json"
+        self.evolved_rules_path = self.soul_dir / "evolved_rules.json"
         self.local_mappings_path = self.soul_dir.parent / "local_plugins" / "vital_mappings.json"
 
         self.identity: SoulIdentity = self._load_identity(birth_date_iso)
         self.memories: list[CoreMemory] = self._load_memories()
         self.deck: OfflineDeck = self._load_deck()
+        self._evolved_rules: list[EvolvedDialogueRule] = self._load_evolved_rules()
         self._episodic_lines: int = 0
         self._episodic: list[EpisodicEntry] = self._load_episodic()
         self._last_deck_attempt_utc: datetime | None = None
@@ -1009,6 +1067,102 @@ class SoulEngine:
             created.append(clean_key)
         return created
 
+    def invalidate_local_mappings_cache(self) -> None:
+        """Force reload of `./data/local_plugins/vital_mappings.json` on next vital lookup."""
+        self._local_mappings_mtime = None
+
+    def _load_evolved_rules(self) -> list[EvolvedDialogueRule]:
+        if not self.evolved_rules_path.exists():
+            return []
+        try:
+            raw = json.loads(self.evolved_rules_path.read_text(encoding="utf-8"))
+            items = raw.get("rules", raw) if isinstance(raw, dict) else raw
+            out: list[EvolvedDialogueRule] = []
+            if isinstance(items, list):
+                for item in items:
+                    try:
+                        out.append(EvolvedDialogueRule.model_validate(item))
+                    except Exception:
+                        continue
+            return out[:MAX_EVOLVED_RULES]
+        except Exception as exc:
+            logger.warning("Failed to parse %s, starting empty: %s", self.evolved_rules_path, exc)
+            return []
+
+    def _save_evolved_rules(self) -> None:
+        atomic_write_json(
+            self.evolved_rules_path,
+            {"version": 1, "rules": [r.model_dump() for r in self._evolved_rules[:MAX_EVOLVED_RULES]]},
+        )
+
+    def list_evolved_rules(self) -> list[EvolvedDialogueRule]:
+        return list(self._evolved_rules)
+
+    def upsert_evolved_rule(self, rule: EvolvedDialogueRule) -> EvolvedDialogueRule:
+        clean = EvolvedDialogueRule.model_validate(rule.model_dump())
+        self._evolved_rules = [r for r in self._evolved_rules if r.id != clean.id]
+        self._evolved_rules.insert(0, clean)
+        self._evolved_rules = self._evolved_rules[:MAX_EVOLVED_RULES]
+        self._save_evolved_rules()
+        return clean
+
+    def remove_evolved_rule(self, rule_id: str) -> bool:
+        before = len(self._evolved_rules)
+        self._evolved_rules = [r for r in self._evolved_rules if r.id != rule_id]
+        if len(self._evolved_rules) == before:
+            return False
+        self._save_evolved_rules()
+        return True
+
+    def replace_evolved_rules(self, rules: list[EvolvedDialogueRule]) -> None:
+        self._evolved_rules = [EvolvedDialogueRule.model_validate(r) for r in rules][:MAX_EVOLVED_RULES]
+        self._save_evolved_rules()
+
+    def get_matching_evolved_rules(
+        self,
+        *,
+        plugin_id: str = "",
+        hour: int | None = None,
+    ) -> list[EvolvedDialogueRule]:
+        tb = _hour_to_time_block(hour) if hour is not None else ""
+        matched: list[EvolvedDialogueRule] = []
+        for rule in self._evolved_rules:
+            if not rule.enabled:
+                continue
+            if rule.plugin_id and rule.plugin_id != plugin_id:
+                continue
+            if rule.time_block and tb and rule.time_block != tb:
+                continue
+            if rule.time_block and not tb:
+                continue
+            if rule.min_sarcasm is not None and self.identity.sarcasm < rule.min_sarcasm:
+                continue
+            if rule.max_restfulness is not None and self.identity.restfulness > rule.max_restfulness:
+                continue
+            if rule.min_stress is not None and self.identity.stress < rule.min_stress:
+                continue
+            matched.append(rule)
+        return matched
+
+    def add_offline_quips(self, bucket: str, quips: list[str]) -> list[str]:
+        """Append unique sanitized <70 ASCII quips into `offline_deck.json` and save atomically."""
+        target_bucket = bucket if bucket in MOOD_BUCKETS else "idle"
+        existing = list(self.deck.captions.get(target_bucket) or DEFAULT_OFFLINE_DECK.get(target_bucket, []))
+        existing_lower = {c.lower() for c in existing}
+        added: list[str] = []
+        for raw in (quips or [])[:6]:
+            clean = sanitize_caption(str(raw or ""), max_length=69)
+            if not clean or clean.lower() in existing_lower:
+                continue
+            existing.insert(0, clean)
+            existing_lower.add(clean.lower())
+            added.append(clean)
+        if added:
+            self.deck.captions[target_bucket] = existing[:MAX_CAPTIONS_PER_BUCKET]
+            self.deck.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            self._save_deck()
+        return added
+
     def register_local_evolution_stats(self) -> dict[str, CustomStat]:
         """Register `'network_curiosity'`, `'shabbat_serenity'`, and local custom stats idempotently."""
         specs = self._merged_custom_stat_specs()
@@ -1342,6 +1496,8 @@ class SoulEngine:
         memory_limit: int = 8,
         *,
         ambient_data: dict[str, Any] | None = None,
+        plugin_id: str = "",
+        hour: int | None = None,
     ) -> dict[str, Any]:
         """Compact soul snapshot injected into every Brain prompt so personality & vitals stay consistent."""
         self.sync_days_alive()
@@ -1380,6 +1536,9 @@ class SoulEngine:
                     ambient_data=ambient_data
                 )
             payload["dialogue_modifiers"] = modifiers
+        matching_rules = self.get_matching_evolved_rules(plugin_id=plugin_id, hour=hour)
+        if matching_rules:
+            payload["active_evolved_rules"] = [r.directive for r in matching_rules[:4]]
         if self.identity.custom_stats:
             payload["custom_stats"] = {
                 k: {"label": cs.label, "kind": cs.kind, "value": cs.value}
@@ -2181,6 +2340,20 @@ class SoulEngine:
 
         candidates: list[str] = []
         network_online = amb.get("online") is not False
+
+        # Prefer unseen offline quips from matching micro-evolved dialogue rules first
+        evolved_leads: list[str] = []
+        for erule in self.get_matching_evolved_rules(plugin_id=plugin_id, hour=hour):
+            for eq in erule.offline_quips:
+                ceq = sanitize_caption(str(eq), max_length=69)
+                if not ceq or ceq.lower() in recent_lower:
+                    continue
+                if avoid_candle_cliche and self._has_candle_hygge_imagery(ceq):
+                    continue
+                if ceq not in evolved_leads:
+                    evolved_leads.append(ceq)
+        if evolved_leads:
+            return evolved_leads[self.identity.total_thoughts % len(evolved_leads)]
 
         # 0. When holiday plugins like jewish_holidays dominate (or candle/hygge already appeared),
         #    inject fresh geeky silent-compiler & black-filter-coffee quips up front.

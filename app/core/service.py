@@ -4,20 +4,27 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Literal
 
 from app.config import Settings
 from app.core.brain import BehaviorLogStore, BrainResult, SlothBrain, make_history_entry
-from app.core.evolution import EvolutionEngine, EvolutionProposalOutput, compute_daily_metrics
+from app.core.evolution import AutoPatchSpec, EvolutionEngine, EvolutionProposalOutput, compute_daily_metrics
 from app.core.model_router import ModelRouter
-from app.core.persistence import RuntimeStateStore, format_sloth_age
+from app.core.persistence import RuntimeStateStore, atomic_write_json, atomic_write_text, format_sloth_age
 from app.core.plugin_base import PluginContext, PluginRuntime
 from app.core.plugin_manager import LoadedPlugin, PluginManager, ResolvedContext
 from app.core.registry import PluginRegistryClient
 from app.core.renderer import FrameRenderer
-from app.core.soul import SoulEngine, format_isolation_duration
+from app.core.soul import (
+    BUILTIN_STAT_KEYS,
+    CustomStat,
+    EvolvedDialogueRule,
+    SoulEngine,
+    format_isolation_duration,
+)
 from app.display import create_display_driver
 from app.display.base import DisplayDriver
 from app.models import ActiveFrameState, sanitize_caption
@@ -488,7 +495,256 @@ class ByteSlothService:
         self.runtime_store.save()
         return proposal.model_dump()
 
+    def _capture_evolution_baseline(self) -> dict[str, Any]:
+        now_local = datetime.now(self.plugin_manager._tz)
+        day_key = now_local.date().isoformat()
+        entries = self.history.get_recent_entries(limit=200)
+        active_pid = self._current_frame.plugin_id if self._current_frame else None
+        plugins_info = [
+            self.plugin_manager.serialize_plugin(lp, active_plugin_id=active_pid)
+            for lp in self.plugin_manager.list_plugins()
+        ]
+        m = compute_daily_metrics(entries, day_key, installed_plugins=plugins_info)
+        return {
+            "date": day_key,
+            "boredom_score": m["boredom_score"],
+            "caption_diversity_ratio": m["caption_diversity_ratio"],
+            "dominant_plugin_pct": m["dominant_plugin_pct"],
+            "total_transitions": m["total_transitions"],
+        }
+
+    def update_evolution_proposal_status(
+        self,
+        proposal_id: str,
+        status: Literal["pending", "applied", "dismissed", "rolled_back"],
+        *,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        baseline = self._capture_evolution_baseline() if status == "applied" else None
+        updated = self.evolution.update_status(
+            proposal_id,
+            status,
+            reason=reason,
+            baseline_metrics=baseline,
+        )
+        return updated.model_dump()
+
+    def _validate_auto_patch_targets(self, patch: AutoPatchSpec) -> set[str]:
+        """Validate every Tier-1 patch target before mutating any state or files."""
+        touched_plugins: set[str] = set()
+        for cs in patch.custom_stats:
+            clean_key = self.soul._canonical_stat_key(cs.key)
+            if not clean_key or clean_key in BUILTIN_STAT_KEYS:
+                raise ValueError(f"Custom stat key '{cs.key}' conflicts with a built-in stat.")
+        for tweak in patch.settings_tweaks:
+            if tweak.target == "spotlight_every_n_cycles":
+                if isinstance(tweak.value, bool) or not isinstance(tweak.value, (int, float)):
+                    raise ValueError("spotlight_every_n_cycles tweak requires an integer value.")
+                iv = int(tweak.value)
+                if iv < 1 or iv > 20:
+                    raise ValueError("spotlight_every_n_cycles must be between 1 and 20.")
+            elif tweak.target == "plugin_setting":
+                pid = tweak.plugin_id.strip()
+                lp = self.plugin_manager.get_plugin(pid)
+                field_map = {f.key: f for f in lp.manifest.settings}
+                field = field_map.get(tweak.key)
+                if field is None:
+                    raise ValueError(f"Unknown setting '{tweak.key}' on plugin '{pid}'.")
+                if field.type not in {"number", "boolean"}:
+                    raise ValueError(
+                        f"Setting '{pid}.{tweak.key}' (type={field.type}) is not eligible for Tier-1 auto_patch."
+                    )
+                if field.type == "boolean" and not isinstance(tweak.value, bool):
+                    raise ValueError(f"Setting '{pid}.{tweak.key}' requires a boolean value.")
+                if field.type == "number" and (
+                    isinstance(tweak.value, bool) or not isinstance(tweak.value, (int, float))
+                ):
+                    raise ValueError(f"Setting '{pid}.{tweak.key}' requires a numeric value.")
+                touched_plugins.add(pid)
+        return touched_plugins
+
+    def apply_evolution_patch(self, proposal_id: str) -> dict[str, Any]:
+        """Validate, snapshot pre-apply state, and manually apply a Tier-1 `auto_patch` on-device."""
+        proposal = self.evolution.get_proposal(proposal_id)
+        if proposal.tier != "micro" or proposal.auto_patch is None or not proposal.auto_patch.has_changes():
+            raise ValueError("Proposal does not contain an applicable Tier-1 auto_patch.")
+        if proposal.patch_applied:
+            raise ValueError(f"Patch for proposal '{proposal_id}' is already applied.")
+
+        patch = proposal.auto_patch
+        touched_plugins = self._validate_auto_patch_targets(patch)
+
+        # Save complete pre-apply rollback snapshot cleanly before mutating
+        vm_path = self.soul.local_mappings_path
+        vm_exists = vm_path.is_file()
+        vm_raw = vm_path.read_text(encoding="utf-8") if vm_exists else ""
+        rollback_snapshot = {
+            "version": 1,
+            "proposal_id": proposal_id,
+            "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "evolved_rules": [r.model_dump() for r in self.soul.list_evolved_rules()],
+            "vital_mappings_exists": vm_exists,
+            "vital_mappings_raw": vm_raw,
+            "offline_deck_captions": {k: list(v) for k, v in self.soul.deck.captions.items()},
+            "custom_stats": {k: cs.model_dump() for k, cs in self.soul.identity.custom_stats.items()},
+            "spotlight_every_n_cycles": int(self.plugin_manager.spotlight_every_n_cycles),
+            "plugin_settings": {
+                pid: copy.deepcopy(self.plugin_manager.get_plugin(pid).settings)
+                for pid in sorted(touched_plugins)
+            },
+        }
+        rollback_path = self.evolution.rollbacks_dir / f"{proposal_id}.json"
+        atomic_write_json(rollback_path, rollback_snapshot)
+
+        # Apply validated changes cleanly
+        for cs in patch.custom_stats:
+            existing_cs = self.soul.identity.custom_stats.get(self.soul._canonical_stat_key(cs.key))
+            self.soul.register_custom_stat(
+                cs.key,
+                cs.label,
+                kind=cs.kind,
+                default=cs.default,
+                value=existing_cs.value if existing_cs is not None else None,
+                decay_per_day=cs.decay_per_day,
+                description=cs.description,
+            )
+
+        if patch.vital_mappings:
+            vm_path.parent.mkdir(parents=True, exist_ok=True)
+            doc: dict[str, Any] = {"version": 1, "custom_stats": {}, "plugins": {}}
+            if vm_exists and vm_raw.strip():
+                try:
+                    prev = json.loads(vm_raw)
+                    if isinstance(prev, dict):
+                        if isinstance(prev.get("custom_stats"), dict):
+                            doc["custom_stats"] = dict(prev["custom_stats"])
+                        if isinstance(prev.get("plugins"), dict):
+                            doc["plugins"] = copy.deepcopy(prev["plugins"])
+                except Exception:
+                    pass
+            for cs in patch.custom_stats:
+                ck = self.soul._canonical_stat_key(cs.key)
+                doc["custom_stats"][ck] = {
+                    "label": cs.label,
+                    "kind": cs.kind,
+                    "default": cs.default,
+                    "decay_per_day": cs.decay_per_day,
+                    "description": cs.description,
+                }
+            for pid, em_map in patch.vital_mappings.items():
+                entry = doc["plugins"].setdefault(pid, {"custom_stats": [], "emotions": {}})
+                if not isinstance(entry.get("emotions"), dict):
+                    entry["emotions"] = {}
+                for em, deltas in em_map.items():
+                    cur_em = entry["emotions"].get(em)
+                    merged_em = dict(cur_em) if isinstance(cur_em, dict) else {}
+                    merged_em.update(deltas)
+                    entry["emotions"][em] = merged_em
+            atomic_write_json(vm_path, doc)
+            self.soul.invalidate_local_mappings_cache()
+
+        for dr in patch.dialogue_rules:
+            self.soul.upsert_evolved_rule(
+                EvolvedDialogueRule(
+                    id=dr.id,
+                    plugin_id=dr.plugin_id,
+                    time_block=dr.time_block,
+                    min_sarcasm=dr.min_sarcasm,
+                    max_restfulness=dr.max_restfulness,
+                    min_stress=dr.min_stress,
+                    directive=dr.directive,
+                    offline_quips=dr.offline_quips,
+                    enabled=True,
+                    source_proposal_id=proposal_id,
+                )
+            )
+
+        for oq in patch.offline_quips:
+            self.soul.add_offline_quips(oq.bucket, oq.quips)
+
+        for tweak in patch.settings_tweaks:
+            if tweak.target == "spotlight_every_n_cycles":
+                rot = self.plugin_manager.set_spotlight_every_n_cycles(int(tweak.value))
+                self.runtime_store.state.spotlight_every_n_cycles = rot["spotlight_every_n_cycles"]
+                self.runtime_store.save()
+            elif tweak.target == "plugin_setting":
+                self.plugin_manager.update_plugin(
+                    tweak.plugin_id.strip(),
+                    new_settings={tweak.key: tweak.value},
+                )
+
+        baseline = self._capture_evolution_baseline()
+        updated = self.evolution.update_status(
+            proposal_id,
+            "applied",
+            baseline_metrics=baseline,
+            patch_applied=True,
+            rollback_available=True,
+        )
+        return updated.model_dump()
+
+    def rollback_evolution_patch(self, proposal_id: str) -> dict[str, Any]:
+        """Restore the exact pre-apply state from `./data/proposals/rollbacks/{proposal_id}.json`."""
+        proposal = self.evolution.get_proposal(proposal_id)
+        rollback_path = self.evolution.rollbacks_dir / f"{proposal_id}.json"
+        if not rollback_path.is_file():
+            raise FileNotFoundError(f"No rollback snapshot found for proposal '{proposal_id}'.")
+
+        snap = json.loads(rollback_path.read_text(encoding="utf-8"))
+
+        # 1. Restore evolved dialogue rules
+        raw_rules = snap.get("evolved_rules") or []
+        self.soul.replace_evolved_rules(
+            [EvolvedDialogueRule.model_validate(r) for r in raw_rules]
+        )
+
+        # 2. Restore local vital_mappings.json
+        vm_path = self.soul.local_mappings_path
+        if snap.get("vital_mappings_exists"):
+            vm_path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(vm_path, str(snap.get("vital_mappings_raw") or ""))
+        elif vm_path.exists():
+            vm_path.unlink()
+        self.soul.invalidate_local_mappings_cache()
+
+        # 3. Restore offline deck captions
+        raw_caps = snap.get("offline_deck_captions")
+        if isinstance(raw_caps, dict):
+            self.soul.deck.captions = {str(k): list(v) for k, v in raw_caps.items()}
+            self.soul._save_deck()
+
+        # 4. Restore custom stats
+        raw_cs = snap.get("custom_stats")
+        if isinstance(raw_cs, dict):
+            self.soul.identity.custom_stats = {
+                str(k): CustomStat.model_validate(v) for k, v in raw_cs.items()
+            }
+            self.soul._save_identity()
+
+        # 5. Restore spotlight cadence & plugin settings
+        if "spotlight_every_n_cycles" in snap:
+            rot = self.plugin_manager.set_spotlight_every_n_cycles(int(snap["spotlight_every_n_cycles"]))
+            self.runtime_store.state.spotlight_every_n_cycles = rot["spotlight_every_n_cycles"]
+            self.runtime_store.save()
+
+        for pid, psettings in (snap.get("plugin_settings") or {}).items():
+            if isinstance(psettings, dict):
+                try:
+                    self.plugin_manager.update_plugin(str(pid), new_settings=psettings)
+                except KeyError:
+                    continue
+
+        updated = self.evolution.update_status(
+            proposal.id,
+            "rolled_back",
+            reason="Rolled back by owner",
+            patch_applied=False,
+            rollback_available=False,
+        )
+        return updated.model_dump()
+
     def get_evolution_payload(self) -> dict[str, Any]:
+        self.evolution.evaluate_applied_impacts()
         now_local = datetime.now(self.plugin_manager._tz)
         day_key = now_local.date().isoformat()
         entries = self.history.get_recent_entries(limit=200)
@@ -511,6 +767,8 @@ class ByteSlothService:
             "snapshots_today": len(snapshots),
             "max_snapshots_per_day": self.evolution.sampler.max_per_day,
             "proposals": [p.model_dump() for p in self.evolution.list_proposals(limit=20)],
+            "wishes": [w.model_dump() for w in self.evolution.list_wishes()],
+            "evolved_rules": [r.model_dump() for r in self.soul.list_evolved_rules()],
         }
 
     # ---- Loop 1b: Real-Time Event Watcher ----
@@ -877,6 +1135,7 @@ class ByteSlothService:
                     plugin_id=frame_state.plugin_id,
                     emotion=frame_state.emotion,
                     now_local=datetime.now(self.plugin_manager._tz),
+                    allow_same_quadrant=source.startswith(("scenario:", "manual_")),
                 )
             except Exception as exc:
                 logger.debug("Snapshot capture skipped: %s", exc)
