@@ -159,6 +159,9 @@ COZY_MORALE_PLUGINS: frozenset[str] = frozenset(
 
 HOLIDAY_DOMINANT_PLUGINS: frozenset[str] = frozenset({"jewish_holidays", "celebrations"})
 
+ANTI_CAKE_SARCASM_THRESHOLD = 90
+ANTI_CAKE_ELAPSED_MINUTES_THRESHOLD = 60
+
 _CANDLE_HYGGE_TOKENS: tuple[str, ...] = (
     "candle",
     "candles",
@@ -169,11 +172,31 @@ _CANDLE_HYGGE_TOKENS: tuple[str, ...] = (
     "flames",
 )
 
+_PRO_CAKE_TOKENS: tuple[str, ...] = (
+    "cake time",
+    "slice the",
+    "birthday cake",
+    "frosting",
+    "icing",
+    "candles lit",
+    "make a wish",
+)
+
+ANTI_CAKE_COFFEE_QUIPS: tuple[str, ...] = (
+    "Hour two: keep the cake. Pour bitter black filter coffee.",
+    "Sugar frosting is overrated. Black filter coffee only, zero sugar.",
+    "One hour of birthday hype was plenty. Black coffee now.",
+    "Skip the festive pastry. Strict black filter coffee for me.",
+    "Keep your sprinkles. This cyber-sloth runs on black coffee.",
+)
+
 PERSONA_TRAIT_PROFILE: dict[str, str] = {
     "coding_rhythm": "Late-night Stockholm coding sessions with quiet terminals and clean diffs",
     "coffee_preference": "Strictly black filter coffee, zero sugar, zero syrups",
     "offline_humor": "Adaptive dry geek humor about silent compilers, local silicon, and zero-token wit",
     "anti_cliche_rule": "When holiday plugins dominate, favor silent-compiler and black filter-coffee quips over repeating candle hygge imagery",
+    "celebration_cap": "Birthday and holiday sprites are capped at max 2 hours per calendar day",
+    "anti_cake_rule": "When sarcasm >= 90 and a celebration passes its initial hour, cynically dismiss festive cake in favor of black filter coffee (no sugar)",
 }
 
 EXTENDED_OFFLINE_DECK: dict[str, list[str]] = {
@@ -1135,13 +1158,14 @@ class SoulEngine:
             combined[ck] = combined.get(ck, 0) + int(v)
 
         # 1. Gentle once-per-day baseline drift (sedentary fitness decay, social drift, custom stat decay)
-        if self.identity.last_daily_decay_date and self.identity.last_daily_decay_date != today_iso:
+        if self.identity.last_daily_decay_date and today_iso > self.identity.last_daily_decay_date:
             _add("fitness", -3)
             _add("social", -2)
             for ckey, cs in self.identity.custom_stats.items():
                 if cs.decay_per_day:
                     _add(ckey, cs.decay_per_day)
-        self.identity.last_daily_decay_date = today_iso
+        if not self.identity.last_daily_decay_date or today_iso > self.identity.last_daily_decay_date:
+            self.identity.last_daily_decay_date = today_iso
 
         # 2. Circadian / sleep baseline physics (tapered at low vitals so restfulness & satiety never pin at 0)
         if is_sleep or emotion == "sleep":
@@ -1272,7 +1296,53 @@ class SoulEngine:
             self._save_identity()
         return applied
 
-    def format_soul_context_for_prompt(self, memory_limit: int = 8) -> dict[str, Any]:
+    def is_anti_cake_mode_active(
+        self,
+        *,
+        plugin_id: str = "",
+        emotion: str = "",
+        ambient_data: dict[str, Any] | None = None,
+    ) -> bool:
+        """Return True when sarcasm >= 90 and an active celebration has passed its initial hour."""
+        if self.identity.sarcasm < ANTI_CAKE_SARCASM_THRESHOLD:
+            return False
+        amb = ambient_data or {}
+        if amb.get("celebration_active") is False:
+            return False
+        if amb.get("celebration_post_first_hour") is True:
+            return True
+        raw_elapsed = amb.get("celebration_elapsed_minutes")
+        if (
+            isinstance(raw_elapsed, (int, float))
+            and float(raw_elapsed) >= ANTI_CAKE_ELAPSED_MINUTES_THRESHOLD
+        ):
+            return True
+        return False
+
+    def get_anti_cake_directive(
+        self,
+        *,
+        plugin_id: str = "",
+        emotion: str = "",
+        ambient_data: dict[str, Any] | None = None,
+    ) -> str:
+        """Return persona instruction dismissing festive cake for black filter coffee when armed."""
+        if not self.is_anti_cake_mode_active(
+            plugin_id=plugin_id, emotion=emotion, ambient_data=ambient_data
+        ):
+            return ""
+        return (
+            "ANTI-CAKE CYNICISM MODIFIER (sarcasm >= 90 after hour 1): "
+            "Cynically dismiss festive birthday cake, sugar, and frosting; declare loyalty "
+            "strictly to plain black filter coffee (zero sugar)."
+        )
+
+    def format_soul_context_for_prompt(
+        self,
+        memory_limit: int = 8,
+        *,
+        ambient_data: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Compact soul snapshot injected into every Brain prompt so personality & vitals stay consistent."""
         self.sync_days_alive()
         recent_mems = [f"[{m.category}] {m.text}" for m in self.memories[:memory_limit]]
@@ -1299,6 +1369,17 @@ class SoulEngine:
                 else "On-Device Autonomous Soul"
             ),
         }
+        if self.identity.sarcasm >= ANTI_CAKE_SARCASM_THRESHOLD:
+            anti_cake_active = self.is_anti_cake_mode_active(ambient_data=ambient_data)
+            modifiers: dict[str, Any] = {
+                "anti_cake_armed": True,
+                "anti_cake_cynicism": anti_cake_active,
+            }
+            if anti_cake_active:
+                modifiers["anti_cake_directive"] = self.get_anti_cake_directive(
+                    ambient_data=ambient_data
+                )
+            payload["dialogue_modifiers"] = modifiers
         if self.identity.custom_stats:
             payload["custom_stats"] = {
                 k: {"label": cs.label, "kind": cs.kind, "value": cs.value}
@@ -2010,6 +2091,11 @@ class SoulEngine:
         low = str(text or "").lower()
         return any(tok in low for tok in _CANDLE_HYGGE_TOKENS)
 
+    @staticmethod
+    def _has_pro_cake_imagery(text: str) -> bool:
+        low = str(text or "").lower()
+        return any(tok in low for tok in _PRO_CAKE_TOKENS)
+
     def compose_offline_caption(
         self,
         *,
@@ -2029,7 +2115,31 @@ class SoulEngine:
         recent_candle_hits = sum(1 for c in recent_captions[:6] if self._has_candle_hygge_imagery(c))
         is_holiday_dominant = plugin_id in HOLIDAY_DOMINANT_PLUGINS
         avoid_candle_cliche = is_holiday_dominant or recent_candle_hits >= 1
+        anti_cake_active = self.is_anti_cake_mode_active(plugin_id=plugin_id, ambient_data=amb)
         stage = self.cabin_fever_stage()
+
+        if anti_cake_active:
+            anti_cake_pool: list[str] = []
+            if plugin_fallbacks:
+                for fb in plugin_fallbacks:
+                    low_fb = str(fb or "").lower()
+                    if "coffee" in low_fb and not self._has_pro_cake_imagery(low_fb):
+                        anti_cake_pool.append(fb)
+            anti_cake_pool.extend(ANTI_CAKE_COFFEE_QUIPS)
+            cleaned_ac: list[str] = []
+            seen_ac: set[str] = set()
+            for raw_ac in anti_cake_pool:
+                cac = sanitize_caption(str(raw_ac), max_length=69)
+                if cac and cac.lower() not in seen_ac:
+                    seen_ac.add(cac.lower())
+                    cleaned_ac.append(cac)
+            if cleaned_ac:
+                off_ac = self.identity.total_thoughts % len(cleaned_ac)
+                rotated_ac = cleaned_ac[off_ac:] + cleaned_ac[:off_ac]
+                for cac in rotated_ac:
+                    if cac.lower() not in recent_lower:
+                        return cac
+                return rotated_ac[0]
 
         # True isolation cabin fever takes priority for core idle/fika voice
         if stage in {"mild", "deep"} and plugin_id in {"core_hoodie", "swedish_fika"}:

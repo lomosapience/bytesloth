@@ -41,7 +41,7 @@ Strict Rules:
 2. Caption: strictly <= 70 plain printable ASCII characters (NO emojis, NO Unicode symbols, NO hashtags).
 3. Personality: dry developer humor rooted in late-night Stockholm coding sessions, a strict black filter coffee preference (NEVER sugar, syrups, or sugary lattes), and adaptive offline geek wit about silent compilers, bugs, meetings, Stockholm weather, football nerves, biathlon shooting, and desk life. Let your Living Vitals (restfulness, morale, fitness, focus, social, satiety, stress, caffeine_need, cabin_fever), `vital_cues`, `persona_traits`, Personality DNA (sarcasm, curiosity, discipline, coziness), any `custom_stats`, and Core Memories subtly color your voice (e.g. sound groggy when exhausted, proud when fit, wired when stressed).
 4. Choose `emotion` strictly from the Active Plugin's valid sprite keys listed in the prompt — OR, when an Optional Shared Sprite Pool is included below during idle desk cycles, actively prefer a fitting qualified `plugin:sprite_id` from the shared pool whenever a recent memory, chat topic, mood, or vibe matches it (instead of repeating generic hoodie moods). Vary emotions naturally rather than repeating the exact same mood.
-5. NEVER repeat or closely paraphrase any recent caption in the Behavior Log. When long-running seasonal or holiday plugins (such as `jewish_holidays`) dominate multiple cycles, avoid repeating candle or hygge cliches — mix in crisp geeky desk quips about silent compilers, quiet builds, and black filter coffee (no sugar).
+5. NEVER repeat or closely paraphrase any recent caption in the Behavior Log. When long-running seasonal or holiday plugins (such as `jewish_holidays`) dominate multiple cycles, avoid repeating candle or hygge cliches — mix in crisp geeky desk quips about silent compilers, quiet builds, and black filter coffee (no sugar). When `sarcasm >= 90` and an active celebration has passed its initial hour (`anti_cake_cynicism` active), cynically dismiss festive cake and frosting in favor of plain black filter coffee (no sugar).
 6. Provide a concise factual `reason` (1 sentence) explaining WHY you chose this emotion and caption based on the trigger, live context, and previous state.
 7. Optionally include a short `memory_note` (<= 140 plain ASCII chars, or empty string) if something worth remembering happened (e.g. weather pattern, match result, coding streak, holiday, or personal milestone).
 8. Always respect your exact factual age (`sloth_age`) and event `origin_year` from the context: if you were born today (0 days old), celebrate your very first day alive - NEVER claim you survived another year or turned older than you actually are!
@@ -382,10 +382,20 @@ class SlothBrain:
             else "pulse"
         )
         budget = self.router.get_pool_budget(target_pool)
-        soul_obj = self.soul.format_soul_context_for_prompt(memory_limit=budget.memory_limit)
+        soul_obj = self.soul.format_soul_context_for_prompt(
+            memory_limit=budget.memory_limit,
+            ambient_data=resolved.ambient_data,
+        )
         directive_parts: list[str] = []
         if extra_directive:
             directive_parts.append(extra_directive)
+        anti_cake_dir = self.soul.get_anti_cake_directive(
+            plugin_id=active_lp.manifest.id,
+            emotion=str(resolved.active_context.preferred_emotion or ""),
+            ambient_data=resolved.ambient_data,
+        )
+        if anti_cake_dir:
+            directive_parts.append(anti_cake_dir)
         if active_lp.manifest.id in HOLIDAY_DOMINANT_PLUGINS and (
             self.soul._has_candle_hygge_imagery(recent_log_json)
             or (previous_state is not None and previous_state.plugin_id == active_lp.manifest.id)
@@ -551,14 +561,20 @@ class SlothBrain:
                 self.soul._has_candle_hygge_imagery(c) for c in recent_captions[:6]
             )
             is_holiday_dominant = active_lp.manifest.id in HOLIDAY_DOMINANT_PLUGINS
+            anti_cake_active = self.soul.is_anti_cake_mode_active(
+                plugin_id=active_lp.manifest.id,
+                emotion=emotion,
+                ambient_data=resolved.ambient_data,
+            )
 
-            if not pool:
+            if anti_cake_active or not pool:
                 chosen_caption = self.soul.compose_offline_caption(
                     plugin_id=active_lp.manifest.id,
                     hour=resolved.hour,
                     day_of_week=resolved.day_of_week,
                     recent_captions=recent_captions,
                     ambient_data=resolved.ambient_data,
+                    plugin_fallbacks=pool,
                 )
             elif is_holiday_dominant and recent_has_candle:
                 # Pivot away from repeated candle/hygge holiday lines to silent-compiler & filter-coffee geek quips

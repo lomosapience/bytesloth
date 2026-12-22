@@ -372,7 +372,7 @@ def test_all_in_one_local_plugin_zip_and_standalone_vital_mappings_upload(tmp_pa
             plugin_id="tea_timer",
             emotion="steep",
             hour=15,
-            now_utc=datetime(2026, 12, 21, 14, 0, tzinfo=timezone.utc),
+            now_utc=datetime.now(timezone.utc),
         )
         assert applied["tea_calm"] == 9
         assert applied["tea_aroma"] == 7

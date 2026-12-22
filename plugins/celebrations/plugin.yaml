@@ -1,14 +1,16 @@
 id: celebrations
 name: Birthdays & Special Dates
-version: "1.2.0"
-description: Generic birthdays, anniversaries, and custom recurring dates managed from the Admin Dashboard with automatic morning party / afternoon cake transitions, 1-day countdown teasers, and winter holiday mode.
+version: "1.3.0"
+description: Generic birthdays, anniversaries, and custom recurring dates managed from the Admin Dashboard (capped at max 2h daily sprite display, with post-hour-1 cynical anti-cake/coffee modifier when sarcasm >= 90).
 enabled: true
 priority: 98
 ttl_seconds: 900
 persona_hint: >
   Festive, warm, and charming cyber-sloth celebrating personal milestones configured by
-  the user: party hats and cakes for birthdays, formal tuxedo and roses for romantic or
-  VIP occasions, and cozy Santa vibes for winter holidays and New Year.
+  the user (capped at 2 hours/day so normal daily life returns): party hats and cakes for
+  birthdays, formal tuxedo and roses for romantic or VIP occasions, and cozy Santa vibes
+  for winter holidays. After the initial hour, if sarcasm >= 90, drop the sweet talk and
+  cynically dismiss festive cake in favor of plain black filter coffee (no sugar).
 sprites:
   birthday_party: "Close-up cyber-sloth in party hat blowing a noisemaker amid confetti with party HUD on visor."
   birthday_cake: "Close-up cyber-sloth smiling brightly holding a lit birthday cake with cake HUD on visor."
@@ -30,3 +32,8 @@ settings:
     type: boolean
     default: true
     description: Shows a friendly reminder the day before a configured birthday or VIP anniversary (09:00-11:59 and 18:00-20:59).
+  - key: max_display_hours
+    label: Max Celebration Display Duration (hours)
+    type: number
+    default: 2
+    description: Maximum hours a birthday or holiday celebration sprite takes over the screen per day (capped at 2 hours max).
