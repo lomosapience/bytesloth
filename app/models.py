@@ -177,7 +177,14 @@ class AnimationConfigRequest(BaseModel):
 
 
 class ProposalStatusRequest(BaseModel):
-    status: Literal["pending", "applied", "dismissed"]
+    status: Literal["pending", "applied", "dismissed", "rolled_back"]
+    reason: str = Field(default="", max_length=200)
+
+
+class EvolutionWishCreateRequest(BaseModel):
+    """Add a 1-line owner steering wish consumed by the next Evolution cycle."""
+
+    text: str = Field(min_length=3, max_length=220)
 
 
 class PluginDateEventRequest(BaseModel):

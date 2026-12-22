@@ -18,6 +18,7 @@ from app.models import (
     AnimationConfigRequest,
     CustomMessageRequest,
     DirectChatRequest,
+    EvolutionWishCreateRequest,
     ModelFetchRequest,
     ModelMoveRequest,
     ModelProviderCreateRequest,
@@ -445,10 +446,66 @@ def create_app(
         proposal_id: str, req: ProposalStatusRequest
     ) -> dict[str, Any]:
         try:
-            updated = app.state.service.evolution.update_status(proposal_id, req.status)
+            updated = app.state.service.update_evolution_proposal_status(
+                proposal_id, req.status, reason=req.reason
+            )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        return {"proposal": updated.model_dump()}
+        return {"proposal": updated}
+
+    @app.post("/api/evolution/proposals/{proposal_id}/apply-patch")
+    async def apply_evolution_proposal_patch(proposal_id: str) -> dict[str, Any]:
+        try:
+            updated = app.state.service.apply_evolution_patch(proposal_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "proposal": updated}
+
+    @app.post("/api/evolution/proposals/{proposal_id}/rollback")
+    async def rollback_evolution_proposal_patch(proposal_id: str) -> dict[str, Any]:
+        try:
+            updated = app.state.service.rollback_evolution_patch(proposal_id)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "proposal": updated}
+
+    @app.get("/api/evolution/wishes")
+    async def list_evolution_wishes() -> dict[str, Any]:
+        return {
+            "wishes": [w.model_dump() for w in app.state.service.evolution.list_wishes()]
+        }
+
+    @app.post("/api/evolution/wishes")
+    async def create_evolution_wish(req: EvolutionWishCreateRequest) -> dict[str, Any]:
+        try:
+            wish = app.state.service.evolution.add_wish(req.text)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "wish": wish.model_dump()}
+
+    @app.delete("/api/evolution/wishes/{wish_id}")
+    async def delete_evolution_wish(wish_id: str) -> dict[str, Any]:
+        removed = app.state.service.evolution.delete_wish(wish_id)
+        if not removed:
+            raise HTTPException(status_code=404, detail=f"Unknown wish: {wish_id!r}")
+        return {"ok": True, "deleted": wish_id}
+
+    @app.get("/api/evolution/rules")
+    async def list_evolved_dialogue_rules() -> dict[str, Any]:
+        return {
+            "rules": [r.model_dump() for r in app.state.service.soul.list_evolved_rules()]
+        }
+
+    @app.delete("/api/evolution/rules/{rule_id}")
+    async def delete_evolved_dialogue_rule(rule_id: str) -> dict[str, Any]:
+        removed = app.state.service.soul.remove_evolved_rule(rule_id)
+        if not removed:
+            raise HTTPException(status_code=404, detail=f"Unknown evolved rule: {rule_id!r}")
+        return {"ok": True, "deleted": rule_id}
 
     # ---- v2.0 Priority Model Chain Manager (`./data/models_chain.json`) ----
 

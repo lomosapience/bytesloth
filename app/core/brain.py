@@ -385,10 +385,16 @@ class SlothBrain:
         soul_obj = self.soul.format_soul_context_for_prompt(
             memory_limit=budget.memory_limit,
             ambient_data=resolved.ambient_data,
+            plugin_id=active_lp.manifest.id,
+            hour=resolved.hour,
         )
         directive_parts: list[str] = []
         if extra_directive:
             directive_parts.append(extra_directive)
+        for erule in self.soul.get_matching_evolved_rules(
+            plugin_id=active_lp.manifest.id, hour=resolved.hour
+        ):
+            directive_parts.append(f"EVOLVED RULE [{erule.id}]: {erule.directive}")
         anti_cake_dir = self.soul.get_anti_cake_directive(
             plugin_id=active_lp.manifest.id,
             emotion=str(resolved.active_context.preferred_emotion or ""),
