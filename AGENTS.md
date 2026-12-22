@@ -23,13 +23,15 @@ Before slicing raw sprite sheets or creating/editing ByteSloth plugins, ALWAYS r
 
 ## Architecture Quick Reference
 - `app/core/plugin_base.py`: `BasePlugin`, `PluginContext`, `Scenario`.
-- `app/core/plugin_manager.py`: Dynamic loader from `./plugins/`, TTL caching, priority resolution, state persistence (`./data/plugins_state.json`), and hot-reload/zip installation from `./hub_registry/`.
-- `app/core/brain.py`: `google-genai` Structured Outputs (`gemini-2.5-flash-lite`) + `./data/history.json` rolling 10-caption memory + offline fallback + zero-token sleep mode (`00:30`–`07:30`).
+- `app/core/plugin_manager.py`: Dynamic loader from built-in `./plugins/`, Hub-installed `./data/plugins/`, and local-only `./data/local_plugins/`, TTL caching, priority + configurable Spotlight Cadence resolution (`SPOTLIGHT_EVERY_N_CYCLES`), state persistence (`./data/plugins_state.json`), and hot-reload/zip installation.
+- `app/core/sprite_registry.py`: Shared plugin-aware `SpriteRegistry` indexing `100x102` 4-frame sprites across `assets/sprites/core/`, `./plugins/`, `./data/plugins/`, and `./data/local_sprites/`.
+- `app/core/llm_router/` & `app/core/model_router.py`: Provider-agnostic, config-driven Pool Router (`openai_compatible`, `gemini`, `anthropic_compatible`) backed by `./config/llm_router.yaml` and live UI/YAML overrides in `./data/config/llm_router.yaml` (never store raw secrets in YAML — use `api_key_env`), with per-model RPM/TPM/RPD circuit breakers and timezone-aware quota resets (`./data/llm_router_state.json`).
+- `app/core/soul.py` & `app/core/brain.py`: Living Vitals (`restfulness`, `morale`, `fitness`, `focus`, `social`, `satiety` + `SoulEngine.register_custom_stat()` + `./data/local_plugins/vital_mappings.json`), `./data/soul/` persistent identity/memories/offline deck, streak-breaking memory recall, zero-RAM autonomous fallback, and zero-token sleep mode (`00:30`–`07:30`).
 - `app/core/renderer.py`: `250x122` 1-bit (`mode="1"`) e-ink composer with `100x102` close-up portrait panel (left), `142x102` caption bubble (right), status bar, dark-mode sleep inversion, and 4-frame expressive animations.
-- `app/display/`: `mock` (Mac/Web UI) and `waveshare_v4` (`gpiozero` + `spidev`, partial refresh + full refresh every 8 cycles).
+- `app/display/`: `mock` (Mac/Web UI) and `waveshare_v4` (`gpiozero` + `spidev`, partial refresh + full refresh every 60 ticks or state change).
 - Runtime RAM target: `<150 MB` on Raspberry Pi Zero 2 W (512 MB RAM).
 
 ## Saved Progress & Guides
-- [`docs/ROADMAP_AND_PROGRESS.md`](docs/ROADMAP_AND_PROGRESS.md): Full snapshot of completed features, all 10 built-in plugins, and planned next iterations (Admin Dashboard Security, Pi Zero 2 W bring-up, Mac-to-Pi `agy` evolution sync).
-- [`docs/PI_DEPLOYMENT_GUIDE.md`](docs/PI_DEPLOYMENT_GUIDE.md): Step-by-step Raspberry Pi Zero 2 W (64-bit OS Lite) + Waveshare 2.13" V4 + SSH Docker push setup guide.
+- [`docs/ROADMAP_AND_PROGRESS.md`](docs/ROADMAP_AND_PROGRESS.md): Full snapshot of `v2.1` completed features, all 10 built-in + 16 remote registry plugins, and planned next iterations (Security Hardening, agent-agnostic Evolution Sync, Prebuilt ARM64 CI, `lan_radar` presence, Pi RAM Optimization).
+- [`docs/PI_DEPLOYMENT_GUIDE.md`](docs/PI_DEPLOYMENT_GUIDE.md): Step-by-step Raspberry Pi Zero 2 W (64-bit OS Lite) + Waveshare 2.13" V4 + on-Pi Git & SSH Docker push setup guide.
 

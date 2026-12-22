@@ -53,7 +53,27 @@ sudo apt update && sudo apt install -y zram-tools
 
 ---
 
-## 4. Push Image & Sync Runtime Files from macOS (Direct SSH — No Registry Needed)
+## 4. Deploy & Update on Raspberry Pi
+
+### Option A — Standard On-Pi Git Workflow (Recommended for Core Updates)
+Clone on the Pi, configure `.env`, and build directly with `docker-compose.pi.yml`:
+
+```bash
+git clone https://github.com/lomosapience/bytesloth.git ~/bytesloth
+cd ~/bytesloth
+cp .env.example .env
+docker compose -f docker-compose.pi.yml up -d --build
+```
+
+Future core updates stay conflict-free with:
+
+```bash
+cd ~/bytesloth && git pull && docker compose -f docker-compose.pi.yml up -d --build
+```
+
+> **Git-clean local state:** Runtime state, Soul vitals/memories (`./data/soul/`), Hub-installed plugins (`./data/plugins/`), local-only `.zip` plugins & sprites (`./data/local_plugins/`, `./data/local_sprites/`), and live LLM router overrides (`./data/config/llm_router.yaml`) all live inside git-ignored `./data/`, so `git pull` never conflicts with local customizations.
+
+### Option B — Push Image & Runtime Files from macOS (Direct SSH — No Registry Needed)
 
 From `/Users/lomosapience/Projects/sloth` on your Mac (replace `<pi-user>@<pi-ip>`):
 
@@ -64,7 +84,7 @@ docker build --platform linux/arm64 --build-arg INSTALL_PI_DEPS=true -t byteslot
 # 2. Create target folder on the Pi and sync runtime files, .env, plugins, hub, and persisted data
 ssh <pi-user>@<pi-ip> "mkdir -p ~/bytesloth"
 rsync -avz --exclude '__pycache__' --exclude '*.pyc' \
-  docker-compose.pi.yml .env plugins hub_registry data \
+  docker-compose.pi.yml .env config plugins hub_registry data \
   <pi-user>@<pi-ip>:~/bytesloth/
 
 # 3. Stream the arm64 image directly to the Pi over SSH
@@ -98,7 +118,7 @@ docker logs -f bytesloth
    curl -s http://localhost:8080/health
    docker stats --no-stream bytesloth
    ```
-   Confirm `"backend": "waveshare_v4"`, `"plugins_loaded": 10`, and memory around `45–65 MB`.
+   Confirm `"backend": "waveshare_v4"`, `"plugins_loaded": >= 10` (built-ins plus any installed Hub or local plugins), and memory comfortably under `150 MB`.
 3. **Hardware Vitals Check (`system_vitals`):**
    - Confirm `cpu_temp_c`, `mem_pct`, `cpu_pct`, `disk_pct`, and `online` appear live in `/api/state` and the Admin Dashboard (`http://<pi-ip>:8080`).
 4. **Reboot Persistence:**
