@@ -521,7 +521,7 @@
       <div class="card">
         <div class="card-header">
           <div>
-            <h2>Daily Evolution Telemetry <span class="muted">(1 multimodal AI review/day &middot; stitched 2&times;2 screenshot)</span></h2>
+            <h2>Daily Evolution Telemetry <span class="muted">(4 time-quadrant snapshots: morning/afternoon/evening/night &middot; 2&times;2 sheet)</span></h2>
           </div>
           <button class="btn btn-primary" id="btn-generate-proposal">Generate Proposal Now</button>
         </div>
@@ -532,13 +532,40 @@
             alt="Today's stitched 2x2 e-ink screen snapshots"
             style="display:none"
           />
-          <p class="muted" id="evolution-snapshot-empty">Snapshots accumulate automatically across today's distinct moods (up to 4/day).</p>
+          <p class="muted" id="evolution-snapshot-empty">Snapshots accumulate across today's time quadrants (morning/afternoon/evening/night, up to 4/day).</p>
         </div>
       </div>
 
       <div class="card">
         <div class="card-header">
-          <h2>AI Change Proposals <span class="muted">(ready to paste into any AI coding agent &middot; saved in ./data/proposals/)</span></h2>
+          <div>
+            <h2>Steer Next Evolution &amp; Active Evolved Rules <span class="muted">(consumed on next Evolution cycle &middot; <code>./data/soul/evolved_rules.json</code>)</span></h2>
+          </div>
+        </div>
+        <form id="evolution-wish-form" class="evolution-wish-form-row">
+          <input
+            type="text"
+            id="evolution-wish-input"
+            maxlength="220"
+            placeholder="Steer next evolution (e.g. more late-night cinema vibes, calmer evenings)..."
+            required
+          />
+          <button type="submit" class="btn btn-primary btn-sm" id="btn-add-evolution-wish">Add Wish</button>
+        </form>
+        <div id="evolution-wishes-list" class="plugin-cards" style="margin-top:10px;">
+          <p class="muted">No steering wishes queued yet.</p>
+        </div>
+
+        <div class="router-section-divider"></div>
+        <h3 style="margin-bottom:8px;">Active Evolved Dialogue Rules <span class="muted">(<code>./data/soul/evolved_rules.json</code>)</span></h3>
+        <div id="evolution-rules-list" class="plugin-cards">
+          <p class="muted">No micro-evolved dialogue rules active yet.</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>AI Change Proposals <span class="muted">(Tier-1 manual 1-click Apply/Rollback or Tier-2 copyable agent prompts &middot; ./data/proposals/)</span></h2>
         </div>
         <div id="proposals-list" class="plugin-cards">
           <p class="muted">No proposals generated yet. Click "Generate Proposal Now" to analyze today's logs and screenshots.</p>

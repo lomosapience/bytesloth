@@ -98,6 +98,11 @@
   const evolutionMetrics = document.getElementById("evolution-metrics");
   const evolutionSheetImg = document.getElementById("evolution-snapshot-sheet");
   const evolutionSheetEmpty = document.getElementById("evolution-snapshot-empty");
+  const evolutionWishForm = document.getElementById("evolution-wish-form");
+  const evolutionWishInput = document.getElementById("evolution-wish-input");
+  const btnAddEvolutionWish = document.getElementById("btn-add-evolution-wish");
+  const evolutionWishesList = document.getElementById("evolution-wishes-list");
+  const evolutionRulesList = document.getElementById("evolution-rules-list");
   const proposalsList = document.getElementById("proposals-list");
   const btnGenerateProposal = document.getElementById("btn-generate-proposal");
 
@@ -143,6 +148,7 @@
   let poolDraftModels = [];
   let lastPluginsSignature = "";
   let lastModelsSignature = "";
+  let lastEvolutionSignature = "";
   let activeTabName = "screen";
   const lastDynamicViewSignatures = {};
   const panelGuideToggledByUser = {};
@@ -2231,12 +2237,161 @@
       .join("");
   }
 
-  function renderEvolution(evo) {
+  function renderAutoPatchPreview(patch) {
+    if (!patch || typeof patch !== "object") return "";
+    const items = [];
+    (patch.custom_stats || []).forEach((cs) => {
+      items.push(
+        `<li><strong>New Custom Stat:</strong> <code>${escapeHtml(cs.key)}</code> (${escapeHtml(cs.label)} &middot; ${escapeHtml(cs.kind)}, default ${escapeHtml(cs.default)})</li>`
+      );
+    });
+    Object.entries(patch.vital_mappings || {}).forEach(([pid, emMap]) => {
+      const emSummary = Object.entries(emMap || {})
+        .map(([em, deltas]) => {
+          const dStr = Object.entries(deltas || {})
+            .map(([k, v]) => `${k} ${v >= 0 ? "+" : ""}${v}`)
+            .join(", ");
+          return `${em}: ${dStr}`;
+        })
+        .join("; ");
+      items.push(`<li><strong>Vital Mapping (<code>${escapeHtml(pid)}</code>):</strong> ${escapeHtml(emSummary)}</li>`);
+    });
+    (patch.dialogue_rules || []).forEach((dr) => {
+      const conds = [
+        dr.plugin_id ? `plugin=${dr.plugin_id}` : "",
+        dr.time_block ? `time=${dr.time_block}` : "",
+        dr.min_sarcasm != null ? `sarcasm>=${dr.min_sarcasm}` : "",
+        dr.max_restfulness != null ? `restfulness<=${dr.max_restfulness}` : "",
+        dr.min_stress != null ? `stress>=${dr.min_stress}` : "",
+      ]
+        .filter(Boolean)
+        .join(", ");
+      items.push(
+        `<li><strong>Dialogue Rule <code>${escapeHtml(dr.id)}</code>${conds ? ` (${escapeHtml(conds)})` : ""}:</strong> ${escapeHtml(dr.directive)}</li>`
+      );
+    });
+    (patch.offline_quips || []).forEach((oq) => {
+      items.push(
+        `<li><strong>Offline Quips (<code>${escapeHtml(oq.bucket)}</code>):</strong> +${escapeHtml((oq.quips || []).length)} caption(s)</li>`
+      );
+    });
+    (patch.settings_tweaks || []).forEach((tw) => {
+      const targetLabel =
+        tw.target === "spotlight_every_n_cycles"
+          ? "spotlight_every_n_cycles"
+          : `${tw.plugin_id}.${tw.key}`;
+      items.push(
+        `<li><strong>Setting Tweak (<code>${escapeHtml(targetLabel)}</code>):</strong> &rarr; <code>${escapeHtml(String(tw.value))}</code></li>`
+      );
+    });
+    if (!items.length) return "";
+    const summaryLine = patch.summary
+      ? `<p class="plugin-desc" style="margin:0;"><strong>Tier-1 Patch Preview:</strong> ${escapeHtml(patch.summary)}</p>`
+      : '<p class="plugin-desc" style="margin:0;"><strong>Tier-1 Patch Preview:</strong></p>';
+    return `<div class="patch-preview-box">${summaryLine}<ul class="patch-preview-list">${items.join("")}</ul></div>`;
+  }
+
+  function renderEvolutionWishes(wishes) {
+    if (!evolutionWishesList) return;
+    if (!wishes || !wishes.length) {
+      evolutionWishesList.innerHTML = '<p class="muted">No steering wishes queued yet.</p>';
+      return;
+    }
+    evolutionWishesList.innerHTML = wishes
+      .map((w) => {
+        const badge =
+          w.status === "consumed"
+            ? `<span class="tag">CONSUMED${w.consumed_by_proposal_id ? ` (${escapeHtml(w.consumed_by_proposal_id)})` : ""}</span>`
+            : '<span class="tag tag-active">ACTIVE</span>';
+        return `
+          <div class="wish-item-row">
+            <div>
+              ${badge}
+              <span style="margin-left:6px;">${escapeHtml(w.text)}</span>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm btn-delete-wish" data-id="${escapeHtml(w.id)}">Remove</button>
+          </div>
+        `;
+      })
+      .join("");
+
+    evolutionWishesList.querySelectorAll(".btn-delete-wish").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const wid = btn.dataset.id;
+        runAction(
+          () => apiJson(`/api/evolution/wishes/${encodeURIComponent(wid)}`, { method: "DELETE" }),
+          "Removed steering wish",
+          { button: btn, busyLabel: "Removing..." }
+        );
+      });
+    });
+  }
+
+  function renderEvolutionRules(rules) {
+    if (!evolutionRulesList) return;
+    if (!rules || !rules.length) {
+      evolutionRulesList.innerHTML = '<p class="muted">No micro-evolved dialogue rules active yet.</p>';
+      return;
+    }
+    evolutionRulesList.innerHTML = rules
+      .map((r) => {
+        const condTags = [
+          r.plugin_id ? `plugin:${r.plugin_id}` : "",
+          r.time_block ? `time:${r.time_block}` : "",
+          r.min_sarcasm != null ? `sarcasm>=${r.min_sarcasm}` : "",
+          r.max_restfulness != null ? `restfulness<=${r.max_restfulness}` : "",
+          r.min_stress != null ? `stress>=${r.min_stress}` : "",
+        ]
+          .filter(Boolean)
+          .map((t) => `<span class="tag">${escapeHtml(t)}</span>`)
+          .join("");
+        const quipCount = (r.offline_quips || []).length;
+        return `
+          <article class="plugin-card">
+            <div class="plugin-card-top">
+              <div>
+                <div class="plugin-title-row">
+                  <h3><code>${escapeHtml(r.id)}</code></h3>
+                  ${condTags || '<span class="tag">always</span>'}
+                  ${quipCount ? `<span class="tag tag-frame">+${escapeHtml(quipCount)} offline quip(s)</span>` : ""}
+                </div>
+                <p class="plugin-desc">${escapeHtml(r.directive)}</p>
+              </div>
+              <div class="plugin-actions">
+                <button type="button" class="btn btn-danger btn-sm btn-delete-evolved-rule" data-id="${escapeHtml(r.id)}">Delete</button>
+              </div>
+            </div>
+          </article>
+        `;
+      })
+      .join("");
+
+    evolutionRulesList.querySelectorAll(".btn-delete-evolved-rule").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const rid = btn.dataset.id;
+        runAction(
+          () => apiJson(`/api/evolution/rules/${encodeURIComponent(rid)}`, { method: "DELETE" }),
+          `Removed evolved rule '${rid}'`,
+          { button: btn, busyLabel: "Removing..." }
+        );
+      });
+    });
+  }
+
+  function renderEvolution(evo, { forceDomRefresh = false } = {}) {
     if (!evo) return;
+    const evoSig = JSON.stringify(evo);
+    if (!forceDomRefresh && evoSig === lastEvolutionSignature) {
+      return;
+    }
+    const prevSig = lastEvolutionSignature;
+    lastEvolutionSignature = evoSig;
+
     const m = evo.today_metrics || {};
+    const b7 = m.baseline_7d || {};
     const proposals = evo.proposals || [];
     const pendingCount = proposals.filter((p) => p.status === "pending").length;
-    proposalCountBadge.textContent = String(pendingCount);
+    if (proposalCountBadge) proposalCountBadge.textContent = String(pendingCount);
 
     const topPlugins = Object.entries(m.top_plugins || {})
       .map(([k, v]) => `${k}(${v})`)
@@ -2246,24 +2401,46 @@
       ? `${topTrans.from} -> ${topTrans.to} (${topTrans.count}x)`
       : "Gathering...";
 
-    evolutionMetrics.innerHTML = `
-      <span><strong>Schedule:</strong> Daily at ${String(evo.scheduled_hour ?? 23).padStart(2, "0")}:00</span>
-      <span><strong>Transitions:</strong> ${escapeHtml(m.total_transitions ?? 0)}</span>
-      <span><strong>Boredom:</strong> ${escapeHtml(m.boredom_score ?? 0)}/100</span>
-      <span><strong>Max Streak:</strong> ${escapeHtml(m.longest_same_emotion_streak ?? 0)}x</span>
-      <span><strong>Memories Fed:</strong> ${escapeHtml(evo.memories_fed ?? 0)}</span>
-      <span><strong>Snapshots:</strong> ${escapeHtml(evo.snapshots_today ?? 0)} / ${escapeHtml(evo.max_snapshots_per_day ?? 4)}</span>
-      <span><strong>Top Loop:</strong> ${escapeHtml(topTransStr)}</span>
-      <span><strong>Top Plugins:</strong> ${escapeHtml(topPlugins)}</span>
-    `;
+    let baselineHtml = "";
+    if (b7.days_covered > 0) {
+      const bDelta = Number(b7.boredom_vs_baseline || 0);
+      const bDeltaStr = `${bDelta >= 0 ? "+" : ""}${bDelta.toFixed(1)}`;
+      baselineHtml = `<span><strong>7d Baseline:</strong> ${escapeHtml(b7.avg_boredom_score ?? 0)}/100 (${escapeHtml(bDeltaStr)} vs avg, ${escapeHtml(b7.days_covered)}d)</span>`;
+    }
 
-    if ((evo.snapshots_today ?? 0) > 0) {
-      evolutionSheetImg.src = `/api/evolution/snapshot-sheet.png?t=${Date.now()}`;
-      evolutionSheetImg.style.display = "block";
-      evolutionSheetEmpty.style.display = "none";
-    } else {
-      evolutionSheetImg.style.display = "none";
-      evolutionSheetEmpty.style.display = "block";
+    if (evolutionMetrics) {
+      evolutionMetrics.innerHTML = `
+        <span><strong>Schedule:</strong> Daily at ${String(evo.scheduled_hour ?? 23).padStart(2, "0")}:00</span>
+        <span><strong>Transitions:</strong> ${escapeHtml(m.total_transitions ?? 0)}</span>
+        <span><strong>Boredom:</strong> ${escapeHtml(m.boredom_score ?? 0)}/100</span>
+        ${baselineHtml}
+        <span><strong>Max Streak:</strong> ${escapeHtml(m.longest_same_emotion_streak ?? 0)}x</span>
+        <span><strong>Memories Fed:</strong> ${escapeHtml(evo.memories_fed ?? 0)}</span>
+        <span><strong>Snapshots:</strong> ${escapeHtml(evo.snapshots_today ?? 0)} / ${escapeHtml(evo.max_snapshots_per_day ?? 4)}</span>
+        <span><strong>Top Loop:</strong> ${escapeHtml(topTransStr)}</span>
+        <span><strong>Top Plugins:</strong> ${escapeHtml(topPlugins)}</span>
+      `;
+    }
+
+    if (evolutionSheetImg && evolutionSheetEmpty) {
+      if ((evo.snapshots_today ?? 0) > 0) {
+        if (forceDomRefresh || !prevSig || !evolutionSheetImg.src) {
+          evolutionSheetImg.src = `/api/evolution/snapshot-sheet.png?t=${Date.now()}`;
+        }
+        evolutionSheetImg.style.display = "block";
+        evolutionSheetEmpty.style.display = "none";
+      } else {
+        evolutionSheetImg.style.display = "none";
+        evolutionSheetEmpty.style.display = "block";
+      }
+    }
+
+    renderEvolutionWishes(evo.wishes || []);
+    renderEvolutionRules(evo.evolved_rules || []);
+
+    if (!proposalsList) return;
+    if (!forceDomRefresh && isEditingInside(proposalsList)) {
+      return;
     }
 
     if (!proposals.length) {
@@ -2272,7 +2449,7 @@
       return;
     }
 
-    // Show pending proposals first (expanded), then applied/dismissed proposals collapsed by default
+    // Show pending proposals first (expanded), then applied/dismissed/rolled_back collapsed by default
     const sortedProposals = [...proposals].sort((a, b) => {
       const aPending = a.status === "pending" ? 0 : 1;
       const bPending = b.status === "pending" ? 0 : 1;
@@ -2284,39 +2461,86 @@
         const obsHtml = (p.observations || [])
           .map((o) => `<li>${escapeHtml(o)}</li>`)
           .join("");
-        const isResolved = p.status === "applied" || p.status === "dismissed";
+        const isResolved = ["applied", "dismissed", "rolled_back"].includes(p.status);
         const statusTag =
           p.status === "applied"
             ? '<span class="tag tag-active">APPLIED</span>'
-            : p.status === "dismissed"
-            ? '<span class="tag">DISMISSED</span>'
-            : '<span class="tag tag-frame">PENDING</span>';
+            : p.status === "rolled_back"
+              ? '<span class="tag tag-warn">ROLLED BACK</span>'
+              : p.status === "dismissed"
+                ? '<span class="tag">DISMISSED</span>'
+                : '<span class="tag tag-frame">PENDING</span>';
+        const tierTag =
+          p.tier === "micro"
+            ? '<span class="tag tag-micro">TIER 1 &middot; MICRO</span>'
+            : '<span class="tag">TIER 2 &middot; CODE</span>';
         const scopeTag =
           p.target_scope === "local"
             ? '<span class="tag tag-warn">LOCAL</span>'
             : '<span class="tag">REGISTRY</span>';
+
+        let impactBadgeHtml = "";
+        if (p.impact_report && typeof p.impact_report === "object") {
+          const ir = p.impact_report;
+          const v = String(ir.verdict || "neutral").toLowerCase();
+          const vCls = v === "improved" ? "impact-improved" : v === "regressed" ? "impact-regressed" : "";
+          const bd = Number(ir.boredom_delta || 0);
+          const dd = Number(ir.diversity_delta || 0);
+          const bdStr = `${bd >= 0 ? "+" : ""}${bd}`;
+          const ddStr = `${dd >= 0 ? "+" : ""}${dd.toFixed(2)}`;
+          impactBadgeHtml = `<span class="tag ${vCls}" title="Evaluated ${escapeHtml(ir.window_hours)}h post-apply (${escapeHtml(ir.post_entries)} cycles)">IMPACT: ${escapeHtml(v.toUpperCase())} (boredom ${escapeHtml(bdStr)}, div ${escapeHtml(ddStr)})</span>`;
+        }
+
         const inspiredList = p.inspired_by || [];
         const inspiredHtml = inspiredList.length
           ? `<div class="proposal-inspired"><span class="muted">Inspired by:</span> ${inspiredList
               .map((s) => `<span class="tag">${escapeHtml(s)}</span>`)
               .join("")}</div>`
           : "";
+        const patchHtml = p.tier === "micro" && p.auto_patch ? renderAutoPatchPreview(p.auto_patch) : "";
+        const reasonLine = p.dismissed_reason
+          ? `<div class="date-event-reason">Reason: ${escapeHtml(p.dismissed_reason)}</div>`
+          : "";
+
+        const canApplyPatch = p.tier === "micro" && p.auto_patch && !p.patch_applied && p.status === "pending";
+        const canRollback = Boolean(p.rollback_available);
+        const canMarkApplied = p.status !== "applied" && !(p.tier === "micro" && p.auto_patch);
+        const canDismiss = p.status !== "dismissed" && p.status !== "rolled_back";
 
         const actionsHtml = `
           <div class="plugin-actions">
-            <button class="btn btn-primary btn-sm btn-copy-prompt" data-id="${escapeHtml(p.id)}">Copy Prompt</button>
             ${
-              p.status !== "applied"
-                ? `<button class="btn btn-secondary btn-sm btn-mark-prop" data-id="${escapeHtml(p.id)}" data-status="applied">Mark Applied</button>`
+              canApplyPatch
+                ? `<button type="button" class="btn btn-primary btn-sm btn-apply-patch" data-id="${escapeHtml(p.id)}">Apply on Pi</button>`
                 : ""
             }
             ${
-              p.status !== "dismissed"
-                ? `<button class="btn btn-ghost btn-sm btn-mark-prop" data-id="${escapeHtml(p.id)}" data-status="dismissed">Dismiss</button>`
+              canRollback
+                ? `<button type="button" class="btn btn-danger btn-sm btn-rollback-patch" data-id="${escapeHtml(p.id)}">Rollback Patch</button>`
+                : ""
+            }
+            <button type="button" class="btn btn-secondary btn-sm btn-copy-prompt" data-id="${escapeHtml(p.id)}">Copy Prompt</button>
+            ${
+              canMarkApplied
+                ? `<button type="button" class="btn btn-secondary btn-sm btn-mark-prop" data-id="${escapeHtml(p.id)}" data-status="applied">Mark Applied</button>`
+                : ""
+            }
+            ${
+              canDismiss
+                ? `<button type="button" class="btn btn-ghost btn-sm btn-open-dismiss" data-id="${escapeHtml(p.id)}">Dismiss</button>`
                 : ""
             }
           </div>
         `;
+        const dismissBoxHtml = canDismiss
+          ? `
+            <div class="dismiss-reason-row" id="dismiss-box-${escapeHtml(p.id)}" style="display:none;">
+              <input type="text" id="dismiss-reason-${escapeHtml(p.id)}" maxlength="200" placeholder="Optional reason (feeds into next Evolution)..." />
+              <button type="button" class="btn btn-danger btn-sm btn-confirm-dismiss" data-id="${escapeHtml(p.id)}">Confirm Dismiss</button>
+              <button type="button" class="btn btn-ghost btn-sm btn-cancel-dismiss" data-id="${escapeHtml(p.id)}">Cancel</button>
+            </div>
+          `
+          : "";
 
         if (isResolved) {
           const isOpen = openResolvedProposals.has(p.id);
@@ -2326,9 +2550,11 @@
                 <summary class="proposal-summary-row">
                   <div class="plugin-title-row">
                     <h3>${escapeHtml(p.title)}</h3>
+                    ${tierTag}
                     <span class="tag">${escapeHtml(p.category)}</span>
                     ${scopeTag}
                     ${statusTag}
+                    ${impactBadgeHtml}
                     <span class="tag">${escapeHtml(p.date_key || "")}</span>
                   </div>
                 </summary>
@@ -2337,7 +2563,10 @@
                     <p class="plugin-desc">${escapeHtml(p.expected_impact)}</p>
                     ${actionsHtml}
                   </div>
+                  ${dismissBoxHtml}
+                  ${reasonLine}
                   ${inspiredHtml}
+                  ${patchHtml}
                   <ul class="proposal-obs">${obsHtml}</ul>
                   <pre class="proposal-prompt" id="prompt-${escapeHtml(p.id)}">${escapeHtml(p.agy_prompt)}</pre>
                   <span class="setting-help">Saved prompt file: ${escapeHtml(p.prompt_file || "")}</span>
@@ -2353,16 +2582,21 @@
               <div>
                 <div class="plugin-title-row">
                   <h3>${escapeHtml(p.title)}</h3>
+                  ${tierTag}
                   <span class="tag">${escapeHtml(p.category)}</span>
                   ${scopeTag}
                   ${statusTag}
+                  ${impactBadgeHtml}
                   <span class="tag">${escapeHtml(p.model || "local")}</span>
                 </div>
                 <p class="plugin-desc">${escapeHtml(p.expected_impact)}</p>
               </div>
               ${actionsHtml}
             </div>
+            ${dismissBoxHtml}
+            ${reasonLine}
             ${inspiredHtml}
+            ${patchHtml}
             <ul class="proposal-obs">${obsHtml}</ul>
             <pre class="proposal-prompt" id="prompt-${escapeHtml(p.id)}">${escapeHtml(p.agy_prompt)}</pre>
             <span class="setting-help">Saved prompt file: ${escapeHtml(p.prompt_file || "")}</span>
@@ -2377,6 +2611,28 @@
         if (!pid) return;
         if (det.open) openResolvedProposals.add(pid);
         else openResolvedProposals.delete(pid);
+      });
+    });
+
+    proposalsList.querySelectorAll(".btn-apply-patch").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.id;
+        runAction(
+          () => apiJson(`/api/evolution/proposals/${encodeURIComponent(id)}/apply-patch`, { method: "POST" }),
+          "Applied Tier-1 micro-evolution live!",
+          { button: btn, busyLabel: "Applying..." }
+        );
+      });
+    });
+
+    proposalsList.querySelectorAll(".btn-rollback-patch").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.id;
+        runAction(
+          () => apiJson(`/api/evolution/proposals/${encodeURIComponent(id)}/rollback`, { method: "POST" }),
+          "Rolled back Tier-1 patch cleanly",
+          { button: btn, busyLabel: "Rolling back..." }
+        );
       });
     });
 
@@ -2406,6 +2662,45 @@
             }),
           `Proposal marked ${status}`,
           { button: btn, busyLabel: "Updating..." }
+        );
+      });
+    });
+
+    proposalsList.querySelectorAll(".btn-open-dismiss").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.id;
+        const box = document.getElementById(`dismiss-box-${id}`);
+        if (!box) return;
+        const show = box.style.display === "none";
+        box.style.display = show ? "flex" : "none";
+        if (show) {
+          const inp = document.getElementById(`dismiss-reason-${id}`);
+          inp?.focus();
+        }
+      });
+    });
+
+    proposalsList.querySelectorAll(".btn-cancel-dismiss").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.id;
+        const box = document.getElementById(`dismiss-box-${id}`);
+        if (box) box.style.display = "none";
+      });
+    });
+
+    proposalsList.querySelectorAll(".btn-confirm-dismiss").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.id;
+        const reasonEl = document.getElementById(`dismiss-reason-${id}`);
+        const reason = reasonEl ? reasonEl.value.trim() : "";
+        runAction(
+          () =>
+            apiJson(`/api/evolution/proposals/${encodeURIComponent(id)}`, {
+              method: "PATCH",
+              body: JSON.stringify({ status: "dismissed", reason }),
+            }),
+          "Proposal dismissed",
+          { button: btn, busyLabel: "Dismissing..." }
         );
       });
     });
@@ -2924,7 +3219,7 @@
       renderState(state, { forceDomRefresh });
       renderHistory(hist.items || []);
       renderHubCatalog(hub.packages || []);
-      renderEvolution(evo);
+      renderEvolution(evo, { forceDomRefresh });
       renderRemoteRegistry(reg);
       await syncDynamicPluginPanels(state.plugins || [], { forceDomRefresh });
     } catch (err) {
@@ -3078,13 +3373,34 @@
     }
   }
 
-  btnGenerateProposal.addEventListener("click", () => {
-    runAction(
-      () => apiJson("/api/evolution/propose", { method: "POST" }),
-      "Generated new daily evolution proposal!",
-      { button: btnGenerateProposal, busyLabel: "Generating..." }
-    );
-  });
+  if (evolutionWishForm && evolutionWishInput) {
+    evolutionWishForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const text = evolutionWishInput.value.trim();
+      if (!text) return;
+      runAction(
+        async () => {
+          await apiJson("/api/evolution/wishes", {
+            method: "POST",
+            body: JSON.stringify({ text }),
+          });
+          evolutionWishInput.value = "";
+        },
+        "Added steering wish for next Evolution cycle!",
+        { button: btnAddEvolutionWish, busyLabel: "Adding..." }
+      );
+    });
+  }
+
+  if (btnGenerateProposal) {
+    btnGenerateProposal.addEventListener("click", () => {
+      runAction(
+        () => apiJson("/api/evolution/propose", { method: "POST" }),
+        "Generated new daily evolution proposal!",
+        { button: btnGenerateProposal, busyLabel: "Generating..." }
+      );
+    });
+  }
 
   btnToggleMotion.addEventListener("click", () => {
     const targetState = !motionEnabled;
