@@ -530,6 +530,22 @@
 
       <div class="card">
         <div class="card-header">
+          <div>
+            <h2>Memory Pyramid <span class="muted">(Year &rarr; Month &rarr; Week &rarr; Day &rarr; Hour &middot; ./data/soul/timeline.db)</span></h2>
+          </div>
+          <div class="btn-row">
+            <span class="tag" id="timeline-pyramid-stats">0h &middot; 0d &middot; 0w</span>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-timeline-collapse-all" style="display:none;">Collapse All</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-timeline-refresh">Refresh</button>
+          </div>
+        </div>
+        <div id="timeline-pyramid-tree" class="timeline-tree">
+          <p class="muted">Loading memory hierarchy...</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
           <h2>Episodic Thought Imprints &amp; Offline Deck <span class="muted">(<a href="/api/soul/episodic-log" target="_blank" style="color:#79c0ff">/api/soul/episodic-log</a>)</span></h2>
           <span class="tag" id="offline-deck-tag">Offline Deck: --</span>
         </div>
