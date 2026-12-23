@@ -146,11 +146,12 @@
   const pluginSelect = document.getElementById("plugin-select");
   const emotionSelect = document.getElementById("emotion-select");
   const spriteDesc = document.getElementById("sprite-description");
-  const installedPluginsList = document.getElementById("installed-plugins-list");
-  const hubRegistryList = document.getElementById("hub-registry-list");
+  const pluginHubOverview = document.getElementById("plugin-hub-overview");
+  const pluginHubGrid = document.getElementById("plugin-hub-grid");
+  const pluginDetailView = document.getElementById("plugin-detail-view");
+  const hubFilterBar = document.getElementById("hub-filter-bar");
   const hubZipUpload = document.getElementById("hub-zip-upload");
   const hubZipUploadLabel = document.getElementById("hub-zip-upload-label");
-  const remoteRegistryList = document.getElementById("remote-registry-list");
   const registryMetaStrip = document.getElementById("registry-meta-strip");
   const registryStatusTag = document.getElementById("registry-status-tag");
   const btnUpdateAllPlugins = document.getElementById("btn-update-all-plugins");
@@ -163,7 +164,6 @@
   const btnPreview = document.getElementById("btn-preview-sprite");
   const btnRefresh = document.getElementById("btn-refresh");
   const btnReloadHistory = document.getElementById("btn-reload-history");
-  const btnReloadPlugins = document.getElementById("btn-reload-plugins");
   const spotlightCadenceSelect = document.getElementById("spotlight-cadence-select");
   const rotationSlotTag = document.getElementById("rotation-slot-tag");
   const btnToggleMotion = document.getElementById("btn-toggle-motion");
@@ -181,9 +181,13 @@
   const toastEl = document.getElementById("toast");
 
   let pluginsCache = [];
+  let hubPackagesCache = [];
+  let remoteRegistryCache = null;
+  let hubFilter = "all";
+  let selectedPluginId = null;
   let poolRouterCache = null;
   let poolDraftModels = [];
-  let lastPluginsSignature = "";
+  let lastHubSignature = "";
   let lastModelsSignature = "";
   let lastEvolutionSignature = "";
   let activeTabName = "screen";
@@ -472,6 +476,10 @@
       proposalsList?.querySelectorAll("details.proposal-collapsed").forEach((det) => {
         det.open = false;
       });
+    }
+    if (tabName === "hub" && prevTab === "hub" && selectedPluginId) {
+      selectedPluginId = null;
+      renderPluginHub({ forceDomRefresh: true });
     }
     if (tabName === "soul" && !timelineLoaded) {
       loadTimelineTree();
@@ -775,14 +783,6 @@
         rotationSlotTag.textContent = n <= 1 ? "Always" : `Slot ${rot.next_slot || 1}/${n}`;
       }
     }
-    const pluginsSig = JSON.stringify(pluginsCache);
-    const shouldRenderPlugins =
-      forceDomRefresh ||
-      (!isEditingInside(installedPluginsList) && pluginsSig !== lastPluginsSignature);
-    if (shouldRenderPlugins) {
-      lastPluginsSignature = pluginsSig;
-      renderInstalledPlugins(pluginsCache);
-    }
   }
 
   // ---- Plugin Hub Rendering ----
@@ -917,373 +917,153 @@
     `;
   }
 
-  function renderInstalledPlugins(plugins) {
-    if (!plugins.length) {
-      installedPluginsList.innerHTML = '<p class="muted">No plugins installed in ./plugins/.</p>';
-      return;
-    }
+  async function submitDateEventWidget(widget) {
+    if (!widget) return false;
+    const dateInput = widget.querySelector(".de-date-input");
+    const timeInput = widget.querySelector(".de-time-input");
+    const descInput = widget.querySelector(".de-desc-input");
+    const msgEl = widget.querySelector(".de-inline-msg");
+    const addBtn = widget.querySelector(".btn-add-date-event");
 
-    installedPluginsList.innerHTML = plugins
-      .map((p) => {
-        const cardClasses = [
-          "plugin-card",
-          p.is_active ? "active-plugin" : "",
-          !p.enabled ? "disabled-plugin" : "",
-        ]
-          .filter(Boolean)
-          .join(" ");
+    const dateVal = dateInput?.value?.trim() || "";
+    const timeVal = timeInput ? timeInput.value.trim() : null;
+    const descVal = descInput?.value?.trim() || "";
+    const pid = widget.dataset.pluginId;
+    const settingKey = widget.dataset.settingKey || "events";
+    const isCalendar = widget.dataset.widgetType === "calendar_events";
 
-        const activeTag = p.is_active ? '<span class="tag tag-active">ACTIVE</span>' : "";
-        const errTag = p.last_error
-          ? `<span class="tag" title="${escapeHtml(p.last_error)}">ERROR</span>`
-          : "";
-        const spriteCount = Object.keys(p.sprites || {}).length;
-
-        const settingsSchema = p.settings_schema || [];
-        const hasDateEvents = settingsSchema.some(
-          (f) => f.type === "date_events" || f.type === "calendar_events"
-        );
-        const isOpen = openSettingsPlugins.has(p.id) || hasDateEvents;
-        const settingsHtml = settingsSchema.length
-          ? `
-            <details class="plugin-settings-box" data-plugin-id="${escapeHtml(p.id)}" ${isOpen ? "open" : ""}>
-              <summary>Configure Plugin (${settingsSchema.length})</summary>
-              <form class="plugin-settings-form" data-plugin-id="${escapeHtml(p.id)}">
-                <div class="settings-grid">
-                  ${settingsSchema
-                    .map((f) => renderSettingInput(p.id, f, p.settings?.[f.key] ?? f.default))
-                    .join("")}
-                </div>
-                <button type="submit" class="btn btn-primary btn-sm">Save Settings</button>
-              </form>
-            </details>
-          `
-          : "";
-
-        const guideHtml = p.setup_guide
-          ? `
-            <details class="plugin-settings-box plugin-guide-box" data-plugin-id="${escapeHtml(p.id)}" ${openGuidePlugins.has(p.id) ? "open" : ""}>
-              <summary>Quick Setup Guide</summary>
-              <div class="plugin-guide-md">${renderMarkdownSafe(p.setup_guide)}</div>
-            </details>
-          `
-          : "";
-
-        const openPanelBtn = p.ui_panel
-          ? `<button type="button" class="btn btn-primary btn-sm btn-open-plugin-panel" data-plugin-id="${escapeHtml(p.id)}">Open ${escapeHtml(p.ui_panel.tab_label || p.name)} &rarr;</button>`
-          : "";
-
-        return `
-          <article class="${cardClasses}">
-            <div class="plugin-card-top">
-              <div>
-                <div class="plugin-title-row">
-                  <h3>${escapeHtml(p.name)}</h3>
-                  <span class="tag">v${escapeHtml(p.version)}</span>
-                  <span class="tag">priority: ${escapeHtml(p.priority)}</span>
-                  <span class="tag">${spriteCount} sprites</span>
-                  ${activeTag}
-                  ${errTag}
-                </div>
-                <p class="plugin-desc">${escapeHtml(p.description)}</p>
-              </div>
-              <div class="plugin-actions">
-                ${openPanelBtn}
-                <label class="toggle-label">
-                  <input type="checkbox" class="plugin-enable-toggle" data-plugin-id="${escapeHtml(p.id)}" ${p.enabled ? "checked" : ""} />
-                  <span>${p.enabled ? "Enabled" : "Disabled"}</span>
-                </label>
-                <button class="btn btn-secondary btn-sm btn-test-plugin" data-plugin-id="${escapeHtml(p.id)}">Test Now</button>
-              </div>
-            </div>
-            ${guideHtml}
-            ${settingsHtml}
-          </article>
-        `;
-      })
-      .join("");
-
-    // Bind toggles
-    installedPluginsList.querySelectorAll(".plugin-enable-toggle").forEach((chk) => {
-      chk.addEventListener("change", () => {
-        const pid = chk.dataset.pluginId;
-        const enabled = chk.checked;
-        runAction(
-          () =>
-            apiJson(`/api/plugins/${encodeURIComponent(pid)}`, {
-              method: "PATCH",
-              body: JSON.stringify({ enabled }),
-            }),
-          `${pid} ${enabled ? "enabled" : "disabled"}`
-        );
-      });
-    });
-
-    // Bind Test Now buttons
-    installedPluginsList.querySelectorAll(".btn-test-plugin").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const pid = btn.dataset.pluginId;
-        runAction(
-          async () => {
-            await apiJson(`/api/plugins/${encodeURIComponent(pid)}/test`, { method: "POST" });
-            switchTab("screen");
-          },
-          `Testing plugin: ${pid}`,
-          { button: btn, busyLabel: "Testing..." }
-        );
-      });
-    });
-
-    // Track details open/close state across re-renders
-    installedPluginsList.querySelectorAll(".plugin-settings-box:not(.plugin-guide-box)").forEach((det) => {
-      det.addEventListener("toggle", () => {
-        const pid = det.dataset.pluginId;
-        if (!pid) return;
-        if (det.open) openSettingsPlugins.add(pid);
-        else openSettingsPlugins.delete(pid);
-      });
-    });
-
-    installedPluginsList.querySelectorAll(".plugin-guide-box").forEach((det) => {
-      det.addEventListener("toggle", () => {
-        const pid = det.dataset.pluginId;
-        if (!pid) return;
-        if (det.open) openGuidePlugins.add(pid);
-        else openGuidePlugins.delete(pid);
-      });
-    });
-
-    installedPluginsList.querySelectorAll(".btn-open-plugin-panel").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const pid = btn.dataset.pluginId;
-        if (pid) switchTab(`plugin-${pid}`);
-      });
-    });
-
-    bindCopyCodeButtons(installedPluginsList);
-
-    // Pressing Enter inside Special Date / Calendar inputs submits "Add & Ask AI" instead of outer form
-    installedPluginsList
-      .querySelectorAll(".de-date-input, .de-time-input, .de-desc-input")
-      .forEach((inp) => {
-        inp.addEventListener("keydown", (e) => {
-          if (e.key === "Enter") {
-            e.preventDefault();
-            const widget = inp.closest(".date-events-widget");
-            widget?.querySelector(".btn-add-date-event")?.click();
-          }
-        });
-      });
-
-    async function submitDateEventWidget(widget) {
-      if (!widget) return false;
-      const dateInput = widget.querySelector(".de-date-input");
-      const timeInput = widget.querySelector(".de-time-input");
-      const descInput = widget.querySelector(".de-desc-input");
-      const msgEl = widget.querySelector(".de-inline-msg");
-      const addBtn = widget.querySelector(".btn-add-date-event");
-
-      const dateVal = dateInput?.value?.trim() || "";
-      const timeVal = timeInput ? timeInput.value.trim() : null;
-      const descVal = descInput?.value?.trim() || "";
-      const pid = widget.dataset.pluginId;
-      const settingKey = widget.dataset.settingKey || "events";
-      const isCalendar = widget.dataset.widgetType === "calendar_events";
-
-      if (!dateVal) {
-        if (msgEl) {
-          msgEl.className = "de-inline-msg error";
-          msgEl.textContent = "Please select a full date (year, month, and day) first.";
-        }
-        dateInput?.focus();
-        showToast("Please pick a full date first.");
-        return false;
-      }
-      if (isCalendar && !timeVal) {
-        if (msgEl) {
-          msgEl.className = "de-inline-msg error";
-          msgEl.textContent = "Please choose an appointment time (HH:MM).";
-        }
-        timeInput?.focus();
-        showToast("Please choose an appointment time.");
-        return false;
-      }
-      if (!descVal) {
-        if (msgEl) {
-          msgEl.className = "de-inline-msg error";
-          msgEl.textContent = "Please enter a short description for this event.";
-        }
-        descInput?.focus();
-        showToast("Please enter an event description.");
-        return false;
-      }
-
+    if (!dateVal) {
       if (msgEl) {
-        msgEl.className = "de-inline-msg";
-        msgEl.textContent = "Asking AI to match a sprite and check for new face proposals...";
+        msgEl.className = "de-inline-msg error";
+        msgEl.textContent = "Please select a full date (year, month, and day) first.";
       }
-      if (addBtn) {
-        addBtn.disabled = true;
-        addBtn.classList.add("btn-loading");
-        addBtn.textContent = "Adding...";
+      dateInput?.focus();
+      showToast("Please pick a full date first.");
+      return false;
+    }
+    if (isCalendar && !timeVal) {
+      if (msgEl) {
+        msgEl.className = "de-inline-msg error";
+        msgEl.textContent = "Please choose an appointment time (HH:MM).";
       }
-      openSettingsPlugins.add(pid);
-      try {
-        const bodyObj = { setting_key: settingKey, date: dateVal, description: descVal };
-        if (timeVal) bodyObj.time = timeVal;
-        const res = await apiJson(`/api/plugins/${encodeURIComponent(pid)}/events`, {
-          method: "POST",
-          body: JSON.stringify(bodyObj),
-        });
-        lastEventAiResult[`${pid}:${settingKey}`] = res;
-        return true;
-      } catch (err) {
-        if (msgEl) {
-          msgEl.className = "de-inline-msg error";
-          msgEl.textContent = `Could not add event: ${err.message}`;
-        }
-        throw err;
-      } finally {
-        if (addBtn) {
-          addBtn.classList.remove("btn-loading");
-          addBtn.disabled = false;
-          addBtn.textContent = "Add & Ask AI";
-        }
+      timeInput?.focus();
+      showToast("Please choose an appointment time.");
+      return false;
+    }
+    if (!descVal) {
+      if (msgEl) {
+        msgEl.className = "de-inline-msg error";
+        msgEl.textContent = "Please enter a short description for this event.";
       }
+      descInput?.focus();
+      showToast("Please enter an event description.");
+      return false;
     }
 
-    // Bind Date Events Add + Ask AI buttons
-    installedPluginsList.querySelectorAll(".btn-add-date-event").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const widget = btn.closest(".date-events-widget");
-        setBusy(true);
-        try {
-          const ok = await submitDateEventWidget(widget);
-          if (ok) {
-            await syncAll({ forceDomRefresh: true });
-            showToast("Added event & consulted AI!");
-          }
-        } catch (err) {
-          showToast(`Error: ${err.message}`);
-        } finally {
-          setBusy(false);
-        }
+    if (msgEl) {
+      msgEl.className = "de-inline-msg";
+      msgEl.textContent = "Asking AI to match a sprite and check for new face proposals...";
+    }
+    if (addBtn) {
+      addBtn.disabled = true;
+      addBtn.classList.add("btn-loading");
+      addBtn.textContent = "Adding...";
+    }
+    openSettingsPlugins.add(pid);
+    try {
+      const bodyObj = { setting_key: settingKey, date: dateVal, description: descVal };
+      if (timeVal) bodyObj.time = timeVal;
+      const res = await apiJson(`/api/plugins/${encodeURIComponent(pid)}/events`, {
+        method: "POST",
+        body: JSON.stringify(bodyObj),
       });
-    });
-
-    // Bind Date Event Delete buttons
-    installedPluginsList.querySelectorAll(".btn-delete-date-event").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const pid = btn.dataset.pluginId;
-        const settingKey = btn.dataset.settingKey || "events";
-        const eventId = btn.dataset.eventId;
-        openSettingsPlugins.add(pid);
-        runAction(
-          () =>
-            apiJson(
-              `/api/plugins/${encodeURIComponent(pid)}/events/${encodeURIComponent(eventId)}?setting_key=${encodeURIComponent(settingKey)}`,
-              { method: "DELETE" }
-            ),
-          "Removed date event",
-          { button: btn, busyLabel: "..." }
-        );
-      });
-    });
-
-    // Bind Date Event Preview Face buttons
-    installedPluginsList.querySelectorAll(".btn-preview-date-event").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const pid = btn.dataset.pluginId;
-        const emotion = btn.dataset.emotion;
-        const desc = btn.dataset.desc;
-        runAction(
-          async () => {
-            await apiJson("/api/preview", {
-              method: "POST",
-              body: JSON.stringify({ plugin_id: pid, emotion }),
-            });
-            switchTab("screen");
-          },
-          `Previewed ${emotion} for "${desc}"`,
-          { button: btn, busyLabel: "Previewing..." }
-        );
-      });
-    });
-
-    // Bind Jump to Evolution tab buttons inside AI review callout
-    installedPluginsList.querySelectorAll(".btn-goto-evolution").forEach((btn) => {
-      btn.addEventListener("click", () => switchTab("evolution"));
-    });
-
-    // Bind inline settings forms
-    installedPluginsList.querySelectorAll(".plugin-settings-form").forEach((form) => {
-        form.addEventListener("submit", async (e) => {
-          e.preventDefault();
-          const pid = form.dataset.pluginId;
-          const payload = {};
-          form.querySelectorAll("[data-key]").forEach((el) => {
-            const key = el.dataset.key;
-            const type = el.dataset.type;
-            if (type === "date_events" || type === "calendar_events") {
-              return;
-            } else if (type === "boolean") {
-              payload[key] = el.checked;
-            } else if (type === "number") {
-              payload[key] = el.value === "" ? 0 : Number(el.value);
-            } else if (type === "list") {
-              payload[key] = el.value
-                .split(/\r?\n/)
-                .map((s) => s.trim())
-                .filter(Boolean);
-            } else {
-              payload[key] = el.value;
-            }
-          });
-          const pendingWidgets = Array.from(form.querySelectorAll(".date-events-widget")).filter(
-            (w) => {
-              const d = w.querySelector(".de-date-input")?.value?.trim() || "";
-              const desc = w.querySelector(".de-desc-input")?.value?.trim() || "";
-              return Boolean(d || desc);
-            }
-          );
-          const saveBtn = form.querySelector('button[type="submit"]');
-          await withButtonLoading(
-            saveBtn,
-            async () => {
-              setBusy(true);
-              try {
-                for (const w of pendingWidgets) {
-                  const ok = await submitDateEventWidget(w);
-                  if (!ok) return;
-                }
-                if (Object.keys(payload).length > 0) {
-                  await apiJson(`/api/plugins/${encodeURIComponent(pid)}`, {
-                    method: "PATCH",
-                    body: JSON.stringify({ settings: payload }),
-                  });
-                }
-                await syncAll({ forceDomRefresh: true });
-                showToast(
-                  pendingWidgets.length ? `Saved event & settings for ${pid}!` : `Saved settings for ${pid}`
-                );
-              } catch (err) {
-                showToast(`Error: ${err.message}`);
-              } finally {
-                setBusy(false);
-              }
-            },
-            "Saving..."
-          );
-        });
-    });
+      lastEventAiResult[`${pid}:${settingKey}`] = res;
+      return true;
+    } catch (err) {
+      if (msgEl) {
+        msgEl.className = "de-inline-msg error";
+        msgEl.textContent = `Could not add event: ${err.message}`;
+      }
+      throw err;
+    } finally {
+      if (addBtn) {
+        addBtn.classList.remove("btn-loading");
+        addBtn.disabled = false;
+        addBtn.textContent = "Add & Ask AI";
+      }
+    }
   }
 
-  function renderRemoteRegistry(reg) {
-    if (!reg || !remoteRegistryList) return;
-    const sources = reg.sources || [];
+  function buildUnifiedHubItems() {
+    const installedMap = new Map();
+    for (const p of pluginsCache || []) {
+      installedMap.set(p.id, p);
+    }
+    const remoteMap = new Map();
+    for (const r of remoteRegistryCache?.plugins || []) {
+      remoteMap.set(r.id, r);
+    }
+    const hubMap = new Map();
+    for (const h of hubPackagesCache || []) {
+      hubMap.set(h.id, h);
+    }
+
+    const ids = new Set([...installedMap.keys(), ...remoteMap.keys(), ...hubMap.keys()]);
+    const items = [];
+    for (const id of ids) {
+      const installed = installedMap.get(id) || null;
+      const remote = remoteMap.get(id) || null;
+      const localHub = hubMap.get(id) || null;
+      const hasLocalSprites =
+        installed && Object.keys(installed.sprites || {}).length > 0;
+      const previewUrl = hasLocalSprites
+        ? `/api/plugins/${encodeURIComponent(id)}/preview.png?v=${encodeURIComponent(installed.version || "")}`
+        : remote?.preview_sprite_url || null;
+      const localOverride = Boolean(
+        remote?.local_override || installed?.source === "local_evolved"
+      );
+      const compatible = remote ? Boolean(remote.compatible) : true;
+      const updateAvailable = Boolean(
+        remote?.update_available && compatible && !localOverride
+      );
+
+      items.push({
+        id,
+        installed,
+        remote,
+        localHub,
+        name: installed?.name || remote?.name || localHub?.name || id,
+        description: installed?.description || remote?.description || localHub?.description || "",
+        version: installed?.version || remote?.version || localHub?.version || "0.0.0",
+        priority: installed?.priority ?? remote?.priority ?? localHub?.priority ?? 0,
+        previewUrl,
+        localOverride,
+        compatible,
+        updateAvailable,
+      });
+    }
+
+    items.sort((a, b) => {
+      const score = (x) => {
+        if (x.installed?.is_active) return 0;
+        if (x.updateAvailable) return 1;
+        if (x.installed?.enabled) return 2;
+        if (x.installed) return 3;
+        return 4;
+      };
+      const diff = score(a) - score(b);
+      if (diff !== 0) return diff;
+      if (b.priority !== a.priority) return b.priority - a.priority;
+      return a.name.localeCompare(b.name);
+    });
+    return items;
+  }
+
+  function updateRegistryHeader(reg) {
+    const sources = reg?.sources || [];
     const primaryUrl = sources[0]?.url || "Not configured";
-    const plugins = reg.plugins || [];
-    const updatesCount = reg.updates_available ?? 0;
+    const plugins = reg?.plugins || [];
+    const updatesCount = reg?.updates_available ?? 0;
     const compatibleUpdatesCount = plugins.filter(
       (p) => p.update_available && p.compatible && !p.local_override
     ).length;
@@ -1302,150 +1082,567 @@
     }
 
     if (registryStatusTag) {
-      if (reg.last_error) {
+      if (reg?.last_error) {
         registryStatusTag.textContent = "Fetch Error";
         registryStatusTag.className = "tag status-cooldown";
-      } else if (!reg.last_checked_at) {
+      } else if (!reg?.last_checked_at) {
         registryStatusTag.textContent = "Ready to Check";
         registryStatusTag.className = "tag";
       } else if (updatesCount > 0) {
         registryStatusTag.textContent = `${updatesCount} Update(s) Available`;
         registryStatusTag.className = "tag tag-frame";
       } else {
-        registryStatusTag.textContent = `${plugins.length} Plugin(s) Synced`;
+        registryStatusTag.textContent = `${plugins.length} Remote Synced`;
         registryStatusTag.className = "tag status-online";
       }
     }
 
     if (registryMetaStrip) {
-      const checkedStr = reg.last_checked_at
+      const checkedStr = reg?.last_checked_at
         ? reg.last_checked_at.replace("T", " ")
         : "Not checked yet";
-      const errHtml = reg.last_error
+      const errHtml = reg?.last_error
         ? `<span class="vitals-warn"><strong>Error:</strong> ${escapeHtml(reg.last_error)}</span>`
         : "";
       registryMetaStrip.innerHTML = `
-        <span><strong>Source:</strong> <code>${escapeHtml(primaryUrl)}</code></span>
+        <span><strong>Registry:</strong> <code>${escapeHtml(primaryUrl)}</code></span>
         <span><strong>Last Checked:</strong> ${escapeHtml(checkedStr)}</span>
-        <span><strong>Auth:</strong> ${reg.token_configured ? "GitHub Token Set" : "Public Raw"}</span>
+        <span><strong>Auth:</strong> ${reg?.token_configured ? "GitHub Token Set" : "Public Raw"}</span>
         ${errHtml}
       `;
     }
+  }
 
-    if (!plugins.length) {
-      remoteRegistryList.innerHTML = reg.last_checked_at
-        ? '<p class="muted">No plugins returned from the configured registry URL.</p>'
-        : '<p class="muted">Click &ldquo;Check for Updates&rdquo; to fetch live plugins from GitHub.</p>';
+  function updateHubFilterBar(allItems) {
+    if (!hubFilterBar) return;
+    const counts = {
+      all: allItems.length,
+      installed: allItems.filter((x) => Boolean(x.installed)).length,
+      updates: allItems.filter((x) => x.updateAvailable).length,
+      available: allItems.filter((x) => !x.installed).length,
+    };
+    const labels = {
+      all: "All",
+      installed: "Installed",
+      updates: "Updates",
+      available: "Available",
+    };
+    hubFilterBar.querySelectorAll(".hub-filter-btn").forEach((btn) => {
+      const f = btn.dataset.filter || "all";
+      btn.classList.toggle("active", f === hubFilter);
+      btn.textContent = `${labels[f] || f} (${counts[f] ?? 0})`;
+    });
+  }
+
+  function installOrUpdatePluginItem(item, button, mode = "auto") {
+    const pid = item.id;
+    if (item.remote && mode !== "local") {
+      const busyLabel =
+        mode === "update"
+          ? "Updating..."
+          : mode === "reinstall"
+            ? "Reinstalling..."
+            : "Installing...";
+      const verb =
+        mode === "update"
+          ? "Updated"
+          : mode === "reinstall"
+            ? "Reinstalled"
+            : "Installed";
+      return runAction(
+        () => apiJson(`/api/registry/install/${encodeURIComponent(pid)}`, { method: "POST" }),
+        `${verb} ${pid} & auto hot-reloaded!`,
+        { button, busyLabel }
+      );
+    }
+    return runAction(
+      () => apiJson(`/api/hub/install/${encodeURIComponent(pid)}`, { method: "POST" }),
+      `Installed & auto hot-reloaded ${pid}!`,
+      { button, busyLabel: "Installing..." }
+    );
+  }
+
+  function renderPluginHubGrid(allItems) {
+    if (!pluginHubGrid) return;
+    const filtered = allItems.filter((item) => {
+      if (hubFilter === "installed") return Boolean(item.installed);
+      if (hubFilter === "updates") return item.updateAvailable;
+      if (hubFilter === "available") return !item.installed;
+      return true;
+    });
+
+    if (!filtered.length) {
+      pluginHubGrid.innerHTML =
+        hubFilter === "updates"
+          ? '<p class="muted">No updates available right now. Click &ldquo;Check for Updates&rdquo; to refresh from GitHub.</p>'
+          : '<p class="muted">No plugins match this filter.</p>';
       return;
     }
 
-    remoteRegistryList.innerHTML = plugins
-      .map((p) => {
-        const previewHtml = p.preview_sprite_url
-          ? `<img class="registry-preview-img" src="${escapeHtml(p.preview_sprite_url)}" alt="${escapeHtml(p.name)} sprite" loading="lazy" />`
+    pluginHubGrid.innerHTML = filtered
+      .map((item) => {
+        const inst = item.installed;
+        const remote = item.remote;
+        const classes = [
+          "hub-card",
+          "plugin-hub-card",
+          inst?.is_active ? "active-plugin" : "",
+          item.updateAvailable ? "has-update" : "",
+          inst && !inst.enabled ? "disabled-plugin" : "",
+        ]
+          .filter(Boolean)
+          .join(" ");
+
+        const previewHtml = item.previewUrl
+          ? `<img class="registry-preview-img" src="${escapeHtml(item.previewUrl)}" alt="${escapeHtml(item.name)} sprite" loading="lazy" onerror="this.style.display='none'" />`
           : "";
-        let statusTag = '<span class="tag">AVAILABLE</span>';
-        let btnLabel = `Install v${p.version}`;
-        let btnClass = "btn-primary";
-        let btnDisabled = !p.compatible;
-        let btnTitle = "";
-        if (p.local_override) {
-          statusTag = `<span class="tag status-online">LOCAL EVOLVED (v${escapeHtml(p.installed_version)})</span>`;
-          btnLabel = `Protected (./data/local_plugins/)`;
-          btnClass = "btn-secondary";
-          btnDisabled = true;
-          btnTitle = "Protected local evolution in ./data/local_plugins/ — never overwritten by remote updates.";
-        } else if (p.update_available) {
-          statusTag = `<span class="tag tag-frame">UPDATE: v${escapeHtml(p.installed_version)} &rarr; v${escapeHtml(p.version)}</span>`;
-          btnLabel = `Update to v${p.version}`;
-          btnClass = "btn-primary";
-        } else if (p.installed) {
-          statusTag = `<span class="tag tag-active">INSTALLED (v${escapeHtml(p.installed_version)})</span>`;
-          btnLabel = `Reinstall v${p.version}`;
-          btnClass = "btn-secondary";
+
+        const tags = [
+          `<span class="tag">v${escapeHtml(item.version)}</span>`,
+          `<span class="tag">priority: ${escapeHtml(item.priority)}</span>`,
+        ];
+        if (inst?.is_active) tags.push('<span class="tag tag-active">ACTIVE</span>');
+        if (item.localOverride) {
+          tags.push('<span class="tag status-online">LOCAL EVOLVED</span>');
+        } else if (item.updateAvailable) {
+          tags.push(
+            `<span class="tag tag-frame">UPDATE &rarr; v${escapeHtml(remote.version)}</span>`
+          );
+        } else if (inst) {
+          tags.push(
+            inst.enabled
+              ? '<span class="tag status-online">ENABLED</span>'
+              : '<span class="tag">DISABLED</span>'
+          );
+        } else {
+          tags.push('<span class="tag">AVAILABLE</span>');
+        }
+        if (inst?.last_error) {
+          tags.push(`<span class="tag status-cooldown" title="${escapeHtml(inst.last_error)}">ERROR</span>`);
+        }
+
+        const spriteCount = Object.keys(inst?.sprites || {}).length;
+        const settingsCount = (inst?.settings_schema || []).length;
+        const metaText = inst
+          ? `${spriteCount} sprites &middot; ${settingsCount} setting${settingsCount === 1 ? "" : "s"}`
+          : remote
+            ? "GitHub Registry"
+            : "Local Hub (.zip)";
+
+        let quickBtnHtml = '<span class="tag">Open Setup &rarr;</span>';
+        if (item.updateAvailable) {
+          quickBtnHtml = `<button type="button" class="btn btn-primary btn-sm btn-card-quick-action" data-action="update" data-plugin-id="${escapeHtml(item.id)}">Update &amp; Reload</button>`;
+        } else if (!inst) {
+          const disabledAttr = item.compatible ? "" : "disabled";
+          const lbl = item.compatible
+            ? "Install &amp; Reload"
+            : `Core >= ${escapeHtml(remote?.min_core_version || "?")}`;
+          quickBtnHtml = `<button type="button" class="btn btn-primary btn-sm btn-card-quick-action" data-action="install" data-plugin-id="${escapeHtml(item.id)}" ${disabledAttr}>${lbl}</button>`;
         }
 
         return `
-          <article class="hub-card">
+          <article class="${classes}" data-plugin-id="${escapeHtml(item.id)}" tabindex="0" role="button" aria-label="Open ${escapeHtml(item.name)} setup">
             <div class="registry-card-head">
               ${previewHtml}
-              <div>
+              <div style="min-width:0;flex:1;">
                 <div class="plugin-title-row">
-                  <h3>${escapeHtml(p.name)}</h3>
-                  <span class="tag">v${escapeHtml(p.version)}</span>
-                  <span class="tag">priority: ${escapeHtml(p.priority)}</span>
-                  ${statusTag}
+                  <h3>${escapeHtml(item.name)}</h3>
+                  ${tags.join("")}
                 </div>
-                <p class="plugin-desc">${escapeHtml(p.description)}</p>
-                ${p.changelog ? `<p class="registry-changelog"><strong>Changelog:</strong> ${escapeHtml(p.changelog)}</p>` : ""}
+                <p class="plugin-desc-clamp">${escapeHtml(item.description)}</p>
               </div>
             </div>
-            <div class="btn-row">
-              <button class="btn ${btnClass} btn-sm btn-install-remote" data-plugin-id="${escapeHtml(p.id)}" title="${escapeHtml(btnTitle)}" ${btnDisabled ? "disabled" : ""}>
-                ${escapeHtml(p.compatible ? btnLabel : `Requires Core >= ${p.min_core_version}`)}
-              </button>
+            <div class="plugin-card-footer">
+              <span class="muted" style="font-size:0.78rem;">${metaText}</span>
+              <div class="btn-row">${quickBtnHtml}</div>
             </div>
           </article>
         `;
       })
       .join("");
 
-    remoteRegistryList.querySelectorAll(".btn-install-remote").forEach((btn) => {
+    const itemById = new Map(filtered.map((x) => [x.id, x]));
+    pluginHubGrid.querySelectorAll(".plugin-hub-card").forEach((card) => {
+      const openDetail = () => {
+        const pid = card.dataset.pluginId;
+        if (!pid) return;
+        selectedPluginId = pid;
+        renderPluginHub({ forceDomRefresh: true });
+      };
+      card.addEventListener("click", (e) => {
+        if (e.target.closest("button")) return;
+        openDetail();
+      });
+      card.addEventListener("keydown", (e) => {
+        if (e.target.closest("button")) return;
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openDetail();
+        }
+      });
+    });
+
+    pluginHubGrid.querySelectorAll(".btn-card-quick-action").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const item = itemById.get(btn.dataset.pluginId);
+        if (!item) return;
+        installOrUpdatePluginItem(item, btn, btn.dataset.action || "install");
+      });
+    });
+  }
+
+  function renderPluginDetailView(item) {
+    if (!pluginDetailView) return;
+    const p = item.installed;
+    const remote = item.remote;
+    const localHub = item.localHub;
+    const spriteCount = Object.keys(p?.sprites || {}).length;
+    const settingsSchema = p?.settings_schema || [];
+
+    const previewHtml = item.previewUrl
+      ? `<img class="plugin-detail-preview" src="${escapeHtml(item.previewUrl)}" alt="${escapeHtml(item.name)} sprite" onerror="this.style.display='none'" />`
+      : "";
+
+    const statusTags = [
+      `<span class="tag">${escapeHtml(item.id)}</span>`,
+      `<span class="tag">v${escapeHtml(item.version)}</span>`,
+      `<span class="tag">priority: ${escapeHtml(item.priority)}</span>`,
+    ];
+    if (p) {
+      statusTags.push(`<span class="tag">${spriteCount} sprites</span>`);
+      if (p.source) statusTags.push(`<span class="tag">${escapeHtml(p.source)}</span>`);
+      if (p.is_active) statusTags.push('<span class="tag tag-active">ACTIVE</span>');
+      if (p.last_error) {
+        statusTags.push(`<span class="tag status-cooldown" title="${escapeHtml(p.last_error)}">ERROR</span>`);
+      }
+    } else if (remote) {
+      statusTags.push('<span class="tag">GitHub Registry</span>');
+    } else if (localHub) {
+      statusTags.push('<span class="tag">Local Hub</span>');
+    }
+
+    const actions = [];
+    if (p) {
+      if (p.ui_panel) {
+        actions.push(
+          `<button type="button" class="btn btn-primary btn-sm btn-open-plugin-panel" data-plugin-id="${escapeHtml(p.id)}">Open ${escapeHtml(p.ui_panel.tab_label || p.name)} &rarr;</button>`
+        );
+      }
+      actions.push(`
+        <label class="toggle-label">
+          <input type="checkbox" class="plugin-enable-toggle" data-plugin-id="${escapeHtml(p.id)}" ${p.enabled ? "checked" : ""} />
+          <span>${p.enabled ? "Enabled" : "Disabled"}</span>
+        </label>
+      `);
+      actions.push(
+        `<button type="button" class="btn btn-secondary btn-sm btn-test-plugin" data-plugin-id="${escapeHtml(p.id)}">Test Now</button>`
+      );
+    }
+
+    if (item.localOverride) {
+      actions.push(
+        `<button type="button" class="btn btn-secondary btn-sm" disabled title="Protected local evolution in ./data/local_plugins/ — never overwritten by remote updates.">Protected Local Evolution</button>`
+      );
+    } else if (remote) {
+      const btnClass = !p || item.updateAvailable ? "btn-primary" : "btn-secondary";
+      const mode = item.updateAvailable ? "update" : p ? "reinstall" : "install";
+      const label = !item.compatible
+        ? `Requires Core >= ${escapeHtml(remote.min_core_version)}`
+        : item.updateAvailable
+          ? `Update to v${escapeHtml(remote.version)} & Reload`
+          : p
+            ? `Reinstall v${escapeHtml(remote.version)}`
+            : `Install v${escapeHtml(remote.version)} & Reload`;
+      actions.push(
+        `<button type="button" class="btn ${btnClass} btn-sm btn-detail-pkg-action" data-mode="${mode}" ${item.compatible ? "" : "disabled"}>${label}</button>`
+      );
+    } else if (localHub) {
+      actions.push(
+        `<button type="button" class="btn ${p ? "btn-secondary" : "btn-primary"} btn-sm btn-detail-pkg-action" data-mode="${p ? "reinstall" : "install"}">${p ? "Reinstall from Local Hub" : "Install & Hot-Reload"}</button>`
+      );
+    }
+
+    const guideHtml = p?.setup_guide
+      ? `
+        <details class="plugin-settings-box plugin-guide-box plugin-detail-section" data-plugin-id="${escapeHtml(p.id)}" ${openGuidePlugins.has(p.id) ? "open" : ""}>
+          <summary>Quick Setup Guide</summary>
+          <div class="plugin-guide-md">${renderMarkdownSafe(p.setup_guide)}</div>
+        </details>
+      `
+      : "";
+
+    const settingsHtml = p
+      ? settingsSchema.length
+        ? `
+          <div class="plugin-settings-box plugin-detail-section">
+            <h3 style="margin:0 0 10px;font-size:0.95rem;">Configure Plugin (${settingsSchema.length})</h3>
+            <form class="plugin-settings-form" data-plugin-id="${escapeHtml(p.id)}">
+              <div class="settings-grid">
+                ${settingsSchema
+                  .map((f) => renderSettingInput(p.id, f, p.settings?.[f.key] ?? f.default))
+                  .join("")}
+              </div>
+              <button type="submit" class="btn btn-primary btn-sm">Save Settings</button>
+            </form>
+          </div>
+        `
+        : '<p class="muted plugin-detail-section">This plugin has no configurable settings.</p>'
+      : '<p class="muted plugin-detail-section">Install this plugin first to enable, test, and configure its settings.</p>';
+
+    const errorBanner = p?.last_error
+      ? `<div class="context-strip vitals-warn" style="margin-bottom:12px;"><strong>Last Error:</strong> ${escapeHtml(p.last_error)}</div>`
+      : "";
+    const changelogHtml = remote?.changelog
+      ? `<p class="registry-changelog"><strong>Latest Changelog:</strong> ${escapeHtml(remote.changelog)}</p>`
+      : "";
+
+    pluginDetailView.innerHTML = `
+      <div class="btn-row" style="justify-content:space-between;margin-bottom:14px;">
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-hub-back">&larr; All Plugins</button>
+        <span class="muted" style="font-size:0.78rem;">Updates &amp; installs auto hot-reload</span>
+      </div>
+      <div class="plugin-detail-head">
+        <div class="plugin-detail-identity">
+          ${previewHtml}
+          <div style="min-width:0;flex:1;">
+            <div class="plugin-title-row">
+              <h2 style="margin:0;">${escapeHtml(item.name)}</h2>
+              ${statusTags.join("")}
+            </div>
+            <p class="plugin-desc">${escapeHtml(item.description)}</p>
+            ${changelogHtml}
+          </div>
+        </div>
+        <div class="plugin-detail-actions">${actions.join("")}</div>
+      </div>
+      ${errorBanner}
+      ${guideHtml}
+      ${settingsHtml}
+    `;
+
+    pluginDetailView.querySelector("#btn-hub-back")?.addEventListener("click", () => {
+      selectedPluginId = null;
+      renderPluginHub({ forceDomRefresh: true });
+    });
+
+    pluginDetailView.querySelector(".btn-detail-pkg-action")?.addEventListener("click", (e) => {
+      const btn = e.currentTarget;
+      installOrUpdatePluginItem(item, btn, btn.dataset.mode || "install");
+    });
+
+    pluginDetailView.querySelector(".plugin-enable-toggle")?.addEventListener("change", (e) => {
+      const chk = e.currentTarget;
+      const pid = chk.dataset.pluginId;
+      const enabled = chk.checked;
+      runAction(
+        () =>
+          apiJson(`/api/plugins/${encodeURIComponent(pid)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ enabled }),
+          }),
+        `${pid} ${enabled ? "enabled" : "disabled"}`
+      );
+    });
+
+    pluginDetailView.querySelector(".btn-test-plugin")?.addEventListener("click", (e) => {
+      const btn = e.currentTarget;
+      const pid = btn.dataset.pluginId;
+      runAction(
+        async () => {
+          await apiJson(`/api/plugins/${encodeURIComponent(pid)}/test`, { method: "POST" });
+          switchTab("screen");
+        },
+        `Testing plugin: ${pid}`,
+        { button: btn, busyLabel: "Testing..." }
+      );
+    });
+
+    pluginDetailView.querySelector(".plugin-guide-box")?.addEventListener("toggle", (e) => {
+      const det = e.currentTarget;
+      const pid = det.dataset.pluginId;
+      if (!pid) return;
+      if (det.open) openGuidePlugins.add(pid);
+      else openGuidePlugins.delete(pid);
+    });
+
+    pluginDetailView.querySelector(".btn-open-plugin-panel")?.addEventListener("click", (e) => {
+      const pid = e.currentTarget.dataset.pluginId;
+      if (pid) switchTab(`plugin-${pid}`);
+    });
+
+    bindCopyCodeButtons(pluginDetailView);
+
+    pluginDetailView
+      .querySelectorAll(".de-date-input, .de-time-input, .de-desc-input")
+      .forEach((inp) => {
+        inp.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            const widget = inp.closest(".date-events-widget");
+            widget?.querySelector(".btn-add-date-event")?.click();
+          }
+        });
+      });
+
+    pluginDetailView.querySelectorAll(".btn-add-date-event").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const widget = btn.closest(".date-events-widget");
+        setBusy(true);
+        try {
+          const ok = await submitDateEventWidget(widget);
+          if (ok) {
+            await syncAll({ forceDomRefresh: true });
+            showToast("Added event & consulted AI!");
+          }
+        } catch (err) {
+          showToast(`Error: ${err.message}`);
+        } finally {
+          setBusy(false);
+        }
+      });
+    });
+
+    pluginDetailView.querySelectorAll(".btn-delete-date-event").forEach((btn) => {
       btn.addEventListener("click", () => {
         const pid = btn.dataset.pluginId;
-        const origLabel = btn.textContent.trim();
-        const busyLabel = origLabel.toLowerCase().startsWith("update")
-          ? "Updating..."
-          : origLabel.toLowerCase().startsWith("reinstall")
-            ? "Reinstalling..."
-            : "Installing...";
+        const settingKey = btn.dataset.settingKey || "events";
+        const eventId = btn.dataset.eventId;
+        openSettingsPlugins.add(pid);
         runAction(
-          () => apiJson(`/api/registry/install/${encodeURIComponent(pid)}`, { method: "POST" }),
-          `Installed ${pid} from GitHub Registry & hot-reloaded!`,
-          { button: btn, busyLabel }
+          () =>
+            apiJson(
+              `/api/plugins/${encodeURIComponent(pid)}/events/${encodeURIComponent(eventId)}?setting_key=${encodeURIComponent(settingKey)}`,
+              { method: "DELETE" }
+            ),
+          "Removed date event",
+          { button: btn, busyLabel: "..." }
+        );
+      });
+    });
+
+    pluginDetailView.querySelectorAll(".btn-preview-date-event").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const pid = btn.dataset.pluginId;
+        const emotion = btn.dataset.emotion;
+        const desc = btn.dataset.desc;
+        runAction(
+          async () => {
+            await apiJson("/api/preview", {
+              method: "POST",
+              body: JSON.stringify({ plugin_id: pid, emotion }),
+            });
+            switchTab("screen");
+          },
+          `Previewed ${emotion} for "${desc}"`,
+          { button: btn, busyLabel: "Previewing..." }
+        );
+      });
+    });
+
+    pluginDetailView.querySelectorAll(".btn-goto-evolution").forEach((btn) => {
+      btn.addEventListener("click", () => switchTab("evolution"));
+    });
+
+    pluginDetailView.querySelectorAll(".plugin-settings-form").forEach((form) => {
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const pid = form.dataset.pluginId;
+        const payload = {};
+        form.querySelectorAll("[data-key]").forEach((el) => {
+          const key = el.dataset.key;
+          const type = el.dataset.type;
+          if (type === "date_events" || type === "calendar_events") {
+            return;
+          } else if (type === "boolean") {
+            payload[key] = el.checked;
+          } else if (type === "number") {
+            payload[key] = el.value === "" ? 0 : Number(el.value);
+          } else if (type === "list") {
+            payload[key] = el.value
+              .split(/\r?\n/)
+              .map((s) => s.trim())
+              .filter(Boolean);
+          } else {
+            payload[key] = el.value;
+          }
+        });
+        const pendingWidgets = Array.from(form.querySelectorAll(".date-events-widget")).filter(
+          (w) => {
+            const d = w.querySelector(".de-date-input")?.value?.trim() || "";
+            const desc = w.querySelector(".de-desc-input")?.value?.trim() || "";
+            return Boolean(d || desc);
+          }
+        );
+        const saveBtn = form.querySelector('button[type="submit"]');
+        await withButtonLoading(
+          saveBtn,
+          async () => {
+            setBusy(true);
+            try {
+              for (const w of pendingWidgets) {
+                const ok = await submitDateEventWidget(w);
+                if (!ok) return;
+              }
+              if (Object.keys(payload).length > 0) {
+                await apiJson(`/api/plugins/${encodeURIComponent(pid)}`, {
+                  method: "PATCH",
+                  body: JSON.stringify({ settings: payload }),
+                });
+              }
+              await syncAll({ forceDomRefresh: true });
+              showToast(
+                pendingWidgets.length ? `Saved event & settings for ${pid}!` : `Saved settings for ${pid}`
+              );
+            } catch (err) {
+              showToast(`Error: ${err.message}`);
+            } finally {
+              setBusy(false);
+            }
+          },
+          "Saving..."
         );
       });
     });
   }
 
-  function renderHubCatalog(packages) {
-    if (!packages.length) {
-      hubRegistryList.innerHTML = '<p class="muted">No .zip packages found in ./hub_registry/.</p>';
+  function renderPluginHub({ forceDomRefresh = false } = {}) {
+    updateRegistryHeader(remoteRegistryCache);
+    const allItems = buildUnifiedHubItems();
+    updateHubFilterBar(allItems);
+
+    if (selectedPluginId && !allItems.some((x) => x.id === selectedPluginId)) {
+      selectedPluginId = null;
+    }
+
+    const sig = JSON.stringify({
+      selectedPluginId,
+      hubFilter,
+      plugins: pluginsCache,
+      hub: hubPackagesCache,
+      reg: remoteRegistryCache,
+      lastEventAiResult,
+    });
+
+    if (selectedPluginId) {
+      if (pluginHubOverview) pluginHubOverview.style.display = "none";
+      if (pluginDetailView) pluginDetailView.style.display = "";
+      if (!forceDomRefresh && (isEditingInside(pluginDetailView) || sig === lastHubSignature)) {
+        return;
+      }
+      lastHubSignature = sig;
+      const item = allItems.find((x) => x.id === selectedPluginId);
+      if (item) renderPluginDetailView(item);
       return;
     }
 
-    hubRegistryList.innerHTML = packages
-      .map(
-        (pkg) => `
-        <article class="hub-card">
-          <div>
-            <div class="plugin-title-row">
-              <h3>${escapeHtml(pkg.name)}</h3>
-              <span class="tag">v${escapeHtml(pkg.version)}</span>
-              <span class="tag">priority: ${escapeHtml(pkg.priority)}</span>
-            </div>
-            <p class="plugin-desc">${escapeHtml(pkg.description)}</p>
-          </div>
-          <div class="btn-row">
-            <button class="btn ${pkg.installed ? "btn-secondary" : "btn-primary"} btn-sm btn-install-hub" data-plugin-id="${escapeHtml(pkg.id)}">
-              ${pkg.installed ? "Reinstall from Hub" : "Install & Hot-Reload"}
-            </button>
-          </div>
-        </article>
-      `
-      )
-      .join("");
-
-    hubRegistryList.querySelectorAll(".btn-install-hub").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const pid = btn.dataset.pluginId;
-        runAction(
-          () => apiJson(`/api/hub/install/${encodeURIComponent(pid)}`, { method: "POST" }),
-          `Installed & hot-reloaded ${pid}!`,
-          { button: btn, busyLabel: "Installing..." }
-        );
-      });
-    });
+    if (pluginHubOverview) pluginHubOverview.style.display = "";
+    if (pluginDetailView) pluginDetailView.style.display = "none";
+    if (!forceDomRefresh && sig === lastHubSignature) {
+      return;
+    }
+    lastHubSignature = sig;
+    renderPluginHubGrid(allItems);
   }
 
   // ---- Unified Generic LLM Router Manager ----
@@ -4208,9 +4405,10 @@
       ]);
       renderState(state, { forceDomRefresh });
       renderHistory(hist.items || []);
-      renderHubCatalog(hub.packages || []);
+      hubPackagesCache = hub.packages || [];
+      remoteRegistryCache = reg || null;
+      renderPluginHub({ forceDomRefresh });
       renderEvolution(evo, { forceDomRefresh });
-      renderRemoteRegistry(reg);
       await syncDynamicPluginPanels(state.plugins || [], { forceDomRefresh });
     } catch (err) {
       showToast(`Sync failed: ${err.message}`);
@@ -4279,13 +4477,14 @@
     );
   });
 
-  btnReloadPlugins.addEventListener("click", () => {
-    runAction(
-      () => apiJson("/api/plugins/reload", { method: "POST" }),
-      "Hot-reloaded all plugins!",
-      { button: btnReloadPlugins, busyLabel: "Reloading..." }
-    );
-  });
+  if (hubFilterBar) {
+    hubFilterBar.querySelectorAll(".hub-filter-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        hubFilter = btn.dataset.filter || "all";
+        renderPluginHub({ forceDomRefresh: true });
+      });
+    });
+  }
 
   if (spotlightCadenceSelect) {
     spotlightCadenceSelect.addEventListener("change", () => {
@@ -4312,7 +4511,8 @@
           setBusy(true);
           try {
             const reg = await apiJson("/api/registry/check", { method: "POST" });
-            renderRemoteRegistry(reg);
+            remoteRegistryCache = reg;
+            renderPluginHub({ forceDomRefresh: true });
             if (reg.last_error) {
               showToast(`Registry check error: ${reg.last_error}`);
             } else {
@@ -4339,8 +4539,8 @@
             setBusy(true);
             try {
               const res = await apiJson("/api/registry/update-all", { method: "POST" });
+              if (res.registry) remoteRegistryCache = res.registry;
               await syncAll({ forceDomRefresh: true });
-              if (res.registry) renderRemoteRegistry(res.registry);
               const okN = res.updated_count ?? 0;
               const failN = res.failed_count ?? 0;
               if (okN === 0 && failN === 0) {
@@ -4349,7 +4549,7 @@
                 const failIds = (res.failed || []).map((f) => f.id).join(", ");
                 showToast(`Updated ${okN} plugin(s); ${failN} failed (${failIds}).`);
               } else {
-                showToast(`Updated all ${okN} plugin(s) & hot-reloaded!`);
+                showToast(`Updated all ${okN} plugin(s) & auto hot-reloaded!`);
               }
             } catch (err) {
               showToast(`Update all failed: ${err.message}`);
@@ -4475,15 +4675,18 @@
             throw new Error(err.detail || `HTTP ${resp.status}`);
           }
           const data = await resp.json();
+          if (data.installed && data.kind === "plugin") {
+            selectedPluginId = data.installed;
+          }
           await syncAll({ forceDomRefresh: true });
           if (data.kind === "vital_mappings") {
             showToast(
               `Uploaded vital mappings (${(data.plugins || []).length} plugin(s), ${(data.registered_stats || []).length} stat(s))`
             );
           } else if (data.plugin?.source === "local_evolved") {
-            showToast(`Uploaded local evolution plugin: ${data.installed}`);
+            showToast(`Uploaded & auto hot-reloaded local evolution plugin: ${data.installed}`);
           } else {
-            showToast(`Uploaded & installed plugin: ${data.installed}`);
+            showToast(`Uploaded, installed & auto hot-reloaded plugin: ${data.installed}`);
           }
         } catch (err) {
           showToast(`Upload failed: ${err.message}`);

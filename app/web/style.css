@@ -1328,6 +1328,113 @@ textarea:focus {
   color: var(--muted);
 }
 
+/* ---- Card-First Plugin Hub & Detail View ---- */
+.hub-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.hub-filter-btn {
+  opacity: 0.8;
+}
+
+.hub-filter-btn.active {
+  opacity: 1;
+  border-color: #58a6ff;
+  color: var(--text);
+  background: rgba(88, 166, 255, 0.14);
+}
+
+.plugin-hub-card {
+  cursor: pointer;
+  transition: border-color 0.15s ease, transform 0.12s ease;
+}
+
+.plugin-hub-card:hover {
+  border-color: #58a6ff;
+  transform: translateY(-1px);
+}
+
+.plugin-hub-card:focus-visible {
+  outline: 2px solid #58a6ff;
+  outline-offset: 2px;
+}
+
+.plugin-hub-card.active-plugin {
+  border-color: #2ea043;
+}
+
+.plugin-hub-card.has-update {
+  border-color: #d29922;
+}
+
+.plugin-hub-card.disabled-plugin {
+  opacity: 0.72;
+}
+
+.plugin-desc-clamp {
+  margin: 4px 0 0;
+  font-size: 0.84rem;
+  color: var(--muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.plugin-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  margin-top: auto;
+  flex-wrap: wrap;
+}
+
+.plugin-detail-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 14px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 14px;
+}
+
+.plugin-detail-identity {
+  display: flex;
+  gap: 14px;
+  align-items: flex-start;
+  flex: 1 1 320px;
+}
+
+.plugin-detail-preview {
+  width: 64px;
+  height: 66px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: #ffffff;
+  image-rendering: pixelated;
+  flex-shrink: 0;
+  object-fit: contain;
+}
+
+.plugin-detail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.plugin-detail-section {
+  margin-top: 14px;
+}
+
 /* ---- Generic Declarative Plugin Panels (two_column_tracker) ---- */
 .dynamic-tabs-slot {
   display: contents;
