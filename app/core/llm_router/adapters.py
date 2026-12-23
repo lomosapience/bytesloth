@@ -145,6 +145,48 @@ def is_rate_limit_exception(exc: BaseException) -> bool:
     )
 
 
+def is_transient_provider_error(exc: BaseException) -> bool:
+    """Return True when an error reflects a temporary upstream/network issue rather than a broken model."""
+    if is_rate_limit_exception(exc):
+        return True
+    if isinstance(
+        exc,
+        (
+            TimeoutError,
+            asyncio.TimeoutError,
+            httpx.TimeoutException,
+            httpx.ConnectError,
+            httpx.RemoteProtocolError,
+        ),
+    ):
+        return True
+    status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    if status in {429, 502, 503, 504}:
+        return True
+    low = f"{type(exc).__name__}: {exc}".lower()
+    return any(
+        tok in low
+        for tok in (
+            "502",
+            "503",
+            "504",
+            "unavailable",
+            "high demand",
+            "overloaded",
+            "temporarily unavailable",
+            "connecterror",
+            "connecttimeout",
+            "readtimeout",
+            "timeouterror",
+            "remoteprotocolerror",
+            "networkerror",
+            "connection reset",
+            "broken pipe",
+            "all connection attempts failed",
+        )
+    )
+
+
 def resolve_api_key(
     provider: ProviderSpec,
     env: Mapping[str, str] | None = None,
@@ -385,6 +427,47 @@ class GeminiAdapter:
             cands = getattr(response, "candidates", None)
             if isinstance(cands, (list, tuple)) and cands:
                 finish_reason = getattr(cands[0], "finish_reason", None)
+            rem_timeout = timeout_sec - (time.monotonic() - t_start)
+            if (
+                finish_reason is not None
+                and "MAX_TOKENS" in str(finish_reason).upper()
+                and int(cfg_kwargs["max_output_tokens"]) < 2048
+                and rem_timeout >= 2.5
+            ):
+                cfg_kwargs["max_output_tokens"] = min(
+                    4096, max(2048, int(cfg_kwargs["max_output_tokens"]) * 2)
+                )
+                retry_http = _build_gemini_http_options(types, timeout_sec=rem_timeout)
+                if retry_http is not None:
+                    cfg_kwargs["http_options"] = retry_http
+                try:
+                    coro_boost = asyncio.to_thread(
+                        client.models.generate_content,
+                        model=model_config.model_name,
+                        contents=contents,
+                        config=types.GenerateContentConfig(**cfg_kwargs),
+                    )
+                    response = await asyncio.wait_for(coro_boost, timeout=rem_timeout)
+                except Exception as exc:
+                    err_str = f"{type(exc).__name__}: {exc}"
+                    if is_rate_limit_exception(exc):
+                        retry_sec = parse_retry_after_seconds(None, err_str)
+                        kind = classify_rate_limit_kind(err_str, retry_sec)
+                        raise RateLimitError(
+                            err_str, kind=kind, retry_after_sec=retry_sec
+                        ) from exc
+                    raise ProviderError(err_str) from exc
+                text = (getattr(response, "text", None) or "").strip()
+                if text:
+                    return text
+                parsed = getattr(response, "parsed", None)
+                if parsed is not None:
+                    if hasattr(parsed, "model_dump_json"):
+                        return str(parsed.model_dump_json())
+                    return json.dumps(parsed, ensure_ascii=True)
+                cands = getattr(response, "candidates", None)
+                if isinstance(cands, (list, tuple)) and cands:
+                    finish_reason = getattr(cands[0], "finish_reason", None)
             detail = f" (finish_reason={finish_reason})" if finish_reason is not None else ""
             raise ProviderError(
                 f"Gemini model '{model_config.model_name}' returned empty text{detail}."

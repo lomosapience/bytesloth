@@ -23,6 +23,7 @@ from app.core.llm_router.adapters import (
     classify_rate_limit_kind,
     create_adapter,
     is_rate_limit_exception,
+    is_transient_provider_error,
     parse_retry_after_seconds,
     resolve_api_key,
 )
@@ -639,7 +640,7 @@ class LLMRouter:
         model_id: str,
         *,
         force: bool = False,
-        timeout_sec: float = 10.0,
+        timeout_sec: float = 15.0,
     ) -> dict[str, Any]:
         """Run a 1-letter smoke test against a configured model (skipping already-used/verified models unless forced)."""
         if model_id not in self.config.models:
@@ -676,27 +677,42 @@ class LLMRouter:
                 "Reply with A.",
                 mspec,
                 temperature=0.0,
-                max_output_tokens=16,
+                max_output_tokens=256,
                 timeout_sec=eff_timeout,
                 thinking_level="MINIMAL",
             )
         except Exception as exc:
             latency_ms = int((time.perf_counter() - t0) * 1000)
             err_str = f"{type(exc).__name__}: {exc}"
-            if is_rate_limit_exception(exc):
-                if isinstance(exc, RateLimitError) and exc.kind == "rpd":
-                    self.state.mark_exhausted_until_reset(
-                        model_id, error=err_str, now_utc=now_utc, policy=policy
-                    )
+            if is_rate_limit_exception(exc) or is_transient_provider_error(exc):
+                if is_rate_limit_exception(exc):
+                    if isinstance(exc, RateLimitError) and exc.kind == "rpd":
+                        self.state.mark_exhausted_until_reset(
+                            model_id, error=err_str, now_utc=now_utc, policy=policy
+                        )
+                    else:
+                        cd_sec = (
+                            exc.retry_after_sec
+                            if isinstance(exc, RateLimitError) and exc.retry_after_sec
+                            else mspec.default_cooldown_sec
+                        )
+                        self.state.mark_cooldown(
+                            model_id, cooldown_sec=cd_sec, error=err_str, now_utc=now_utc, policy=policy
+                        )
                 else:
-                    cd_sec = (
-                        exc.retry_after_sec
-                        if isinstance(exc, RateLimitError) and exc.retry_after_sec
-                        else mspec.default_cooldown_sec
-                    )
                     self.state.mark_cooldown(
-                        model_id, cooldown_sec=cd_sec, error=err_str, now_utc=now_utc, policy=policy
+                        model_id,
+                        cooldown_sec=mspec.default_cooldown_sec,
+                        error=err_str,
+                        now_utc=now_utc,
+                        policy=policy,
                     )
+                logger.info(
+                    "LLMRouter smoke test transient error (cooldown only): model='%s' provider='%s' (%s)",
+                    model_id,
+                    mspec.provider,
+                    err_str[:160],
+                )
                 return {
                     "model_id": model_id,
                     "ok": False,
@@ -781,22 +797,29 @@ class LLMRouter:
         provider_id: str | None = None,
         force: bool = False,
         max_concurrency: int = 2,
+        stagger_sec: float = 0.25,
     ) -> dict[str, Any]:
-        """Verify all untested configured models (optionally scoped to one provider)."""
+        """Verify all untested configured models (serialized per provider to avoid Pi connection bursts)."""
         if provider_id is not None and provider_id not in self.config.providers:
             raise KeyError(f"Unknown router provider: {provider_id!r}")
         candidates = [
-            mid
+            (mid, mspec.provider)
             for mid, mspec in self.config.models.items()
             if (provider_id is None or mspec.provider == provider_id)
         ]
         sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+        provider_locks: dict[str, asyncio.Lock] = {}
 
-        async def _run_one(mid: str) -> dict[str, Any]:
-            async with sem:
-                return await self.probe_model(mid, force=force)
+        async def _run_one(mid: str, pid: str) -> dict[str, Any]:
+            plock = provider_locks.setdefault(pid, asyncio.Lock())
+            async with plock:
+                async with sem:
+                    res = await self.probe_model(mid, force=force)
+                if not res.get("skipped") and stagger_sec > 0:
+                    await asyncio.sleep(stagger_sec)
+                return res
 
-        results = list(await asyncio.gather(*[_run_one(mid) for mid in candidates]))
+        results = list(await asyncio.gather(*[_run_one(mid, pid) for mid, pid in candidates]))
         tested = sum(1 for r in results if not r.get("skipped"))
         passed = sum(1 for r in results if not r.get("skipped") and r.get("ok"))
         failed = sum(1 for r in results if not r.get("skipped") and not r.get("ok") and not r.get("transient"))
@@ -815,7 +838,7 @@ class LLMRouter:
         model_name: str,
         *,
         force: bool = False,
-        timeout_sec: float = 10.0,
+        timeout_sec: float = 15.0,
     ) -> dict[str, Any]:
         """Run a 1-letter smoke test on a discovered (not yet configured) remote/local model name."""
         if provider_id not in self.config.providers:
@@ -871,14 +894,14 @@ class LLMRouter:
                 "Reply with A.",
                 temp_spec,
                 temperature=0.0,
-                max_output_tokens=16,
+                max_output_tokens=256,
                 timeout_sec=eff_timeout,
                 thinking_level="MINIMAL",
             )
         except Exception as exc:
             latency_ms = int((time.perf_counter() - t0) * 1000)
             err_str = f"{type(exc).__name__}: {exc}"
-            if is_rate_limit_exception(exc):
+            if is_rate_limit_exception(exc) or is_transient_provider_error(exc):
                 return {
                     "provider": provider_id,
                     "model_name": clean_name,

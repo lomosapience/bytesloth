@@ -478,12 +478,14 @@ def test_unified_plugin_hub_ui_and_preview_sprite_endpoint(tmp_path: Path) -> No
     app = create_app(settings, run_scheduler=False)
 
     with TestClient(app) as client:
-        # 1. Card-first Hub HTML contract & no manual hot-reload button
+        # 1. Card-first Hub HTML contract, cache-busted static assets & no manual hot-reload button
         html = client.get("/").text
         assert 'id="plugin-hub-grid"' in html
         assert 'id="plugin-detail-view"' in html
         assert 'id="hub-filter-bar"' in html
         assert 'id="btn-reload-plugins"' not in html
+        assert '/static/app.js?v=' in html
+        assert '/static/style.css?v=' in html
 
         # 2. Preview PNG endpoint for installed plugin & 404 for unknown plugin
         r_png = client.get("/api/plugins/core_hoodie/preview.png")

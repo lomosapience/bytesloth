@@ -98,6 +98,7 @@ class PluginRegistryClient:
         self.sources_path = sources_path or (
             settings.data_path / "config" / "registry_sources.json"
         )
+        self.cache_path = settings.data_path / "config" / "registry_cache.json"
         self._http_transport = http_transport
 
         self._sources: list[RegistrySource] = []
@@ -107,6 +108,42 @@ class PluginRegistryClient:
         self._repository: str = ""
 
         self._load_or_seed_sources()
+        self._load_cache()
+
+    def _load_cache(self) -> None:
+        if not self.cache_path.exists():
+            return
+        try:
+            raw = json.loads(self.cache_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return
+            loaded: list[RemotePluginEntry] = []
+            for item in raw.get("plugins") or []:
+                if isinstance(item, dict):
+                    try:
+                        loaded.append(RemotePluginEntry.model_validate(item))
+                    except Exception:
+                        continue
+            self._cached_entries = loaded
+            self._last_checked_at = raw.get("last_checked_at")
+            self._repository = str(raw.get("repository") or "")
+        except Exception as exc:
+            logger.debug("Failed to load registry cache %s: %s", self.cache_path, exc)
+
+    def _save_cache(self) -> None:
+        try:
+            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(
+                self.cache_path,
+                {
+                    "version": 1,
+                    "last_checked_at": self._last_checked_at,
+                    "repository": self._repository,
+                    "plugins": [e.model_dump() for e in self._cached_entries],
+                },
+            )
+        except Exception as exc:
+            logger.debug("Failed to save registry cache %s: %s", self.cache_path, exc)
 
     # ---- Source Persistence (`./data/config/registry_sources.json`) ----
 
@@ -233,6 +270,7 @@ class PluginRegistryClient:
             self._cached_entries = fetched
             self._repository = repo_name
             self._last_error = "; ".join(errors) if errors else None
+            self._save_cache()
         else:
             self._last_error = "; ".join(errors)
 

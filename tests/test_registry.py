@@ -472,3 +472,11 @@ def test_local_evolved_plugins_and_sprites_never_conflict_with_remote_updates(tm
         assert body["skipped_local"] == ["my_plug"]
         assert pm.get_plugin("my_plug").manifest.version == "1.0.5"
         assert "1.0.0" in (builtin_dir / "plugin.yaml").read_text(encoding="utf-8")
+        assert (data_dir / "config" / "registry_cache.json").is_file()
+
+    # Fresh PluginRegistryClient restores cached catalog & timestamp across container restarts
+    restarted_client = PluginRegistryClient(settings, pm, http_transport=httpx.MockTransport(handler))
+    cached_payload = restarted_client.get_registry_payload()
+    assert cached_payload["last_checked_at"] == reg_body["last_checked_at"]
+    assert len(cached_payload["plugins"]) == 1
+    assert cached_payload["plugins"][0]["id"] == "my_plug"

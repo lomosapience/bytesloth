@@ -1376,7 +1376,7 @@ def test_one_letter_smoke_verification_skips_used_hides_failed_and_api_routes(
 
     # probe_raw_model caches failures and skips repeated probe unless force=True
     probe_adapter = _ScriptedAdapter("raw")
-    probe_adapter.queue_error("broken/free", RuntimeError("502 upstream gone"))
+    probe_adapter.queue_error("broken/free", RuntimeError("404 model not found"))
     raw_router = LLMRouter(
         LLMRouterConfig(
             providers={"p1": ProviderSpec(type="openai_compatible", base_url="https://x.test/v1")},
@@ -1496,3 +1496,89 @@ def test_one_letter_smoke_verification_skips_used_hides_failed_and_api_routes(
         assert r_re.status_code == 200
         assert r_re.json()["ok"] is True
         assert r_re.json()["pool_router"]["models"]["bad-remote"]["status"] == "ready"
+
+
+def test_transient_probe_classification_gemini_max_tokens_boost_and_stale_error_clear(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+    from app.core.llm_router import GeminiAdapter, is_transient_provider_error
+
+    # 1. Transient error detector catches 503/ConnectError/TimeoutError, ignores 404
+    assert is_transient_provider_error(RuntimeError("503 UNAVAILABLE high demand")) is True
+    assert is_transient_provider_error(httpx.ConnectError("All connection attempts failed")) is True
+    assert is_transient_provider_error(TimeoutError("timed out")) is True
+    assert is_transient_provider_error(RuntimeError("404 NOT_FOUND model missing")) is False
+
+    # 2. probe_model + probe_raw_model pass max_output_tokens=256 & keep verified_ok=None on transient errors
+    seen_tokens: list[int] = []
+
+    class _ProbeSpyAdapter:
+        def __init__(self) -> None:
+            self.fail_mode = "503"
+
+        async def generate(
+            self,
+            prompt: str,
+            system_prompt: str,
+            model_config: ModelSpec,
+            **kwargs: Any,
+        ) -> str:
+            seen_tokens.append(int(kwargs.get("max_output_tokens", 0)))
+            if self.fail_mode == "503":
+                raise RuntimeError("503 UNAVAILABLE temporary spike")
+            if self.fail_mode == "connect":
+                raise httpx.ConnectError("All connection attempts failed")
+            return "A"
+
+    spy = _ProbeSpyAdapter()
+    cfg = LLMRouterConfig(
+        providers={"p1": ProviderSpec(type="openai_compatible", base_url="https://x.test/v1")},
+        models={"m1": ModelSpec(provider="p1", model_name="m1")},
+        pools={"pulse": PoolSpec(models=["m1"])},
+    )
+    clock = _MutableClock(datetime(2026, 12, 23, 20, 0, tzinfo=timezone.utc))
+    router = LLMRouter(cfg, state_path=tmp_path / "state.json", adapters={"p1": spy}, clock=clock)
+
+    res_503 = asyncio.run(router.probe_model("m1"))
+    assert res_503["transient"] is True and res_503["ok"] is False
+    assert seen_tokens == [256]
+    assert router.state.effective_verified_ok("m1") is None
+    assert router.get_status_payload()["models"]["m1"]["status"] == "cooldown"
+
+    spy.fail_mode = "connect"
+    res_raw = asyncio.run(router.probe_raw_model("p1", "raw/free"))
+    assert res_raw["transient"] is True
+    assert router.state.get_discovered_probe("p1", "raw/free") is None
+
+    # 3. Expiring cooldown automatically clears stale last_error (unless verification permanently failed)
+    clock.advance(seconds=65)
+    st_after = router.get_status_payload()["models"]["m1"]
+    assert st_after["status"] == "ready"
+    assert st_after["last_error"] is None
+
+    # 4. GeminiAdapter retries once with boosted max_output_tokens on finish_reason=MAX_TOKENS empty text
+    sent_max_tokens: list[int] = []
+
+    class _FakeModels:
+        def generate_content(self, *, model: str, contents: Any, config: Any) -> Any:
+            sent_max_tokens.append(int(config.max_output_tokens))
+            if int(config.max_output_tokens) < 2048:
+                return SimpleNamespace(
+                    text="",
+                    parsed=None,
+                    candidates=[SimpleNamespace(finish_reason="FinishReason.MAX_TOKENS")],
+                )
+            return SimpleNamespace(text="A", parsed=None, candidates=[])
+
+    g_adapter = GeminiAdapter(
+        ProviderSpec(type="gemini", api_key_env="GEMINI_API_KEY"),
+        env={"GEMINI_API_KEY": "test-gem-key"},
+    )
+    g_adapter._clients["test-gem-key"] = SimpleNamespace(models=_FakeModels())
+    g_mspec = ModelSpec(provider="gemini_free", model_name="gemini-4-hydrogen")
+    out = asyncio.run(
+        g_adapter.generate("Reply A", "Sys", g_mspec, max_output_tokens=256, timeout_sec=15.0)
+    )
+    assert out == "A"
+    assert sent_max_tokens == [256, 2048]

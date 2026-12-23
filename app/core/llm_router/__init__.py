@@ -10,6 +10,7 @@ from app.core.llm_router.adapters import (
     RateLimitError,
     RateLimitKind,
     classify_rate_limit_kind,
+    is_transient_provider_error,
 )
 from app.core.llm_router.config import (
     DEFAULT_POOL_BUDGETS,
@@ -57,6 +58,7 @@ __all__ = [
     "classify_rate_limit_kind",
     "compute_reset_window",
     "estimate_input_tokens",
+    "is_transient_provider_error",
     "load_router_config",
     "save_router_config",
 ]
