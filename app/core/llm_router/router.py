@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -365,6 +366,9 @@ class LLMRouter:
             rem = self.state.cooldown_remaining_sec(model_id, now_utc, policy)
             return f"in cooldown ({rem}s remaining)"
 
+        if self.state.is_verification_failed(model_id):
+            return "failed smoke test (re-test to re-enable)"
+
         max_in = mspec.effective_max_input_tokens()
         if max_in is not None and est_tokens > max_in:
             return f"estimated input {est_tokens} tokens exceeds limit {max_in} (tpm={mspec.tpm})"
@@ -630,6 +634,293 @@ class LLMRouter:
             remaining_rpd=resp.remaining_rpd,
         )
 
+    async def probe_model(
+        self,
+        model_id: str,
+        *,
+        force: bool = False,
+        timeout_sec: float = 10.0,
+    ) -> dict[str, Any]:
+        """Run a 1-letter smoke test against a configured model (skipping already-used/verified models unless forced)."""
+        if model_id not in self.config.models:
+            raise KeyError(f"Unknown router model: {model_id!r}")
+        mspec = self.config.models[model_id]
+        pspec = self.config.providers[mspec.provider]
+        if not force and not self.state.needs_verification(model_id):
+            eff = self.state.effective_verified_ok(model_id)
+            if eff is True:
+                return {"model_id": model_id, "ok": True, "skipped": True, "reason": "already_verified"}
+            return {
+                "model_id": model_id,
+                "ok": False,
+                "skipped": True,
+                "reason": "previously_failed",
+                "error": self.state._model_state(model_id).verified_error,
+            }
+        if not pspec.enabled or not mspec.enabled or not self._provider_has_credentials(mspec.provider):
+            return {
+                "model_id": model_id,
+                "ok": False,
+                "skipped": True,
+                "reason": "disabled_or_missing_credentials",
+            }
+
+        adapter = self._adapters[mspec.provider]
+        now_utc = self._now_utc()
+        policy = self.config.effective_reset_policy(mspec.provider)
+        eff_timeout = min(float(timeout_sec), float(pspec.timeout_sec))
+        t0 = time.perf_counter()
+        try:
+            text = await adapter.generate(
+                "Reply with the single letter A.",
+                "Reply with A.",
+                mspec,
+                temperature=0.0,
+                max_output_tokens=16,
+                timeout_sec=eff_timeout,
+                thinking_level="MINIMAL",
+            )
+        except Exception as exc:
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            err_str = f"{type(exc).__name__}: {exc}"
+            if is_rate_limit_exception(exc):
+                if isinstance(exc, RateLimitError) and exc.kind == "rpd":
+                    self.state.mark_exhausted_until_reset(
+                        model_id, error=err_str, now_utc=now_utc, policy=policy
+                    )
+                else:
+                    cd_sec = (
+                        exc.retry_after_sec
+                        if isinstance(exc, RateLimitError) and exc.retry_after_sec
+                        else mspec.default_cooldown_sec
+                    )
+                    self.state.mark_cooldown(
+                        model_id, cooldown_sec=cd_sec, error=err_str, now_utc=now_utc, policy=policy
+                    )
+                return {
+                    "model_id": model_id,
+                    "ok": False,
+                    "skipped": False,
+                    "transient": True,
+                    "latency_ms": latency_ms,
+                    "error": err_str[:220],
+                }
+            self.state.record_verification(model_id, ok=False, error=err_str, now_utc=now_utc)
+            self.state.record_discovered_probe(
+                mspec.provider,
+                mspec.model_name,
+                ok=False,
+                error=err_str,
+                latency_ms=latency_ms,
+                now_utc=now_utc,
+            )
+            logger.warning(
+                "LLMRouter smoke test FAILED: model='%s' provider='%s' (%s)",
+                model_id,
+                mspec.provider,
+                err_str[:180],
+            )
+            return {
+                "model_id": model_id,
+                "ok": False,
+                "skipped": False,
+                "transient": False,
+                "latency_ms": latency_ms,
+                "error": err_str[:220],
+            }
+
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        clean_sample = str(text or "").strip()
+        if not clean_sample:
+            err_str = "ProviderError: Smoke test returned empty response."
+            self.state.record_verification(model_id, ok=False, error=err_str, now_utc=now_utc)
+            self.state.record_discovered_probe(
+                mspec.provider,
+                mspec.model_name,
+                ok=False,
+                error=err_str,
+                latency_ms=latency_ms,
+                now_utc=now_utc,
+            )
+            return {
+                "model_id": model_id,
+                "ok": False,
+                "skipped": False,
+                "transient": False,
+                "latency_ms": latency_ms,
+                "error": err_str,
+            }
+
+        self.state.record_verification(model_id, ok=True, now_utc=now_utc)
+        self.state.record_discovered_probe(
+            mspec.provider,
+            mspec.model_name,
+            ok=True,
+            error=None,
+            latency_ms=latency_ms,
+            now_utc=now_utc,
+        )
+        logger.info(
+            "LLMRouter smoke test OK: model='%s' provider='%s' latency=%dms sample=%r",
+            model_id,
+            mspec.provider,
+            latency_ms,
+            clean_sample[:24],
+        )
+        return {
+            "model_id": model_id,
+            "ok": True,
+            "skipped": False,
+            "latency_ms": latency_ms,
+            "sample": clean_sample[:24],
+        }
+
+    async def verify_untested_models(
+        self,
+        *,
+        provider_id: str | None = None,
+        force: bool = False,
+        max_concurrency: int = 2,
+    ) -> dict[str, Any]:
+        """Verify all untested configured models (optionally scoped to one provider)."""
+        if provider_id is not None and provider_id not in self.config.providers:
+            raise KeyError(f"Unknown router provider: {provider_id!r}")
+        candidates = [
+            mid
+            for mid, mspec in self.config.models.items()
+            if (provider_id is None or mspec.provider == provider_id)
+        ]
+        sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+
+        async def _run_one(mid: str) -> dict[str, Any]:
+            async with sem:
+                return await self.probe_model(mid, force=force)
+
+        results = list(await asyncio.gather(*[_run_one(mid) for mid in candidates]))
+        tested = sum(1 for r in results if not r.get("skipped"))
+        passed = sum(1 for r in results if not r.get("skipped") and r.get("ok"))
+        failed = sum(1 for r in results if not r.get("skipped") and not r.get("ok") and not r.get("transient"))
+        skipped = sum(1 for r in results if r.get("skipped"))
+        return {
+            "tested": tested,
+            "passed": passed,
+            "failed": failed,
+            "skipped": skipped,
+            "results": results,
+        }
+
+    async def probe_raw_model(
+        self,
+        provider_id: str,
+        model_name: str,
+        *,
+        force: bool = False,
+        timeout_sec: float = 10.0,
+    ) -> dict[str, Any]:
+        """Run a 1-letter smoke test on a discovered (not yet configured) remote/local model name."""
+        if provider_id not in self.config.providers:
+            raise KeyError(f"Unknown router provider: {provider_id!r}")
+        clean_name = str(model_name or "").strip()
+        if not clean_name:
+            raise ValueError("Model name cannot be empty.")
+
+        for mid, mspec in self.config.models.items():
+            if mspec.provider == provider_id and mspec.model_name == clean_name and not force:
+                eff = self.state.effective_verified_ok(mid)
+                if eff is True:
+                    return {
+                        "provider": provider_id,
+                        "model_name": clean_name,
+                        "ok": True,
+                        "skipped": True,
+                        "reason": "already_verified",
+                    }
+                if eff is False:
+                    return {
+                        "provider": provider_id,
+                        "model_name": clean_name,
+                        "ok": False,
+                        "skipped": True,
+                        "reason": "previously_failed",
+                        "error": self.state._model_state(mid).verified_error,
+                    }
+
+        if not force:
+            cached = self.state.get_discovered_probe(provider_id, clean_name)
+            if cached is not None:
+                return {**cached, "skipped": True, "reason": "cached"}
+
+        pspec = self.config.providers[provider_id]
+        if not pspec.enabled or not self._provider_has_credentials(provider_id):
+            return {
+                "provider": provider_id,
+                "model_name": clean_name,
+                "ok": False,
+                "skipped": True,
+                "reason": "disabled_or_missing_credentials",
+            }
+
+        adapter = self._adapters[provider_id]
+        temp_spec = ModelSpec(provider=provider_id, model_name=clean_name)
+        now_utc = self._now_utc()
+        eff_timeout = min(float(timeout_sec), float(pspec.timeout_sec))
+        t0 = time.perf_counter()
+        try:
+            text = await adapter.generate(
+                "Reply with the single letter A.",
+                "Reply with A.",
+                temp_spec,
+                temperature=0.0,
+                max_output_tokens=16,
+                timeout_sec=eff_timeout,
+                thinking_level="MINIMAL",
+            )
+        except Exception as exc:
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            err_str = f"{type(exc).__name__}: {exc}"
+            if is_rate_limit_exception(exc):
+                return {
+                    "provider": provider_id,
+                    "model_name": clean_name,
+                    "ok": False,
+                    "skipped": False,
+                    "transient": True,
+                    "latency_ms": latency_ms,
+                    "error": err_str[:220],
+                }
+            entry = self.state.record_discovered_probe(
+                provider_id,
+                clean_name,
+                ok=False,
+                error=err_str,
+                latency_ms=latency_ms,
+                now_utc=now_utc,
+            )
+            return {**entry, "skipped": False, "transient": False}
+
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        clean_sample = str(text or "").strip()
+        if not clean_sample:
+            entry = self.state.record_discovered_probe(
+                provider_id,
+                clean_name,
+                ok=False,
+                error="ProviderError: Smoke test returned empty response.",
+                latency_ms=latency_ms,
+                now_utc=now_utc,
+            )
+            return {**entry, "skipped": False, "transient": False}
+
+        entry = self.state.record_discovered_probe(
+            provider_id,
+            clean_name,
+            ok=True,
+            error=None,
+            latency_ms=latency_ms,
+            now_utc=now_utc,
+        )
+        return {**entry, "skipped": False, "sample": clean_sample[:24]}
+
     def get_status_payload(self) -> dict[str, Any]:
         """Return lightweight status telemetry for all configured providers, models, and pools."""
         now_utc = self._now_utc()
@@ -642,6 +933,7 @@ class LLMRouter:
                 "api_key_env": pspec.api_key_env,
                 "timeout_sec": pspec.timeout_sec,
                 "extra_headers": dict(pspec.extra_headers),
+                "extra_body": dict(pspec.extra_body),
                 "reset_policy": pspec.reset_policy.model_dump() if pspec.reset_policy else None,
                 "enabled": pspec.enabled,
                 "credentials_ready": self._provider_has_credentials(pid),
@@ -667,6 +959,7 @@ class LLMRouter:
                 "provider_enabled": bool(pspec.enabled),
                 "supports_vision": mspec.supports_vision,
                 "default_cooldown_sec": mspec.default_cooldown_sec,
+                "extra_body": dict(mspec.extra_body),
                 "credentials_ready": self._provider_has_credentials(mspec.provider),
                 "limits": {
                     "rpm": mspec.rpm,
@@ -711,4 +1004,5 @@ class LLMRouter:
             "providers": providers_status,
             "pools": pools_status,
             "models": models_status,
+            "discovered_probes": self.state.list_discovered_probes(),
         }

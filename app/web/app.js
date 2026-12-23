@@ -63,6 +63,7 @@
   const rprovResetTzInput = document.getElementById("rprov-reset-tz");
   const rprovResetTimeInput = document.getElementById("rprov-reset-time");
   const rprovExtraHeadersInput = document.getElementById("rprov-extra-headers");
+  const rprovExtraBodyInput = document.getElementById("rprov-extra-body");
   const btnSaveRouterProvider = document.getElementById("btn-save-router-provider");
 
   const routerProviderDetail = document.getElementById("router-provider-detail");
@@ -72,10 +73,13 @@
 
   const routerProviderModelsView = document.getElementById("router-provider-models-view");
   const routerProviderModelsTitle = document.getElementById("router-provider-models-title");
+  const btnProviderVerifyModels = document.getElementById("btn-provider-verify-models");
   const btnProviderFetchModels = document.getElementById("btn-provider-fetch-models");
   const btnProviderAddModel = document.getElementById("btn-provider-add-model");
   const routerProviderDiscoveredBox = document.getElementById("router-provider-discovered-box");
   const routerDiscoveredFilter = document.getElementById("router-discovered-filter");
+  const btnProbeDiscovered = document.getElementById("btn-probe-discovered");
+  const chkShowFailedDiscovered = document.getElementById("chk-show-failed-discovered");
   const btnCloseDiscovered = document.getElementById("btn-close-discovered");
   const routerDiscoveredList = document.getElementById("router-discovered-list");
   const routerProviderModelsList = document.getElementById("router-provider-models-list");
@@ -109,6 +113,7 @@
   const rprovEditResetTzInput = document.getElementById("rprov-edit-reset-tz");
   const rprovEditResetTimeInput = document.getElementById("rprov-edit-reset-time");
   const rprovEditExtraHeadersInput = document.getElementById("rprov-edit-extra-headers");
+  const rprovEditExtraBodyInput = document.getElementById("rprov-edit-extra-body");
   const btnSaveProviderEdit = document.getElementById("btn-save-provider-edit");
 
   // Soul & Memory DOM
@@ -1680,6 +1685,26 @@
       .join("\n");
   }
 
+  function parseExtraBodyJson(raw) {
+    const clean = String(raw || "").trim();
+    if (!clean) return {};
+    let parsed;
+    try {
+      parsed = JSON.parse(clean);
+    } catch (err) {
+      throw new Error(`Invalid Extra Body JSON: ${err.message}`);
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Extra Body must be a JSON object (e.g. {\"reasoning\": {\"effort\": \"low\"}}).");
+    }
+    return parsed;
+  }
+
+  function formatExtraBodyJson(bodyObj) {
+    if (!bodyObj || typeof bodyObj !== "object" || !Object.keys(bodyObj).length) return "";
+    return JSON.stringify(bodyObj, null, 2);
+  }
+
   let selectedProviderId = null;
   let providerPanelMode = "models"; // "models" | "add-model" | "settings"
   let showAddProviderPanel = false;
@@ -1689,6 +1714,9 @@
   let confirmDeleteModelId = null;
   const providerPingResults = {};
   const providerDiscoveredModels = {};
+  const showFailedModelsByProvider = new Set();
+  let showFailedDiscovered = false;
+  let lastVisibleDiscoveredNames = [];
   let discoveredFilterText = "";
   let addModelIdTouched = false;
 
@@ -1703,6 +1731,7 @@
       api_key_env: "",
       reset_tz: "",
       reset_time: "",
+      extra_body: {},
     },
     {
       id: "openrouter",
@@ -1714,6 +1743,7 @@
       api_key_env: "OPENROUTER_API_KEY",
       reset_tz: "UTC",
       reset_time: "00:00",
+      extra_body: { reasoning: { effort: "low" } },
     },
     {
       id: "groq",
@@ -1808,7 +1838,12 @@
     if (rprovResetTzInput) rprovResetTzInput.value = preset.reset_tz || "";
     if (rprovResetTimeInput) rprovResetTimeInput.value = preset.reset_time || "";
     if (rprovExtraHeadersInput) rprovExtraHeadersInput.value = "";
-    if (rprovAdvancedDetails) rprovAdvancedDetails.open = Boolean(preset.reset_tz);
+    if (rprovExtraBodyInput) rprovExtraBodyInput.value = formatExtraBodyJson(preset.extra_body);
+    if (rprovAdvancedDetails) {
+      rprovAdvancedDetails.open = Boolean(
+        preset.reset_tz || (preset.extra_body && Object.keys(preset.extra_body).length)
+      );
+    }
     updateProtocolPlaceholders(preset.type, rprovBaseUrlInput, rprovApiKeyEnvInput);
     renderProviderPresets();
   }
@@ -1911,10 +1946,12 @@
     if (rprovEditResetTzInput) rprovEditResetTzInput.value = prov.reset_policy?.timezone || "";
     if (rprovEditResetTimeInput) rprovEditResetTimeInput.value = prov.reset_policy?.reset_time || "";
     if (rprovEditExtraHeadersInput) rprovEditExtraHeadersInput.value = formatExtraHeadersText(prov.extra_headers);
+    if (rprovEditExtraBodyInput) rprovEditExtraBodyInput.value = formatExtraBodyJson(prov.extra_body);
     if (rprovEditAdvancedDetails) {
       rprovEditAdvancedDetails.open = Boolean(
         prov.reset_policy?.timezone ||
           (prov.extra_headers && Object.keys(prov.extra_headers).length) ||
+          (prov.extra_body && Object.keys(prov.extra_body).length) ||
           (prov.timeout_sec && prov.timeout_sec !== 15)
       );
     }
@@ -2014,44 +2051,96 @@
     const discovered = providerDiscoveredModels[providerId];
     if (!Array.isArray(discovered) || !discovered.length) {
       routerProviderDiscoveredBox.style.display = "none";
+      lastVisibleDiscoveredNames = [];
       return;
     }
     routerProviderDiscoveredBox.style.display = "block";
     if (routerDiscoveredFilter && routerDiscoveredFilter.value !== discoveredFilterText) {
       routerDiscoveredFilter.value = discoveredFilterText;
     }
-    const existingRemoteNames = new Set(
-      Object.values(poolRouterCache?.models || {})
-        .filter((m) => m.provider === providerId)
-        .map((m) => String(m.model_name || "").trim())
-    );
+    if (chkShowFailedDiscovered) {
+      chkShowFailedDiscovered.checked = showFailedDiscovered;
+    }
+    const existingByRemote = new Map();
+    Object.values(poolRouterCache?.models || {})
+      .filter((m) => m.provider === providerId)
+      .forEach((m) => {
+        existingByRemote.set(String(m.model_name || "").trim(), m);
+      });
+    const probesMap = poolRouterCache?.discovered_probes || {};
     const q = discoveredFilterText.trim().toLowerCase();
-    const filtered = q
+    const matched = q
       ? discovered.filter((name) => String(name).toLowerCase().includes(q))
       : discovered;
 
-    if (!filtered.length) {
-      routerDiscoveredList.innerHTML = '<p class="muted" style="margin:4px 0;">No discovered models match that filter.</p>';
+    let hiddenFailedCount = 0;
+    const visible = [];
+    for (const name of matched) {
+      const existing = existingByRemote.get(name);
+      const probe = probesMap[`${providerId}::${name}`];
+      const isFailed =
+        existing ? existing.status === "unverified_failed" || existing.verified_ok === false : probe?.ok === false;
+      if (isFailed && !showFailedDiscovered) {
+        hiddenFailedCount += 1;
+        continue;
+      }
+      visible.push({ name, existing, probe, isFailed });
+    }
+    lastVisibleDiscoveredNames = visible.slice(0, 10).map((x) => x.name);
+
+    if (!visible.length) {
+      routerDiscoveredList.innerHTML =
+        hiddenFailedCount > 0
+          ? `<p class="muted" style="margin:4px 0;">All ${hiddenFailedCount} matching model(s) failed smoke tests. Enable <strong>Show Failed</strong> to inspect.</p>`
+          : '<p class="muted" style="margin:4px 0;">No discovered models match that filter.</p>';
       return;
     }
 
-    routerDiscoveredList.innerHTML = filtered
+    routerDiscoveredList.innerHTML = visible
       .slice(0, 80)
-      .map((name) => {
-        const added = existingRemoteNames.has(name);
-        const actionHtml = added
+      .map(({ name, existing, probe, isFailed }) => {
+        let statusTag = "";
+        if (existing?.verified_ok === true || (!isFailed && probe?.ok === true)) {
+          statusTag = '<span class="tag status-online">Verified</span>';
+        } else if (isFailed) {
+          const errTip = existing?.verified_error || probe?.error || "Smoke test failed";
+          statusTag = `<span class="tag status-disabled" title="${escapeHtml(errTip)}">Failed</span>`;
+        }
+        const probeBtnLabel = probe || existing?.verified_ok != null ? "Re-test" : "Test";
+        const probeBtn = `<button type="button" class="btn btn-secondary btn-sm btn-probe-single-discovered" data-name="${escapeHtml(name)}">${probeBtnLabel}</button>`;
+        const addBtnHtml = existing
           ? '<span class="tag status-online">Added</span>'
           : `<button type="button" class="btn btn-secondary btn-sm btn-pick-discovered-model" data-name="${escapeHtml(name)}">+ Add</button>`;
         return `
           <div class="discovered-model-row">
             <code>${escapeHtml(name)}</code>
-            ${actionHtml}
+            <div class="btn-row">${statusTag}${probeBtn}${addBtnHtml}</div>
           </div>`;
       })
       .join("");
 
     routerDiscoveredList.querySelectorAll(".btn-pick-discovered-model").forEach((btn) => {
       btn.addEventListener("click", () => openAddModelView(btn.dataset.name));
+    });
+    routerDiscoveredList.querySelectorAll(".btn-probe-single-discovered").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mname = btn.dataset.name;
+        runAction(
+          async () => {
+            const res = await apiJson(
+              `/api/llm-router/providers/${encodeURIComponent(providerId)}/probe-discovered`,
+              {
+                method: "POST",
+                body: JSON.stringify({ models: [mname], force: true }),
+              }
+            );
+            const first = (res.results || [])[0] || {};
+            return first;
+          },
+          `Tested '${mname}'`,
+          { button: btn, busyLabel: "Testing..." }
+        );
+      });
     });
   }
 
@@ -2060,9 +2149,21 @@
     const modelsMap = poolRouter?.models || {};
     const poolEntries = Object.entries(poolRouter?.pools || {});
     const provModels = Object.entries(modelsMap).filter(([_mid, m]) => m.provider === providerId);
+    const failedModels = provModels.filter(
+      ([_mid, m]) => m.status === "unverified_failed" || m.verified_ok === false
+    );
+    const showFailed = showFailedModelsByProvider.has(providerId);
+    const displayedModels = showFailed
+      ? provModels
+      : provModels.filter(
+          ([_mid, m]) => !(m.status === "unverified_failed" || m.verified_ok === false)
+        );
 
     if (routerProviderModelsTitle) {
-      routerProviderModelsTitle.textContent = `Models for ${providerId} (${provModels.length})`;
+      const hiddenNote = failedModels.length
+        ? ` · ${failedModels.length} failed`
+        : "";
+      routerProviderModelsTitle.textContent = `Models for ${providerId} (${displayedModels.length}${hiddenNote})`;
     }
 
     if (!provModels.length) {
@@ -2071,16 +2172,37 @@
       return;
     }
 
-    routerProviderModelsList.innerHTML = provModels
+    const failedToggleBar =
+      failedModels.length > 0
+        ? `
+          <div class="btn-row" style="justify-content:space-between;align-items:center;">
+            <span class="muted" style="font-size:0.8rem;">${failedModels.length} model(s) failed the 1-letter smoke test and are excluded from routing.</span>
+            <button type="button" class="btn btn-secondary btn-sm btn-toggle-failed-models">${showFailed ? `Hide Failed (${failedModels.length})` : `Show Failed (${failedModels.length})`}</button>
+          </div>`
+        : "";
+
+    const cardsHtml = displayedModels
       .map(([mid, m]) => {
         const lim = m.limits || {};
-        const st = m.enabled === false ? "disabled" : m.credentials_ready === false ? "no-key" : m.status || "ready";
+        const st =
+          m.enabled === false
+            ? "disabled"
+            : m.credentials_ready === false
+              ? "no-key"
+              : m.status || "ready";
         const statusCls =
           st === "ready"
             ? "status-online"
             : st === "cooldown"
               ? "status-cooldown"
               : "status-disabled";
+        const statusLabel = st === "unverified_failed" ? "failed test" : st;
+        const verifyTag =
+          m.verified_ok === true
+            ? '<span class="tag status-online">verified</span>'
+            : m.verified_ok === false
+              ? ""
+              : '<span class="tag">untested</span>';
         const quotaParts = [
           lim.rpm != null ? `${lim.rpm} RPM` : "RPM unlim",
           lim.tpm != null ? `${Math.round(lim.tpm / 1000)}K TPM` : "TPM unlim",
@@ -2094,8 +2216,9 @@
         const memberPoolsHtml = memberPoolNames
           .map((pname) => `<span class="tag">${escapeHtml(pname)}</span>`)
           .join("");
-        const errLine = m.last_error
-          ? `<div class="date-event-reason vitals-warn">Last error: ${escapeHtml(m.last_error)}</div>`
+        const errText = m.verified_ok === false ? m.verified_error || m.last_error : m.last_error;
+        const errLine = errText
+          ? `<div class="date-event-reason vitals-warn">Last error: ${escapeHtml(errText)}</div>`
           : "";
         const isExpanded = expandedModelId === mid;
 
@@ -2176,14 +2299,16 @@
             </form>`;
         }
 
+        const testBtnLabel = m.verified_ok === false ? "Re-test" : "Test";
         return `
-          <article class="plugin-card ${m.enabled === false ? "disabled-plugin" : ""}">
+          <article class="plugin-card ${m.enabled === false || m.verified_ok === false ? "disabled-plugin" : ""}">
             <div class="plugin-card-top">
               <div>
                 <div class="plugin-title-row">
                   <h3><code>${escapeHtml(mid)}</code></h3>
                   <span class="tag tag-frame">${escapeHtml(m.model_name || mid)}</span>
-                  <span class="tag ${statusCls}">${escapeHtml(st)}</span>
+                  <span class="tag ${statusCls}">${escapeHtml(statusLabel)}</span>
+                  ${verifyTag}
                   ${m.supports_vision !== false ? '<span class="tag">vision</span>' : ""}
                 </div>
                 <p class="plugin-desc">
@@ -2193,6 +2318,7 @@
                 ${errLine}
               </div>
               <div class="plugin-actions">
+                <button type="button" class="btn btn-secondary btn-sm btn-verify-model" data-id="${escapeHtml(mid)}">${testBtnLabel}</button>
                 <label class="toggle-label">
                   <input type="checkbox" class="router-model-enable-toggle" data-id="${escapeHtml(mid)}" ${m.model_enabled !== false ? "checked" : ""} />
                   <span>${m.model_enabled !== false ? "Enabled" : "Disabled"}</span>
@@ -2204,6 +2330,50 @@
           </article>`;
       })
       .join("");
+
+    routerProviderModelsList.innerHTML =
+      failedToggleBar +
+      (cardsHtml ||
+        '<p class="muted">All configured models on this provider failed smoke tests. Click <strong>Show Failed</strong> above to inspect or re-test them.</p>');
+
+    routerProviderModelsList.querySelector(".btn-toggle-failed-models")?.addEventListener("click", () => {
+      if (showFailedModelsByProvider.has(providerId)) {
+        showFailedModelsByProvider.delete(providerId);
+      } else {
+        showFailedModelsByProvider.add(providerId);
+      }
+      renderProviderModelsList(providerId, poolRouterCache);
+    });
+
+    routerProviderModelsList.querySelectorAll(".btn-verify-model").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mid = btn.dataset.id;
+        withButtonLoading(
+          btn,
+          async () => {
+            setBusy(true);
+            try {
+              const res = await apiJson(
+                `/api/llm-router/models/${encodeURIComponent(mid)}/verify?force=true`,
+                { method: "POST" }
+              );
+              await syncAll({ forceDomRefresh: true });
+              const r = res.result || {};
+              showToast(
+                r.ok
+                  ? `Smoke test OK '${mid}': ${r.latency_ms}ms ("${r.sample || "A"}")`
+                  : `Smoke test FAILED '${mid}': ${r.error || "failed"}`
+              );
+            } catch (err) {
+              showToast(`Verify failed: ${err.message}`);
+            } finally {
+              setBusy(false);
+            }
+          },
+          "Testing..."
+        );
+      });
+    });
 
     routerProviderModelsList.querySelectorAll(".router-model-enable-toggle").forEach((chk) => {
       chk.addEventListener("change", () => {
@@ -2226,6 +2396,7 @@
                 default_cooldown_sec: m.default_cooldown_sec ?? 60,
                 enabled: chk.checked,
                 pools: null,
+                extra_body: m.extra_body || {},
               }),
             }),
           `Model '${mid}' ${chk.checked ? "enabled" : "disabled"}`
@@ -2319,6 +2490,7 @@
                 default_cooldown_sec: cdRaw ? Number(cdRaw) : 60,
                 enabled: m.model_enabled !== false,
                 pools,
+                extra_body: m.extra_body || {},
               }),
             });
             expandedModelId = null;
@@ -2392,6 +2564,7 @@
                 api_key_env: p.api_key_env || "",
                 timeout_sec: p.timeout_sec ?? 15,
                 extra_headers: p.extra_headers || {},
+                extra_body: p.extra_body || {},
                 reset_policy: p.reset_policy || null,
                 enabled: chkEnabled.checked,
               }),
@@ -2695,9 +2868,14 @@
           const fallbackBadge = pool.fallback_pool
             ? `<span class="tag">&rarr; ${escapeHtml(pool.fallback_pool)}</span>`
             : '<span class="tag">terminal pool</span>';
+          let failedPoolModels = 0;
           const chips = (pool.models || [])
             .map((mid) => {
               const m = modelsMap[mid] || {};
+              if (m.status === "unverified_failed" || m.verified_ok === false) {
+                failedPoolModels += 1;
+                return "";
+              }
               const st = m.enabled === false ? "disabled" : m.credentials_ready === false ? "no-key" : m.status || "ready";
               const statusCls =
                 st === "ready"
@@ -2730,7 +2908,11 @@
               }
               return `<button type="button" class="tag router-pool-chip-btn ${statusCls}" data-provider="${escapeHtml(m.provider || "")}" data-model="${escapeHtml(mid)}" title="${escapeHtml(tipParts.join(" | "))}">${escapeHtml(mid)} &middot; ${escapeHtml(rpdStr)}${tpmTag} [${escapeHtml(note)}]</button>`;
             })
-            .join("");
+            .filter(Boolean)
+            .join("") +
+            (failedPoolModels > 0
+              ? `<span class="tag status-disabled" title="Hidden failed smoke-test models (inspect inside Provider panel)">+${failedPoolModels} failed</span>`
+              : "");
 
           const readyCount = Number(pool.ready_models ?? 0);
           const totalCount = Number(pool.total_models ?? 0);
@@ -3986,7 +4168,11 @@
                     >${escapeHtml(act.label)}</button>
                   `
                 )
-                .join("");
+                .filter(Boolean)
+            .join("") +
+            (failedPoolModels > 0
+              ? `<span class="tag status-disabled" title="Hidden failed smoke-test models (inspect inside Provider panel)">+${failedPoolModels} failed</span>`
+              : "");
               return `
                 <div class="tracker-sub-row">
                   <div>
@@ -4845,6 +5031,13 @@
       const reset_policy = tz
         ? { timezone: tz, reset_time: rt || "00:00", buffer_minutes: 1 }
         : null;
+      let extra_body = {};
+      try {
+        extra_body = parseExtraBodyJson(rprovExtraBodyInput?.value || "");
+      } catch (err) {
+        showToast(err.message);
+        return;
+      }
       runAction(
         async () => {
           await apiJson(`/api/llm-router/providers/${encodeURIComponent(pid)}`, {
@@ -4855,6 +5048,7 @@
               api_key_env: rprovApiKeyEnvInput.value.trim(),
               timeout_sec: Number(rprovTimeoutInput.value || 15),
               extra_headers: parseExtraHeadersText(rprovExtraHeadersInput?.value || ""),
+              extra_body,
               reset_policy,
               enabled: true,
             }),
@@ -4899,6 +5093,13 @@
         ? { timezone: tz, reset_time: rt || "00:00", buffer_minutes: 1 }
         : null;
       const existingEnabled = poolRouterCache?.providers?.[pid]?.enabled;
+      let extra_body = {};
+      try {
+        extra_body = parseExtraBodyJson(rprovEditExtraBodyInput?.value || "");
+      } catch (err) {
+        showToast(err.message);
+        return;
+      }
       runAction(
         async () => {
           await apiJson(`/api/llm-router/providers/${encodeURIComponent(pid)}`, {
@@ -4909,6 +5110,7 @@
               api_key_env: rprovEditApiKeyEnvInput.value.trim(),
               timeout_sec: Number(rprovEditTimeoutInput.value || 15),
               extra_headers: parseExtraHeadersText(rprovEditExtraHeadersInput?.value || ""),
+              extra_body,
               reset_policy,
               enabled: existingEnabled !== undefined ? existingEnabled : true,
             }),
@@ -4961,6 +5163,82 @@
         },
         "Fetching..."
       );
+    });
+  }
+
+  if (btnProviderVerifyModels) {
+    btnProviderVerifyModels.addEventListener("click", () => {
+      const pid = selectedProviderId;
+      if (!pid) {
+        showToast("Select a provider first.");
+        return;
+      }
+      withButtonLoading(
+        btnProviderVerifyModels,
+        async () => {
+          setBusy(true);
+          try {
+            const res = await apiJson(
+              `/api/llm-router/providers/${encodeURIComponent(pid)}/verify-models?force=false`,
+              { method: "POST" }
+            );
+            await syncAll({ forceDomRefresh: true });
+            const sum = res.summary || {};
+            showToast(
+              `Verified '${pid}': ${sum.passed ?? 0} passed, ${sum.failed ?? 0} failed, ${sum.skipped ?? 0} skipped`
+            );
+          } catch (err) {
+            showToast(`Verify failed: ${err.message}`);
+          } finally {
+            setBusy(false);
+          }
+        },
+        "Verifying..."
+      );
+    });
+  }
+
+  if (btnProbeDiscovered) {
+    btnProbeDiscovered.addEventListener("click", () => {
+      const pid = selectedProviderId;
+      if (!pid || !lastVisibleDiscoveredNames.length) {
+        showToast("Fetch models first so visible models can be tested.");
+        return;
+      }
+      withButtonLoading(
+        btnProbeDiscovered,
+        async () => {
+          setBusy(true);
+          try {
+            const res = await apiJson(
+              `/api/llm-router/providers/${encodeURIComponent(pid)}/probe-discovered`,
+              {
+                method: "POST",
+                body: JSON.stringify({ models: lastVisibleDiscoveredNames.slice(0, 10), force: false }),
+              }
+            );
+            await syncAll({ forceDomRefresh: true });
+            const results = res.results || [];
+            const okCount = results.filter((r) => r.ok).length;
+            const failCount = results.filter((r) => !r.ok && !r.skipped && !r.transient).length;
+            showToast(
+              `Probed ${results.length} model(s): ${okCount} OK, ${failCount} failed`
+            );
+          } catch (err) {
+            showToast(`Probe failed: ${err.message}`);
+          } finally {
+            setBusy(false);
+          }
+        },
+        "Testing..."
+      );
+    });
+  }
+
+  if (chkShowFailedDiscovered) {
+    chkShowFailedDiscovered.addEventListener("change", () => {
+      showFailedDiscovered = chkShowFailedDiscovered.checked;
+      if (selectedProviderId) renderDiscoveredModelsBox(selectedProviderId);
     });
   }
 
@@ -5027,28 +5305,47 @@
       const tpmVal = rmodTpmInput?.value.trim() ? Number(rmodTpmInput.value.trim()) : null;
       const rpdVal = rmodRpdInput?.value.trim() ? Number(rmodRpdInput.value.trim()) : null;
       const maxInVal = rmodMaxInput?.value.trim() ? Number(rmodMaxInput.value.trim()) : null;
-      runAction(
+      withButtonLoading(
+        btnSaveRouterModel,
         async () => {
-          await apiJson(`/api/llm-router/models/${encodeURIComponent(mid)}`, {
-            method: "PUT",
-            body: JSON.stringify({
-              provider: pid,
-              model_name: rmodNameInput.value.trim(),
-              rpm: rpmVal,
-              tpm: tpmVal,
-              rpd: rpdVal,
-              max_input_tokens: maxInVal,
-              supports_vision: rmodVisionCheckbox ? rmodVisionCheckbox.checked : true,
-              default_cooldown_sec: 60,
-              enabled: true,
-              pools: checkedPools,
-            }),
-          });
-          providerPanelMode = "models";
-          expandedModelId = mid;
+          setBusy(true);
+          try {
+            const res = await apiJson(`/api/llm-router/models/${encodeURIComponent(mid)}`, {
+              method: "PUT",
+              body: JSON.stringify({
+                provider: pid,
+                model_name: rmodNameInput.value.trim(),
+                rpm: rpmVal,
+                tpm: tpmVal,
+                rpd: rpdVal,
+                max_input_tokens: maxInVal,
+                supports_vision: rmodVisionCheckbox ? rmodVisionCheckbox.checked : true,
+                default_cooldown_sec: 60,
+                enabled: true,
+                pools: checkedPools,
+                verify: true,
+              }),
+            });
+            providerPanelMode = "models";
+            expandedModelId = mid;
+            await syncAll({ forceDomRefresh: true });
+            const v = res.verification;
+            if (v && !v.skipped) {
+              showToast(
+                v.ok
+                  ? `Added & verified '${mid}' (${v.latency_ms}ms)`
+                  : `Added '${mid}', smoke test failed: ${v.error || "check model"}`
+              );
+            } else {
+              showToast(`Added model '${mid}' to '${pid}'`);
+            }
+          } catch (err) {
+            showToast(`Error: ${err.message}`);
+          } finally {
+            setBusy(false);
+          }
         },
-        `Added model '${mid}' to '${pid}'`,
-        { button: btnSaveRouterModel, busyLabel: "Saving..." }
+        "Saving & Testing..."
       );
     });
   }

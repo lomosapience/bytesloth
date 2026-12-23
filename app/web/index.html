@@ -333,6 +333,10 @@
                   <label for="rprov-extra-headers">Extra HTTP Headers <span class="muted">(optional, one <code>Header: value</code> per line)</span></label>
                   <textarea id="rprov-extra-headers" rows="2" placeholder="HTTP-Referer: https://github.com/lomosapience/bytesloth"></textarea>
                 </div>
+                <div class="form-row" style="grid-column: 1 / -1;">
+                  <label for="rprov-extra-body">Extra Request Body JSON <span class="muted">(optional, merged into payload)</span></label>
+                  <textarea id="rprov-extra-body" rows="2" placeholder='{"reasoning": {"effort": "low"}}' spellcheck="false"></textarea>
+                </div>
               </div>
             </details>
 
@@ -355,6 +359,7 @@
             <div class="card-header" style="margin-bottom:8px;">
               <h4 id="router-provider-models-title" style="margin:0;">Models</h4>
               <div class="btn-row">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-provider-verify-models">Verify Untested</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-provider-fetch-models">Fetch Available Models</button>
                 <button type="button" class="btn btn-primary btn-sm" id="btn-provider-add-model">+ Add Model</button>
               </div>
@@ -362,8 +367,15 @@
 
             <div id="router-provider-discovered-box" class="discovered-models-box" style="display:none;">
               <div class="plugin-card-top" style="margin-bottom:8px;">
-                <input type="text" id="router-discovered-filter" placeholder="Filter discovered models..." style="max-width:280px;" aria-label="Filter discovered models" />
-                <button type="button" class="btn btn-ghost btn-sm" id="btn-close-discovered">Hide</button>
+                <input type="text" id="router-discovered-filter" placeholder="Filter discovered models..." style="max-width:260px;" aria-label="Filter discovered models" />
+                <div class="btn-row">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-probe-discovered">Test Visible (up to 10)</button>
+                  <label class="toggle-label" style="font-size:0.78rem;">
+                    <input type="checkbox" id="chk-show-failed-discovered" />
+                    <span>Show Failed</span>
+                  </label>
+                  <button type="button" class="btn btn-ghost btn-sm" id="btn-close-discovered">Hide</button>
+                </div>
               </div>
               <div id="router-discovered-list" class="discovered-models-list"></div>
             </div>
@@ -473,6 +485,10 @@
                   <div class="form-row" style="grid-column: 1 / -1;">
                     <label for="rprov-edit-extra-headers">Extra HTTP Headers <span class="muted">(one <code>Header: value</code> per line)</span></label>
                     <textarea id="rprov-edit-extra-headers" rows="2" placeholder="HTTP-Referer: https://github.com/lomosapience/bytesloth"></textarea>
+                  </div>
+                  <div class="form-row" style="grid-column: 1 / -1;">
+                    <label for="rprov-edit-extra-body">Extra Request Body JSON <span class="muted">(optional, merged into payload)</span></label>
+                    <textarea id="rprov-edit-extra-body" rows="2" placeholder='{"reasoning": {"effort": "low"}}' spellcheck="false"></textarea>
                   </div>
                 </div>
               </details>

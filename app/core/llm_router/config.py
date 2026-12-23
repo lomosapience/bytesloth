@@ -79,6 +79,10 @@ class ProviderSpec(BaseModel):
     )
     timeout_sec: float = Field(default=15.0, ge=1.0, le=180.0)
     extra_headers: dict[str, str] = Field(default_factory=dict)
+    extra_body: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Optional provider-specific extra JSON request fields merged into request payloads.",
+    )
     reset_policy: ResetPolicy | None = Field(
         default=None,
         description="Optional provider-specific reset policy overriding the global reset_policy.",
@@ -134,6 +138,10 @@ class ModelSpec(BaseModel):
     enabled: bool = Field(
         default=True,
         description="Disable a model temporarily without removing it from pools.",
+    )
+    extra_body: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Optional model-specific extra JSON request fields merged over provider extra_body.",
     )
 
     def effective_max_input_tokens(self) -> int | None:
