@@ -1670,11 +1670,37 @@ class ByteSlothService:
                 prompt_preview=result.prompt_preview,
             )
 
-    async def hot_reload_plugins(self) -> list[str]:
+    async def hot_reload_plugins(
+        self, previous_plugins: list[Any] | None = None
+    ) -> list[str]:
+        """Reload plugins cleanly with on_stop() / on_start() lifecycle hooks."""
         async with self._lock:
+            to_stop = (
+                list(previous_plugins)
+                if previous_plugins is not None
+                else self.plugin_manager.list_plugins()
+            )
+            for lp in to_stop:
+                try:
+                    await lp.plugin.on_stop()
+                except Exception as exc:
+                    logger.debug("Plugin '%s' on_stop failed during reload: %s", lp.manifest.id, exc)
+
             ids = self.plugin_manager.reload_plugins()
             self.renderer.clear_cache()
             self._attach_plugin_runtimes()
+
+            if self._bg_maintenance_enabled:
+                for lp in self.plugin_manager.list_plugins():
+                    if lp.enabled:
+                        try:
+                            await lp.plugin.on_start(dict(lp.settings))
+                        except Exception as exc:
+                            logger.warning(
+                                "Plugin '%s' on_start failed during reload: %s",
+                                lp.manifest.id,
+                                exc,
+                            )
             return ids
 
     @staticmethod

@@ -595,31 +595,10 @@
 
     <!-- TAB 4: Plugin Hub -->
     <section id="tab-hub" class="tab-panel">
-      <!-- Remote GitHub Plugin Registry -->
-      <div class="card">
+      <div class="card" id="plugin-hub-overview">
         <div class="card-header">
           <div>
-            <h2>GitHub Plugin Registry <span class="muted">(live remote <code>registry.json</code> &middot; SHA-256 verified)</span></h2>
-          </div>
-          <div class="btn-row">
-            <span class="tag" id="registry-status-tag">Not checked yet</span>
-            <button class="btn btn-primary btn-sm" id="btn-update-all-plugins" style="display:none">Update All</button>
-            <button class="btn btn-secondary btn-sm" id="btn-check-registry">Check for Updates</button>
-          </div>
-        </div>
-        <div class="context-strip" id="registry-meta-strip">
-          Click &ldquo;Check for Updates&rdquo; to fetch live plugins from GitHub.
-        </div>
-        <div id="remote-registry-list" class="hub-grid" style="margin-top:12px;">
-          <p class="muted">Click &ldquo;Check for Updates&rdquo; to load remote GitHub plugins.</p>
-        </div>
-      </div>
-
-      <!-- Installed Plugins -->
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <h2>Installed Plugins <span class="muted">(volume-mounted from ./plugins/)</span></h2>
+            <h2>Plugin Hub <span class="muted">(Installed, GitHub Registry &amp; Local .zip)</span></h2>
           </div>
           <div class="btn-row">
             <label
@@ -639,29 +618,30 @@
               </select>
             </label>
             <span class="tag" id="rotation-slot-tag">Slot 1/4</span>
-            <button class="btn btn-secondary" id="btn-reload-plugins">Hot-Reload Plugins</button>
+            <span class="tag" id="registry-status-tag">Ready to Check</span>
+            <button class="btn btn-primary btn-sm" id="btn-update-all-plugins" style="display:none">Update All</button>
+            <button class="btn btn-secondary btn-sm" id="btn-check-registry">Check for Updates</button>
+            <label class="btn btn-primary btn-sm upload-label" id="hub-zip-upload-label">
+              <span class="btn-label">Upload .zip</span>
+              <input type="file" id="hub-zip-upload" accept=".zip" hidden />
+            </label>
           </div>
         </div>
-        <div id="installed-plugins-list" class="plugin-cards">
-          <p class="muted">Loading installed plugins...</p>
+        <div class="context-strip" id="registry-meta-strip">
+          Click &ldquo;Check for Updates&rdquo; to sync remote plugins from GitHub, or click any card to configure.
+        </div>
+        <div class="hub-filter-bar" id="hub-filter-bar" role="tablist" aria-label="Filter plugins">
+          <button type="button" class="btn btn-secondary btn-sm hub-filter-btn active" data-filter="all">All</button>
+          <button type="button" class="btn btn-secondary btn-sm hub-filter-btn" data-filter="installed">Installed</button>
+          <button type="button" class="btn btn-secondary btn-sm hub-filter-btn" data-filter="updates">Updates</button>
+          <button type="button" class="btn btn-secondary btn-sm hub-filter-btn" data-filter="available">Available</button>
+        </div>
+        <div id="plugin-hub-grid" class="hub-grid" style="margin-top:12px;">
+          <p class="muted">Loading plugins...</p>
         </div>
       </div>
 
-      <!-- Local Hub Registry & Zip Upload -->
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <h2>Local Plugin Hub <span class="muted">(./hub_registry/ &amp; .zip Upload)</span></h2>
-          </div>
-          <label class="btn btn-primary upload-label" id="hub-zip-upload-label">
-            <span class="btn-label">Upload Plugin .zip</span>
-            <input type="file" id="hub-zip-upload" accept=".zip" hidden />
-          </label>
-        </div>
-        <div id="hub-registry-list" class="hub-grid">
-          <p class="muted">Loading hub packages...</p>
-        </div>
-      </div>
+      <div class="card" id="plugin-detail-view" style="display:none"></div>
     </section>
 
     <!-- Dynamic Declarative Plugin Panels (auto-rendered from plugin.yaml ui_panel) -->

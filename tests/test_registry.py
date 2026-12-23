@@ -159,6 +159,7 @@ def test_registry_seeding_auth_header_sha256_and_install(tmp_path: Path) -> None
         r_ok = client.post("/api/registry/install/docker_health_monitor")
         assert r_ok.status_code == 200
         assert r_ok.json()["installed"] == "docker_health_monitor"
+        assert r_ok.json()["hot_reloaded"] is True
         assert (data_dir / "plugins" / "docker_health_monitor" / "plugin.yaml").exists()
         assert not (plugins_dir / "docker_health_monitor").exists()
 
@@ -338,6 +339,7 @@ def test_registry_update_all_plugins_endpoint(tmp_path: Path) -> None:
         r_all = client.post("/api/registry/update-all")
         assert r_all.status_code == 200
         body = r_all.json()
+        assert body["hot_reloaded"] is True
         assert body["updated_count"] == 1
         assert body["updated"][0]["id"] == "alpha_plug"
         assert body["updated"][0]["from_version"] == "1.0.0"
@@ -465,6 +467,7 @@ def test_local_evolved_plugins_and_sprites_never_conflict_with_remote_updates(tm
         r_all = client.post("/api/registry/update-all")
         assert r_all.status_code == 200
         body = r_all.json()
+        assert body["hot_reloaded"] is False
         assert body["updated_count"] == 0
         assert body["skipped_local"] == ["my_plug"]
         assert pm.get_plugin("my_plug").manifest.version == "1.0.5"

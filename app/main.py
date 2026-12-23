@@ -298,6 +298,29 @@ def create_app(
             ]
         }
 
+    @app.get("/api/plugins/{plugin_id}/preview.png")
+    async def get_plugin_preview_sprite(plugin_id: str) -> FileResponse:
+        svc: ByteSlothService = app.state.service
+        try:
+            lp = svc.plugin_manager.get_plugin(plugin_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        preferred = [k for k in ("idle", "neutral", "happy") if k in lp.manifest.sprites]
+        remaining = sorted(k for k in lp.manifest.sprites if k not in {"idle", "neutral", "happy"})
+        for key in [*preferred, *remaining]:
+            frames = lp.plugin.sprite_frames(key)
+            if frames and frames[0].is_file():
+                return FileResponse(
+                    frames[0],
+                    media_type="image/png",
+                    headers={"Cache-Control": "public, max-age=300"},
+                )
+        raise HTTPException(
+            status_code=404,
+            detail=f"No preview sprite found for plugin '{plugin_id}'",
+        )
+
     @app.patch("/api/plugins/{plugin_id}")
     async def update_plugin(plugin_id: str, req: PluginUpdateRequest) -> dict[str, Any]:
         svc: ByteSlothService = app.state.service
@@ -360,17 +383,20 @@ def create_app(
     @app.post("/api/hub/install/{plugin_id}")
     async def install_hub_plugin(plugin_id: str) -> dict[str, Any]:
         svc: ByteSlothService = app.state.service
+        prev_plugins = svc.plugin_manager.list_plugins()
         try:
             lp = svc.plugin_manager.install_from_hub(plugin_id)
-            svc.renderer.clear_cache()
-            svc._attach_plugin_runtimes()
+            await svc.hot_reload_plugins(previous_plugins=prev_plugins)
+            lp = svc.plugin_manager.get_plugin(lp.manifest.id)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        active_pid = svc._current_frame.plugin_id if svc._current_frame else None
         return {
             "installed": lp.manifest.id,
-            "plugin": svc.plugin_manager.serialize_plugin(lp),
+            "hot_reloaded": True,
+            "plugin": svc.plugin_manager.serialize_plugin(lp, active_plugin_id=active_pid),
         }
 
     @app.post("/api/hub/upload")
@@ -382,16 +408,19 @@ def create_app(
         if len(data) > 10 * 1024 * 1024:
             raise HTTPException(status_code=413, detail="Plugin archive exceeds 10 MB limit.")
         if svc.plugin_manager.zip_has_plugin_manifest(data):
+            prev_plugins = svc.plugin_manager.list_plugins()
             try:
                 lp = svc.plugin_manager.install_from_zip_bytes(data)
-                svc.renderer.clear_cache()
-                svc._attach_plugin_runtimes()
+                await svc.hot_reload_plugins(previous_plugins=prev_plugins)
+                lp = svc.plugin_manager.get_plugin(lp.manifest.id)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
+            active_pid = svc._current_frame.plugin_id if svc._current_frame else None
             return {
                 "installed": lp.manifest.id,
                 "kind": "plugin",
-                "plugin": svc.plugin_manager.serialize_plugin(lp),
+                "hot_reloaded": True,
+                "plugin": svc.plugin_manager.serialize_plugin(lp, active_plugin_id=active_pid),
             }
 
         try:
@@ -419,10 +448,11 @@ def create_app(
     @app.post("/api/registry/install/{plugin_id}")
     async def install_remote_registry_plugin(plugin_id: str) -> dict[str, Any]:
         svc: ByteSlothService = app.state.service
+        prev_plugins = svc.plugin_manager.list_plugins()
         try:
             lp, entry = await svc.registry.install_plugin(plugin_id)
-            svc._attach_plugin_runtimes()
-            svc.renderer.clear_cache()
+            await svc.hot_reload_plugins(previous_plugins=prev_plugins)
+            lp = svc.plugin_manager.get_plugin(lp.manifest.id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -436,6 +466,7 @@ def create_app(
         return {
             "installed": lp.manifest.id,
             "version": lp.manifest.version,
+            "hot_reloaded": True,
             "plugin": svc.plugin_manager.serialize_plugin(lp, active_plugin_id=active_pid),
             "registry_entry": entry.model_dump(),
             "registry": svc.registry.get_registry_payload(),
@@ -444,10 +475,12 @@ def create_app(
     @app.post("/api/registry/update-all")
     async def update_all_remote_registry_plugins() -> dict[str, Any]:
         svc: ByteSlothService = app.state.service
+        prev_plugins = svc.plugin_manager.list_plugins()
         result = await svc.registry.update_all_plugins()
-        if result["updated_count"] > 0:
-            svc._attach_plugin_runtimes()
-            svc.renderer.clear_cache()
+        updated = int(result.get("updated_count", 0)) > 0
+        if updated:
+            await svc.hot_reload_plugins(previous_plugins=prev_plugins)
+        result["hot_reloaded"] = updated
         return result
 
     # ---- Character Progression & Daily Evolution Proposals (`agy` CLI) ----

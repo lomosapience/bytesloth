@@ -456,3 +456,113 @@ def test_rotation_api_persists_spotlight_cadence(tmp_path: Path) -> None:
     with TestClient(app2) as client2:
         assert client2.get("/api/rotation").json()["spotlight_every_n_cycles"] == 5
 
+
+def test_unified_plugin_hub_ui_and_preview_sprite_endpoint(tmp_path: Path) -> None:
+    """Verify card-first Hub HTML contract, preview.png route, and auto hot-reload flags."""
+    plugins_dir = tmp_path / "plugins"
+    shutil.copytree(PROJECT_ROOT / "plugins" / "core_hoodie", plugins_dir / "core_hoodie")
+    hub_dir = tmp_path / "hub"
+    hub_dir.mkdir(parents=True, exist_ok=True)
+    (hub_dir / "mini_hub.zip").write_bytes(
+        _make_hub_zip("mini_hub", "Mini Hub", "mini_s", "happy", "api_url")
+    )
+
+    settings = Settings(
+        display_backend="mock",
+        gemini_api_key="",
+        plugins_dir=str(plugins_dir),
+        data_dir=str(tmp_path / "data"),
+        hub_registry_dir=str(hub_dir),
+        evolution_enabled=False,
+    )
+    app = create_app(settings, run_scheduler=False)
+
+    with TestClient(app) as client:
+        # 1. Card-first Hub HTML contract & no manual hot-reload button
+        html = client.get("/").text
+        assert 'id="plugin-hub-grid"' in html
+        assert 'id="plugin-detail-view"' in html
+        assert 'id="hub-filter-bar"' in html
+        assert 'id="btn-reload-plugins"' not in html
+
+        # 2. Preview PNG endpoint for installed plugin & 404 for unknown plugin
+        r_png = client.get("/api/plugins/core_hoodie/preview.png")
+        assert r_png.status_code == 200
+        assert r_png.headers["content-type"] == "image/png"
+        assert r_png.content.startswith(b"\x89PNG")
+
+        r_missing = client.get("/api/plugins/nonexistent_plug/preview.png")
+        assert r_missing.status_code == 404
+
+        # 3. Hub install + .zip upload both report hot_reloaded=True
+        r_hub = client.post("/api/hub/install/mini_hub")
+        assert r_hub.status_code == 200
+        assert r_hub.json()["hot_reloaded"] is True
+
+        up_zip = _make_hub_zip("uploaded_plug", "Uploaded Plug", "up_s", "happy", "token")
+        r_up = client.post(
+            "/api/hub/upload",
+            files={"file": ("uploaded_plug.zip", up_zip, "application/zip")},
+        )
+        assert r_up.status_code == 200
+        assert r_up.json()["hot_reloaded"] is True
+
+
+def test_hot_reload_plugins_invokes_lifecycle_hooks(tmp_path: Path) -> None:
+    """hot_reload_plugins stops old instances and restarts enabled ones when running."""
+    import asyncio
+
+    plugins_dir = tmp_path / "plugins"
+    shutil.copytree(PROJECT_ROOT / "plugins" / "core_hoodie", plugins_dir / "core_hoodie")
+    log_path = tmp_path / "lifecycle.log"
+
+    def _write_life_plugin(version: str) -> bytes:
+        buf = BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(
+                "life_plug/plugin.yaml",
+                f'id: life_plug\nname: Life Plug\nversion: "{version}"\npriority: 50\nsprites: {{}}\nsettings: []\n',
+            )
+            zf.writestr(
+                "life_plug/provider.py",
+                "from pathlib import Path\n"
+                "from app.core.plugin_base import BasePlugin\n"
+                f"LOG = Path({str(log_path)!r})\n"
+                "class Plugin(BasePlugin):\n"
+                "    async def fetch_context(self, now, settings):\n"
+                "        return None\n"
+                "    async def on_start(self, settings):\n"
+                "        with LOG.open('a', encoding='utf-8') as f:\n"
+                f"            f.write('start:{version}\\n')\n"
+                "    async def on_stop(self):\n"
+                "        with LOG.open('a', encoding='utf-8') as f:\n"
+                f"            f.write('stop:{version}\\n')\n",
+            )
+        return buf.getvalue()
+
+    settings = Settings(
+        display_backend="mock",
+        gemini_api_key="",
+        plugins_dir=str(plugins_dir),
+        data_dir=str(tmp_path / "data"),
+        hub_registry_dir=str(tmp_path / "hub"),
+        evolution_enabled=False,
+    )
+    pm = PluginManager(settings)
+    pm.install_from_zip_bytes(_write_life_plugin("1.0.0"))
+    service = ByteSlothService(settings, plugin_manager=pm)
+
+    async def _run() -> None:
+        await service.start(run_scheduler=True)
+        try:
+            prev = pm.list_plugins()
+            pm.install_from_zip_bytes(_write_life_plugin("1.1.0"))
+            await service.hot_reload_plugins(previous_plugins=prev)
+        finally:
+            await service.stop()
+
+    asyncio.run(_run())
+    lines = log_path.read_text(encoding="utf-8").strip().splitlines()
+    assert lines == ["start:1.0.0", "stop:1.0.0", "start:1.1.0", "stop:1.1.0"]
+
+
