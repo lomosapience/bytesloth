@@ -116,6 +116,10 @@
   const soulVoiceSummary = document.getElementById("soul-voice-summary");
   const soulTraitBars = document.getElementById("soul-trait-bars");
   const soulMemoriesList = document.getElementById("soul-memories-list");
+  const timelinePyramidStats = document.getElementById("timeline-pyramid-stats");
+  const timelinePyramidTree = document.getElementById("timeline-pyramid-tree");
+  const btnTimelineRefresh = document.getElementById("btn-timeline-refresh");
+  const btnTimelineCollapseAll = document.getElementById("btn-timeline-collapse-all");
   const soulEpisodicList = document.getElementById("soul-episodic-list");
   const offlineDeckTag = document.getElementById("offline-deck-tag");
   const addMemoryForm = document.getElementById("add-memory-form");
@@ -190,6 +194,11 @@
   const openSettingsPlugins = new Set();
   const openGuidePlugins = new Set();
   const openResolvedProposals = new Set();
+  const timelineExpandedNodes = new Set();
+  const timelineExpandedDrilldowns = new Set();
+  const timelineChildrenCache = new Map();
+  const timelineLoadingKeys = new Set();
+  let timelineLoaded = false;
   const lastEventAiResult = {};
 
   let busyCount = 0;
@@ -446,6 +455,9 @@
       proposalsList?.querySelectorAll("details.proposal-collapsed").forEach((det) => {
         det.open = false;
       });
+    }
+    if (tabName === "soul" && !timelineLoaded) {
+      loadTimelineTree();
     }
   }
 
@@ -2624,6 +2636,9 @@
         <span><strong>Last Brain:</strong> ${escapeHtml(id.last_provider_name ? `${id.last_provider_name} [${id.last_model}]` : "On-Device Autonomous Soul")}</span>
       `;
     }
+    if (soul.timeline_stats) {
+      updateTimelineStatsBadge(soul.timeline_stats);
+    }
 
     if (soulVoiceSummary) {
       soulVoiceSummary.textContent = id.personality_summary || "";
@@ -2780,6 +2795,345 @@
           .join("");
       }
     }
+  }
+
+  // ---- Collapsible Memory Pyramid Explorer ----
+
+  const TIMELINE_PARENT_TIER = {
+    month: "year",
+    week: "month",
+    day: "week",
+    hour: "day",
+  };
+
+  function pluralizeTimelineTier(tier, count) {
+    const n = Number(count || 0);
+    if (n === 1) return tier;
+    return `${tier}s`;
+  }
+
+  function updateTimelineStatsBadge(stats) {
+    if (!timelinePyramidStats || !stats) return;
+    const tc = stats.counts_by_tier || {};
+    const parts = [`${tc.hour ?? 0}h`, `${tc.day ?? 0}d`, `${tc.week ?? 0}w`];
+    if (tc.month) parts.push(`${tc.month}m`);
+    if (tc.year) parts.push(`${tc.year}y`);
+    timelinePyramidStats.textContent = parts.join(" · ");
+  }
+
+  function findCachedTimelineItem(nodeKey) {
+    const colonIdx = nodeKey.indexOf(":");
+    if (colonIdx <= 0) return null;
+    const targetTier = nodeKey.slice(0, colonIdx);
+    const targetPeriod = nodeKey.slice(colonIdx + 1);
+    for (const items of timelineChildrenCache.values()) {
+      if (!Array.isArray(items)) continue;
+      for (const item of items) {
+        if (item.tier === targetTier && item.period_key === targetPeriod) {
+          return item;
+        }
+      }
+    }
+    return null;
+  }
+
+  async function fetchTimelineLevel(tier, parentKey = null) {
+    const parentTier = TIMELINE_PARENT_TIER[tier];
+    const cacheKey = parentKey && parentTier ? `${parentTier}:${parentKey}` : "root";
+    timelineLoadingKeys.add(cacheKey);
+    renderTimelineTree();
+    try {
+      const qs = new URLSearchParams({ tier });
+      if (parentKey) qs.set("parent_key", parentKey);
+      const data = await apiJson(`/api/soul/timeline/tree?${qs.toString()}`);
+      timelineChildrenCache.set(cacheKey, Array.isArray(data.items) ? data.items : []);
+      if (data.stats) updateTimelineStatsBadge(data.stats);
+      if (cacheKey === "root") timelineLoaded = true;
+      return data.items || [];
+    } catch (err) {
+      showToast(`Timeline load failed: ${err.message}`);
+      return null;
+    } finally {
+      timelineLoadingKeys.delete(cacheKey);
+      renderTimelineTree();
+    }
+  }
+
+  async function loadTimelineTree({ forceRefresh = false } = {}) {
+    if (!timelinePyramidTree) return;
+    if (forceRefresh) {
+      const openBranchKeys = new Set();
+      for (const key of timelineExpandedNodes) {
+        const item = findCachedTimelineItem(key);
+        if (item && !item.summarized && item.child_tier && item.child_count > 0) {
+          openBranchKeys.add(key);
+        }
+      }
+      for (const key of timelineExpandedDrilldowns) {
+        openBranchKeys.add(key);
+      }
+      timelineChildrenCache.clear();
+      await fetchTimelineLevel("year", null);
+      for (const key of openBranchKeys) {
+        const item = findCachedTimelineItem(key);
+        if (item && item.child_tier && item.child_count > 0) {
+          await fetchTimelineLevel(item.child_tier, item.period_key);
+        }
+      }
+      return;
+    }
+    if (!timelineLoaded && !timelineLoadingKeys.has("root")) {
+      await fetchTimelineLevel("year", null);
+    } else {
+      renderTimelineTree();
+    }
+  }
+
+  function renderTimelineSummaryCard(item) {
+    const s = item.summary || {};
+    const facts = Array.isArray(s.facts) ? s.facts : [];
+    const topics = Array.isArray(s.topics) ? s.topics : [];
+    const plugins = Array.isArray(s.top_plugins) ? s.top_plugins : [];
+    const vitals = s.vitals || {};
+
+    const vitalsBits = [];
+    if (vitals.morale_avg !== undefined) vitalsBits.push(`Morale avg ${vitals.morale_avg}%`);
+    if (vitals.restfulness_min !== undefined) vitalsBits.push(`Min rest ${vitals.restfulness_min}%`);
+    if (vitals.stress_max !== undefined) vitalsBits.push(`Peak stress ${vitals.stress_max}%`);
+
+    const reflectionHtml = s.reflection
+      ? `<blockquote class="tl-reflection">&ldquo;${escapeHtml(s.reflection)}&rdquo;</blockquote>`
+      : "";
+    const factsHtml = facts.length
+      ? `<ul class="tl-facts">${facts.map((f) => `<li>${escapeHtml(f)}</li>`).join("")}</ul>`
+      : "";
+    const chips = [
+      ...topics.map((t) => `<span class="tag">#${escapeHtml(t)}</span>`),
+      ...plugins.map((p) => `<span class="tag tag-frame">${escapeHtml(p)}</span>`),
+    ].join("");
+    const metaFooter = [
+      vitalsBits.join(" · "),
+      s.model_used ? `via ${s.model_used}` : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+
+    return `
+      <div class="tl-summary-card">
+        ${reflectionHtml}
+        ${factsHtml}
+        ${chips ? `<div class="tl-chips">${chips}</div>` : ""}
+        ${metaFooter ? `<div class="tl-summary-foot muted">${escapeHtml(metaFooter)}</div>` : ""}
+      </div>
+    `;
+  }
+
+  function renderTimelineChildrenBlock(item, nodeKey) {
+    if (timelineLoadingKeys.has(nodeKey) && !timelineChildrenCache.has(nodeKey)) {
+      return '<div class="tl-children"><p class="muted tl-empty-hint">Loading...</p></div>';
+    }
+    const children = timelineChildrenCache.get(nodeKey);
+    if (!children) {
+      return '<div class="tl-children"><p class="muted tl-empty-hint">Loading...</p></div>';
+    }
+    if (!children.length) {
+      return '<div class="tl-children"><p class="muted tl-empty-hint">No child periods found yet.</p></div>';
+    }
+    return `<div class="tl-children">${children.map((ch) => renderTimelineNode(ch)).join("")}</div>`;
+  }
+
+  function renderTimelineNode(item) {
+    const nodeKey = `${item.tier}:${item.period_key}`;
+    const isExpanded = timelineExpandedNodes.has(nodeKey);
+    const tierUpper = String(item.tier || "").toUpperCase();
+    const keyDiff = item.label && item.label !== item.period_key
+      ? `<span class="tl-key">${escapeHtml(item.period_key)}</span>`
+      : "";
+
+    let metaHtml = "";
+    if (item.summarized && item.summary) {
+      const s = item.summary;
+      metaHtml = `
+        <span class="tl-badge-summarized">summarized</span>
+        <span class="tag">${escapeHtml(s.mood || "idle")}</span>
+        <span class="tag">${escapeHtml(s.source_count ?? 0)} src</span>
+      `;
+    } else if (item.tier === "hour") {
+      metaHtml = `
+        <span class="tl-badge-open">in progress</span>
+        <span class="tag">${escapeHtml(item.event_count ?? 0)} ${pluralizeTimelineTier("event", item.event_count ?? 0)}</span>
+      `;
+    } else {
+      const childNoun = pluralizeTimelineTier(item.child_tier || "child", item.child_count ?? 0);
+      metaHtml = `
+        <span class="tl-badge-open">in progress</span>
+        <span class="tag">${escapeHtml(item.child_count ?? 0)} ${escapeHtml(childNoun)}</span>
+      `;
+    }
+
+    let bodyHtml = "";
+    if (isExpanded) {
+      if (item.summarized) {
+        const drillOpen = timelineExpandedDrilldowns.has(nodeKey);
+        const drillHtml = item.child_tier && item.child_count > 0
+          ? `
+            <button
+              type="button"
+              class="tl-drilldown-btn"
+              data-drilldown-key="${escapeHtml(nodeKey)}"
+              data-child-tier="${escapeHtml(item.child_tier)}"
+              data-period-key="${escapeHtml(item.period_key)}"
+            >${drillOpen ? "▾ Hide" : "▸ Show"} ${escapeHtml(item.child_count)} ${escapeHtml(pluralizeTimelineTier(item.child_tier, item.child_count))}</button>
+            ${drillOpen ? renderTimelineChildrenBlock(item, nodeKey) : ""}
+          `
+          : "";
+        bodyHtml = `
+          <div class="tl-node-body">
+            ${renderTimelineSummaryCard(item)}
+            ${drillHtml}
+          </div>
+        `;
+      } else if (item.child_tier && item.child_count > 0) {
+        bodyHtml = `
+          <div class="tl-node-body">
+            ${renderTimelineChildrenBlock(item, nodeKey)}
+          </div>
+        `;
+      } else if (item.tier === "hour") {
+        const events = Array.isArray(item.recent_events) ? item.recent_events : [];
+        const eventsHtml = events.length
+          ? `<div class="tl-live-events">${events
+              .map((ev) => {
+                const hhmm = String(ev.ts_iso || "").slice(11, 16) || "--:--";
+                const notePart = ev.memory_note
+                  ? ` <span class="muted">· ${escapeHtml(ev.memory_note)}</span>`
+                  : "";
+                return `
+                  <div class="tl-live-event">
+                    <span class="tl-ev-time">${escapeHtml(hhmm)}</span>
+                    <span class="tag">${escapeHtml(ev.plugin_id)}/${escapeHtml(ev.emotion)}</span>
+                    <span class="tl-ev-caption">${escapeHtml(ev.caption)}${notePart}</span>
+                  </div>
+                `;
+              })
+              .join("")}</div>`
+          : "";
+        bodyHtml = `
+          <div class="tl-node-body">
+            <p class="muted tl-empty-hint">Live hour in progress &middot; ${escapeHtml(item.event_count ?? 0)} raw event(s) buffered &mdash; summarizes after this hour closes.</p>
+            ${eventsHtml}
+          </div>
+        `;
+      } else {
+        bodyHtml = `
+          <div class="tl-node-body">
+            <p class="muted tl-empty-hint">No child entries recorded yet.</p>
+          </div>
+        `;
+      }
+    }
+
+    return `
+      <div class="tl-node ${isExpanded ? "is-expanded" : ""}">
+        <button
+          type="button"
+          class="tl-node-toggle"
+          data-node-key="${escapeHtml(nodeKey)}"
+          data-child-tier="${escapeHtml(item.child_tier || "")}"
+          data-period-key="${escapeHtml(item.period_key)}"
+          data-child-count="${escapeHtml(item.child_count ?? 0)}"
+          data-summarized="${item.summarized ? "1" : "0"}"
+          aria-expanded="${isExpanded ? "true" : "false"}"
+        >
+          <span class="tl-caret">${isExpanded ? "▾" : "▸"}</span>
+          <span class="tl-tier-badge tl-tier-${escapeHtml(item.tier)}">${escapeHtml(tierUpper)}</span>
+          <span class="tl-label">${escapeHtml(item.label || item.period_key)}</span>
+          ${keyDiff}
+          <span class="tl-meta">${metaHtml}</span>
+        </button>
+        ${bodyHtml}
+      </div>
+    `;
+  }
+
+  function renderTimelineTree() {
+    if (!timelinePyramidTree) return;
+    if (btnTimelineCollapseAll) {
+      btnTimelineCollapseAll.style.display = timelineExpandedNodes.size > 0 ? "" : "none";
+    }
+    const roots = timelineChildrenCache.get("root");
+    if (timelineLoadingKeys.has("root") && !roots) {
+      timelinePyramidTree.innerHTML = '<p class="muted">Loading memory hierarchy...</p>';
+      return;
+    }
+    if (!roots || !roots.length) {
+      timelinePyramidTree.innerHTML =
+        '<p class="muted">No timeline history recorded yet. As hours pass, ByteSloth summarizes Hour &rarr; Day &rarr; Week &rarr; Month &rarr; Year here.</p>';
+      return;
+    }
+    timelinePyramidTree.innerHTML = roots.map((item) => renderTimelineNode(item)).join("");
+  }
+
+  if (timelinePyramidTree) {
+    timelinePyramidTree.addEventListener("click", (ev) => {
+      const drillBtn = ev.target.closest(".tl-drilldown-btn");
+      if (drillBtn) {
+        const key = drillBtn.dataset.drilldownKey;
+        const childTier = drillBtn.dataset.childTier;
+        const periodKey = drillBtn.dataset.periodKey;
+        if (timelineExpandedDrilldowns.has(key)) {
+          timelineExpandedDrilldowns.delete(key);
+          renderTimelineTree();
+        } else {
+          timelineExpandedDrilldowns.add(key);
+          if (!timelineChildrenCache.has(key) && childTier && periodKey) {
+            fetchTimelineLevel(childTier, periodKey);
+          } else {
+            renderTimelineTree();
+          }
+        }
+        return;
+      }
+
+      const toggleBtn = ev.target.closest(".tl-node-toggle");
+      if (!toggleBtn) return;
+      const key = toggleBtn.dataset.nodeKey;
+      const isSummarized = toggleBtn.dataset.summarized === "1";
+      const childTier = toggleBtn.dataset.childTier;
+      const periodKey = toggleBtn.dataset.periodKey;
+      const childCount = Number(toggleBtn.dataset.childCount || 0);
+
+      if (timelineExpandedNodes.has(key)) {
+        timelineExpandedNodes.delete(key);
+        renderTimelineTree();
+        return;
+      }
+
+      timelineExpandedNodes.add(key);
+      if (!isSummarized && childTier && childCount > 0 && !timelineChildrenCache.has(key)) {
+        fetchTimelineLevel(childTier, periodKey);
+      } else {
+        renderTimelineTree();
+      }
+    });
+  }
+
+  if (btnTimelineRefresh) {
+    btnTimelineRefresh.addEventListener("click", () => {
+      withButtonLoading(
+        btnTimelineRefresh,
+        () => loadTimelineTree({ forceRefresh: true }),
+        "Refreshing..."
+      );
+    });
+  }
+
+  if (btnTimelineCollapseAll) {
+    btnTimelineCollapseAll.addEventListener("click", () => {
+      timelineExpandedNodes.clear();
+      timelineExpandedDrilldowns.clear();
+      renderTimelineTree();
+    });
   }
 
   // ---- History ----

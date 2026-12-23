@@ -807,6 +807,19 @@ def create_app(
     async def get_soul() -> dict[str, Any]:
         return app.state.service.soul.get_soul_payload()
 
+    @app.get("/api/soul/timeline/tree")
+    async def get_soul_timeline_tree(
+        tier: str = "year",
+        parent_key: str | None = None,
+    ) -> dict[str, Any]:
+        try:
+            return app.state.service.soul.timeline.list_tree_level(
+                tier=tier,
+                parent_key=parent_key,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/soul/episodic-log")
     async def get_soul_episodic_jsonl() -> Response:
         path = app.state.service.soul.episodic_path

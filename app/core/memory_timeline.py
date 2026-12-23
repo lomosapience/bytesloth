@@ -208,6 +208,59 @@ def year_bounds(year_key: str, tz: ZoneInfo) -> tuple[str, str, None]:
     return (start.isoformat(timespec="seconds"), end.isoformat(timespec="seconds"), None)
 
 
+_PARENT_TIER: dict[str, str | None] = {
+    "hour": "day",
+    "day": "week",
+    "week": "month",
+    "month": "year",
+    "year": None,
+}
+_CHILD_TIER: dict[str, str | None] = {
+    "year": "month",
+    "month": "week",
+    "week": "day",
+    "day": "hour",
+    "hour": None,
+}
+
+
+def _parent_key_for(tier: str, period_key: str, tz: ZoneInfo) -> str | None:
+    try:
+        if tier == "hour":
+            return hour_bounds(period_key, tz)[2]
+        if tier == "day":
+            return day_bounds(period_key, tz)[2]
+        if tier == "week":
+            return week_bounds(period_key, tz)[2]
+        if tier == "month":
+            return month_bounds(period_key, tz)[2]
+    except Exception:
+        return None
+    return None
+
+
+def _format_period_label(tier: str, period_key: str, tz: ZoneInfo) -> str:
+    try:
+        if tier == "year":
+            return period_key
+        if tier == "month":
+            return datetime.strptime(period_key, "%Y-%m").strftime("%B %Y")
+        if tier == "week":
+            year_str, wk_str = period_key.split("-W", 1)
+            monday = datetime.fromisocalendar(int(year_str), int(wk_str), 1).date()
+            sunday = monday + timedelta(days=6)
+            return f"Week {int(wk_str):02d} · {monday.strftime('%b %d')} - {sunday.strftime('%b %d')}"
+        if tier == "day":
+            return datetime.strptime(period_key, "%Y-%m-%d").strftime("%a, %b %d")
+        if tier == "hour":
+            start = datetime.strptime(period_key, "%Y-%m-%dT%H").replace(tzinfo=tz)
+            end = start + timedelta(hours=1)
+            return f"{start.strftime('%H:00')} - {end.strftime('%H:00')}"
+    except (ValueError, IndexError):
+        pass
+    return period_key
+
+
 def build_safe_fts_query(raw_text: str, max_terms: int = 6) -> str:
     """Convert arbitrary user or context text into a safe FTS5 prefix OR query."""
     tokens = re.findall(r"[A-Za-z0-9_]+", str(raw_text or "").lower())
@@ -629,6 +682,169 @@ class MemoryTimelineEngine:
             "total_events": total_events,
             "latest_by_tier": latest,
             "db_size_kb": size_kb,
+        }
+
+    def list_tree_level(
+        self,
+        *,
+        tier: str = "year",
+        parent_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Return one lazy-loaded hierarchy level (`year -> month -> week -> day -> hour`) newest-first."""
+        if tier not in TIERS:
+            raise ValueError(f"Unsupported timeline tier: {tier!r}")
+
+        keys_by_tier: dict[str, set[str]] = {t: set() for t in TIERS}
+        summarized_keys_by_tier: dict[str, set[str]] = {t: set() for t in TIERS}
+        children_map: dict[tuple[str, str], set[str]] = {}
+
+        def _register_lineage(
+            start_tier: str,
+            start_key: str,
+            explicit_parent: str | None = None,
+        ) -> None:
+            cur_tier: str | None = start_tier
+            cur_key: str | None = start_key
+            while cur_tier in TIERS and cur_key:
+                keys_by_tier[cur_tier].add(cur_key)
+                p_tier = _PARENT_TIER[cur_tier]
+                if not p_tier:
+                    break
+                p_key = (
+                    explicit_parent
+                    if cur_tier == start_tier and explicit_parent
+                    else _parent_key_for(cur_tier, cur_key, self._tz)
+                )
+                if not p_key:
+                    break
+                children_map.setdefault((p_tier, p_key), set()).add(cur_key)
+                cur_tier, cur_key = p_tier, p_key
+
+        with self._lock:
+            node_rows = self._conn.execute(
+                "SELECT tier, period_key, parent_key FROM timeline_nodes"
+            ).fetchall()
+            hour_ev_rows = self._conn.execute(
+                "SELECT hour_key, COUNT(*) AS cnt FROM timeline_events GROUP BY hour_key"
+            ).fetchall()
+
+            hour_event_counts: dict[str, int] = {
+                str(r["hour_key"]): int(r["cnt"])
+                for r in hour_ev_rows
+                if r["hour_key"]
+            }
+
+            for row in node_rows:
+                row_tier = str(row["tier"])
+                row_key = str(row["period_key"])
+                if row_tier not in TIERS or not row_key:
+                    continue
+                summarized_keys_by_tier[row_tier].add(row_key)
+                _register_lineage(
+                    row_tier,
+                    row_key,
+                    str(row["parent_key"]) if row["parent_key"] else None,
+                )
+
+            for hk in hour_event_counts:
+                _register_lineage("hour", hk)
+
+            if tier == "year":
+                selected_keys = sorted(keys_by_tier["year"], reverse=True)
+            elif parent_key:
+                p_tier = _PARENT_TIER[tier]
+                selected_keys = sorted(
+                    children_map.get((p_tier, parent_key), set()) if p_tier else set(),
+                    reverse=True,
+                )
+            else:
+                selected_keys = sorted(keys_by_tier[tier], reverse=True)
+
+            summarized_selected = [
+                pk for pk in selected_keys if pk in summarized_keys_by_tier[tier]
+            ]
+            nodes_by_key: dict[str, TimelineNode] = {}
+            if summarized_selected:
+                placeholders = ",".join("?" for _ in summarized_selected)
+                full_rows = self._conn.execute(
+                    f"SELECT * FROM timeline_nodes WHERE tier = ? AND period_key IN ({placeholders})",
+                    (tier, *summarized_selected),
+                ).fetchall()
+                for full_row in full_rows:
+                    node = self._row_to_node(full_row)
+                    nodes_by_key[node.period_key] = node
+
+            recent_events_by_hour: dict[str, list[dict[str, str]]] = {}
+            if tier == "hour":
+                for pk in selected_keys:
+                    if pk in summarized_keys_by_tier["hour"]:
+                        continue
+                    ev_rows = self._conn.execute(
+                        """
+                        SELECT ts_iso, event_type, plugin_id, emotion, caption, memory_note
+                        FROM timeline_events
+                        WHERE hour_key = ?
+                        ORDER BY id DESC
+                        LIMIT 8
+                        """,
+                        (pk,),
+                    ).fetchall()
+                    recent_events_by_hour[pk] = [
+                        {
+                            "ts_iso": str(er["ts_iso"]),
+                            "event_type": str(er["event_type"]),
+                            "plugin_id": str(er["plugin_id"]),
+                            "emotion": str(er["emotion"]),
+                            "caption": str(er["caption"]),
+                            "memory_note": str(er["memory_note"] or ""),
+                        }
+                        for er in ev_rows
+                    ]
+
+        child_tier = _CHILD_TIER[tier]
+        items: list[dict[str, Any]] = []
+        for pk in selected_keys:
+            node = nodes_by_key.get(pk)
+            summarized = node is not None
+            item_parent = (
+                node.parent_key
+                if node is not None and node.parent_key
+                else (parent_key or _parent_key_for(tier, pk, self._tz))
+            )
+            summary_obj: dict[str, Any] | None = None
+            if node is not None:
+                summary_obj = {
+                    "mood": node.mood,
+                    "source_count": node.source_count,
+                    "model_used": node.model_used,
+                    "facts": list(node.payload.facts),
+                    "reflection": node.payload.reflection,
+                    "topics": list(node.payload.topics),
+                    "top_plugins": list(node.payload.top_plugins),
+                    "vitals": dict(node.payload.vitals),
+                    "updated_at": node.updated_at,
+                }
+            child_count = len(children_map.get((tier, pk), set())) if child_tier else 0
+            items.append(
+                {
+                    "tier": tier,
+                    "period_key": pk,
+                    "parent_key": item_parent,
+                    "label": _format_period_label(tier, pk, self._tz),
+                    "summarized": summarized,
+                    "child_tier": child_tier,
+                    "child_count": child_count,
+                    "event_count": hour_event_counts.get(pk, 0) if tier == "hour" else 0,
+                    "summary": summary_obj,
+                    "recent_events": recent_events_by_hour.get(pk, []) if not summarized and tier == "hour" else [],
+                }
+            )
+
+        return {
+            "tier": tier,
+            "parent_key": parent_key,
+            "items": items,
+            "stats": self.get_stats(),
         }
 
     def prune_old_events(self, cutoff_day_key: str) -> int:

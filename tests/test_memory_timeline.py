@@ -485,3 +485,150 @@ def test_timeline_rollup_logging_and_rotating_file_log(
         for h in rotating_handlers:
             root.removeHandler(h)
             h.close()
+
+
+def test_collapsible_memory_pyramid_tree_engine_and_api(tmp_path: Path) -> None:
+    db_path = tmp_path / "soul" / "timeline.db"
+    engine = MemoryTimelineEngine(db_path, tz_name="Europe/Stockholm")
+
+    # Seed summarized year 2025 with 1 summarized month child (2025-12)
+    engine.upsert_node(
+        TimelineNode(
+            tier="year",
+            period_key="2025",
+            parent_key=None,
+            started_at="2025-01-01T00:00:00+01:00",
+            ended_at="2026-01-01T00:00:00+01:00",
+            mood="cozy",
+            source_count=12,
+            model_used="stub [smart]",
+            payload=TimelineNodePayload(
+                facts=["First ByteSloth prototype ran all winter."],
+                reflection="Quiet beginnings on the desk.",
+                topics=["prototype", "winter"],
+                top_plugins=["core_hoodie"],
+                vitals={"morale_avg": 81},
+            ),
+        )
+    )
+    engine.upsert_node(
+        TimelineNode(
+            tier="month",
+            period_key="2025-12",
+            parent_key="2025",
+            started_at="2025-12-01T00:00:00+01:00",
+            ended_at="2026-01-01T00:00:00+01:00",
+            mood="cozy",
+            source_count=4,
+            model_used="stub [evolution]",
+            payload=TimelineNodePayload(facts=["December build stabilized."], topics=["release"]),
+        )
+    )
+
+    # Seed unsummarized 2026 lineage down to a summarized hour (14:00) and a live unsummarized hour (16:00)
+    engine.upsert_node(
+        TimelineNode(
+            tier="hour",
+            period_key="2026-12-23T14",
+            parent_key="2026-12-23",
+            started_at="2026-12-23T14:00:00+01:00",
+            ended_at="2026-12-23T15:00:00+01:00",
+            mood="focused",
+            source_count=3,
+            model_used="stub [pulse]",
+            payload=TimelineNodePayload(
+                facts=["Cleared afternoon PRs and brewed black coffee."],
+                reflection="Steady afternoon flow.",
+                topics=["black_coffee"],
+                top_plugins=["swedish_fika"],
+            ),
+        )
+    )
+    engine.record_event(
+        event_type="thought",
+        plugin_id="swedish_fika",
+        emotion="coffee",
+        caption="Filter brew topped up.",
+        memory_note="Prefers black filter coffee",
+        now_local=datetime(2026, 12, 23, 16, 12, tzinfo=TZ),
+    )
+
+    # Root years: 2026 (unsummarized, 1 month child) then 2025 (summarized, 1 month child)
+    root_res = engine.list_tree_level(tier="year")
+    assert [it["period_key"] for it in root_res["items"]] == ["2026", "2025"]
+    y2026, y2025 = root_res["items"]
+    assert y2026["summarized"] is False
+    assert y2026["summary"] is None
+    assert y2026["child_tier"] == "month"
+    assert y2026["child_count"] == 1
+    assert y2025["summarized"] is True
+    assert y2025["summary"]["reflection"] == "Quiet beginnings on the desk."
+    assert y2025["child_count"] == 1
+
+    # Drill down 2026 -> month -> week -> day -> hour
+    m_res = engine.list_tree_level(tier="month", parent_key="2026")
+    assert [it["period_key"] for it in m_res["items"]] == ["2026-12"]
+    assert m_res["items"][0]["label"] == "December 2026"
+    assert m_res["items"][0]["summarized"] is False
+
+    w_res = engine.list_tree_level(tier="week", parent_key="2026-12")
+    assert [it["period_key"] for it in w_res["items"]] == ["2026-W52"]
+    assert w_res["items"][0]["label"].startswith("Week 52")
+
+    d_res = engine.list_tree_level(tier="day", parent_key="2026-W52")
+    assert [it["period_key"] for it in d_res["items"]] == ["2026-12-23"]
+    assert d_res["items"][0]["child_count"] == 2
+
+    h_res = engine.list_tree_level(tier="hour", parent_key="2026-12-23")
+    assert [it["period_key"] for it in h_res["items"]] == ["2026-12-23T16", "2026-12-23T14"]
+    live_h, closed_h = h_res["items"]
+    assert live_h["summarized"] is False
+    assert live_h["event_count"] == 1
+    assert live_h["recent_events"][0]["caption"] == "Filter brew topped up."
+    assert closed_h["summarized"] is True
+    assert closed_h["summary"]["facts"] == ["Cleared afternoon PRs and brewed black coffee."]
+
+    with pytest.raises(ValueError):
+        engine.list_tree_level(tier="decade")
+    engine.close()
+
+    # FastAPI endpoint + UI contract verification
+    plugins_dir = tmp_path / "plugins_tree_api"
+    shutil.copytree(PROJECT_ROOT / "plugins" / "core_hoodie", plugins_dir / "core_hoodie")
+    cfg = Settings(
+        display_backend="mock",
+        gemini_api_key="",
+        plugins_dir=str(plugins_dir),
+        data_dir=str(tmp_path / "data_tree_api"),
+        hub_registry_dir=str(PROJECT_ROOT / "hub_registry"),
+    )
+    app = create_app(cfg, run_scheduler=False)
+    app.state.service.soul.timeline.record_event(
+        event_type="thought",
+        plugin_id="core_hoodie",
+        emotion="idle",
+        caption="Desk check from API test.",
+        now_local=datetime(2026, 12, 23, 15, 5, tzinfo=TZ),
+    )
+
+    with TestClient(app) as client:
+        r_root = client.get("/api/soul/timeline/tree?tier=year")
+        assert r_root.status_code == 200
+        assert r_root.json()["items"][0]["period_key"] == "2026"
+
+        r_month = client.get("/api/soul/timeline/tree?tier=month&parent_key=2026")
+        assert r_month.status_code == 200
+        assert r_month.json()["items"][0]["period_key"] == "2026-12"
+
+        r_bad = client.get("/api/soul/timeline/tree?tier=invalid")
+        assert r_bad.status_code == 400
+
+        r_html = client.get("/")
+        assert r_html.status_code == 200
+        assert 'id="timeline-pyramid-tree"' in r_html.text
+        assert 'id="btn-timeline-refresh"' in r_html.text
+        assert 'id="btn-timeline-collapse-all"' in r_html.text
+
+        r_js = client.get("/static/app.js")
+        assert r_js.status_code == 200
+        assert "/api/soul/timeline/tree" in r_js.text
