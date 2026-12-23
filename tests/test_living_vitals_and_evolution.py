@@ -310,3 +310,68 @@ def test_local_plugin_mappings_custom_stats_and_tapered_recovery_curves(tmp_path
 
     assert endurance.identity.restfulness > 0
     assert endurance.identity.satiety > 0
+
+
+def test_swedish_fika_nordic_grit_and_ceiling_homeostasis(tmp_path: Path) -> None:
+    soul = SoulEngine(tmp_path / "homeostasis_data" / "soul")
+    assert soul.has_plugin_vital_mapping("swedish_fika") is True
+    assert soul.has_plugin_vital_mapping("lan_radar") is True
+
+    # swedish_fika registers nordic_grit automatically and applies mood-specific deltas
+    d_fika = soul.apply_action_effects(
+        plugin_id="swedish_fika",
+        emotion="fika_cozy",
+        hour=15,
+        now_utc=datetime(2026, 12, 23, 14, 0, tzinfo=timezone.utc),
+    )
+    assert "nordic_grit" in soul.identity.custom_stats
+    assert d_fika["nordic_grit"] == 4
+    assert d_fika["caffeine_need"] < 0
+    assert d_fika["satiety"] > 0
+
+    d_winter = soul.apply_action_effects(
+        plugin_id="swedish_fika",
+        emotion="winter_blues",
+        hour=16,
+        now_utc=datetime(2026, 12, 23, 15, 0, tzinfo=timezone.utc),
+    )
+    assert d_winter["nordic_grit"] == 5
+
+    d_snow = soul.apply_action_effects(
+        plugin_id="swedish_fika",
+        emotion="snow_walk",
+        hour=12,
+        now_utc=datetime(2026, 12, 23, 11, 0, tzinfo=timezone.utc),
+    )
+    assert d_snow["nordic_grit"] == 7
+    assert d_snow["fitness"] > 0
+
+    # Saturated vitals gently drift off 100 ceiling; evening tapers caffeine_need; daytime high caffeine adds mild stress
+    soul.identity.morale = 100
+    soul.identity.focus = 100
+    soul.identity.social = 100
+    soul.identity.fitness = 100
+    soul.identity.caffeine_need = 95
+    soul.identity.stress = 0
+    soul.register_custom_stat("network_curiosity", "Network Curiosity", kind="vital", default=55, value=100)
+
+    d_day = soul.apply_action_effects(
+        plugin_id="core_hoodie",
+        emotion="coding",
+        hour=14,
+        now_utc=datetime(2026, 12, 23, 13, 0, tzinfo=timezone.utc),
+    )
+    assert d_day["morale"] == -1
+    assert d_day["social"] == -1
+    assert d_day["fitness"] == -1
+    assert d_day["network_curiosity"] == -1
+    assert d_day["stress"] == 2  # daytime high caffeine_need adds mild edginess
+    assert soul.identity.stress == 2
+
+    d_evening = soul.apply_action_effects(
+        plugin_id="core_hoodie",
+        emotion="cozy",
+        hour=21,
+        now_utc=datetime(2026, 12, 23, 20, 0, tzinfo=timezone.utc),
+    )
+    assert d_evening["caffeine_need"] == -2

@@ -52,6 +52,7 @@ class Plugin(BasePlugin):
                     "stress": -6,
                     "restfulness": 3,
                     "coziness": 1,
+                    "nordic_grit": 4,
                 },
             )
 
@@ -97,7 +98,13 @@ class Plugin(BasePlugin):
                     "Stockholm sky says overcast. Sloth says extra scarf and coffee.",
                 ],
                 ambient_data={"temperature_c": round(float(temp_c), 1)} if temp_c is not None else {},
-                stat_deltas={"morale": -3, "restfulness": -2, "caffeine_need": 4, "coziness": 1},
+                stat_deltas={
+                    "morale": -3,
+                    "restfulness": -2,
+                    "caffeine_need": 4,
+                    "coziness": 1,
+                    "nordic_grit": 5,
+                },
             )
 
         return None
@@ -124,6 +131,7 @@ class Plugin(BasePlugin):
                         "stress": -6,
                         "restfulness": 3,
                         "coziness": 1,
+                        "nordic_grit": 4,
                     },
                 ),
             ),
@@ -143,6 +151,13 @@ class Plugin(BasePlugin):
                         "city": "Stockholm",
                         "temperature_c": -3.0,
                         "weather_condition": "Overcast Snow",
+                    },
+                    stat_deltas={
+                        "morale": -3,
+                        "restfulness": -2,
+                        "caffeine_need": 4,
+                        "coziness": 1,
+                        "nordic_grit": 5,
                     },
                 ),
             ),

@@ -65,6 +65,13 @@ LOCAL_CUSTOM_STAT_SPECS: dict[str, dict[str, Any]] = {
         "decay_per_day": -2,
         "description": "Peaceful festive calm during Shabbat, Hanukkah, and Jewish holiday evenings.",
     },
+    "nordic_grit": {
+        "label": "Nordic Grit",
+        "kind": "vital",
+        "default": 58,
+        "decay_per_day": -3,
+        "description": "Stockholm winter resilience forged through cold commutes, drizzle, and dark afternoon fika.",
+    },
 }
 
 DEFAULT_PLUGIN_VITAL_MAPPINGS: dict[str, dict[str, Any]] = {
@@ -97,6 +104,20 @@ DEFAULT_PLUGIN_VITAL_MAPPINGS: dict[str, dict[str, Any]] = {
             "passover_matzah": {"shabbat_serenity": 6, "restfulness": 4, "satiety": 5, "stress": -4, "morale": 4, "coziness": 1},
             "passover": {"shabbat_serenity": 6, "restfulness": 4, "satiety": 5, "stress": -4, "morale": 4, "coziness": 1},
             "default": {"shabbat_serenity": 6, "restfulness": 4, "satiety": 4, "stress": -4, "morale": 4},
+        },
+    },
+    "swedish_fika": {
+        "custom_stats": ["nordic_grit"],
+        "emotions": {
+            "semla_feast": {"caffeine_need": -14, "satiety": 16, "morale": 8, "stress": -6, "restfulness": 3, "coziness": 1, "nordic_grit": 3},
+            "fika_eating": {"caffeine_need": -15, "satiety": 14, "morale": 6, "stress": -6, "restfulness": 3, "coziness": 1, "nordic_grit": 3},
+            "fika_cozy": {"caffeine_need": -16, "satiety": 10, "morale": 6, "stress": -6, "restfulness": 4, "coziness": 1, "nordic_grit": 4},
+            "candle_hygge": {"morale": 4, "stress": -6, "restfulness": 4, "coziness": 1, "nordic_grit": 4},
+            "glogg_mug": {"morale": 5, "satiety": 6, "stress": -5, "caffeine_need": -4, "coziness": 1, "nordic_grit": 5},
+            "snow_walk": {"fitness": 4, "morale": 3, "restfulness": -2, "caffeine_need": 4, "nordic_grit": 7},
+            "winter_blues": {"morale": -3, "restfulness": -2, "caffeine_need": 4, "coziness": 1, "nordic_grit": 5},
+            "low_battery": {"morale": -3, "restfulness": -2, "caffeine_need": 4, "coziness": 1, "nordic_grit": 5},
+            "default": {"caffeine_need": -6, "satiety": 6, "morale": 3, "restfulness": 2, "nordic_grit": 3},
         },
     },
 }
@@ -1051,6 +1072,10 @@ class SoulEngine:
                 merged[str(pid)] = dict(cfg)
         return merged
 
+    def has_plugin_vital_mapping(self, plugin_id: str) -> bool:
+        """Return True if `plugin_id` has built-in or local vital mappings configured."""
+        return bool(self._merged_plugin_vital_mappings().get(plugin_id))
+
     def ensure_custom_stats_for_plugin(self, plugin_id: str) -> list[str]:
         """Idempotently register custom stats needed by `plugin_id` via `register_custom_stat()`."""
         plugin_cfg = self._merged_plugin_vital_mappings().get(plugin_id)
@@ -1428,8 +1453,29 @@ class SoulEngine:
             if not is_strenuous:
                 if hour in {8, 12, 13, 18, 19} and self.identity.satiety <= 35 and combined.get("satiety", 0) <= 0:
                     _add("satiety", 5)
+                if 14 <= hour <= 16 and self.identity.satiety <= 30 and combined.get("satiety", 0) <= 0:
+                    _add("satiety", 3)
                 if self.identity.restfulness <= 30 and combined.get("restfulness", 0) <= 0:
                     _add("restfulness", 4)
+
+            # Gentle ceiling homeostasis keeps vitals dynamic rather than pinned at 100
+            for _stat_key, _thresh in (("morale", 90), ("focus", 90), ("social", 90), ("fitness", 92)):
+                if getattr(self.identity, _stat_key) >= _thresh and combined.get(_stat_key, 0) <= 0:
+                    _add(_stat_key, -1)
+            for _ckey, _cs in self.identity.custom_stats.items():
+                if _cs.kind == "vital" and _cs.value >= 92 and combined.get(_ckey, 0) <= 0:
+                    _add(_ckey, -1)
+
+            # Evening caffeine need taper & daytime high-caffeine-need edginess
+            if (hour >= 19 or hour < 6) and self.identity.caffeine_need > 55 and combined.get("caffeine_need", 0) <= 0:
+                _add("caffeine_need", -2)
+            if (
+                8 <= hour <= 17
+                and self.identity.caffeine_need >= 80
+                and self.identity.stress < 20
+                and combined.get("stress", 0) <= 0
+            ):
+                _add("stress", 2)
 
             if self.identity.restfulness <= 20:
                 _add("focus", -2)
