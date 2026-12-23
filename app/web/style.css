@@ -2174,3 +2174,81 @@ textarea:focus {
 .tl-ev-caption {
   color: var(--text);
 }
+
+/* Collapsible Soul & Memory Section Cards */
+.soul-section-card {
+  padding: 0;
+  overflow: hidden;
+}
+
+.soul-section-summary {
+  list-style: none;
+  cursor: pointer;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 14px 16px;
+  user-select: none;
+  transition: background 0.15s ease;
+}
+
+.soul-section-summary::-webkit-details-marker {
+  display: none;
+}
+
+.soul-section-summary::before {
+  content: "\25B6";
+  font-size: 0.72rem;
+  color: var(--muted);
+  margin-top: 5px;
+  flex-shrink: 0;
+  transition: transform 0.15s ease;
+}
+
+.soul-section-card[open] > .soul-section-summary::before {
+  transform: rotate(90deg);
+}
+
+.soul-section-summary:hover {
+  background: rgba(88, 166, 255, 0.06);
+}
+
+.soul-section-heading {
+  flex: 1;
+  min-width: 0;
+}
+
+.soul-section-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.soul-section-title-row h2 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.soul-section-desc {
+  margin: 4px 0 0;
+  font-size: 0.82rem;
+  color: var(--muted);
+  line-height: 1.38;
+}
+
+.soul-section-body {
+  padding: 0 16px 16px;
+  border-top: 1px solid var(--border);
+}
+
+.soul-section-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 12px 0;
+  font-size: 0.8rem;
+}

@@ -625,6 +625,16 @@ def test_collapsible_memory_pyramid_tree_engine_and_api(tmp_path: Path) -> None:
 
         r_html = client.get("/")
         assert r_html.status_code == 200
+        for section_id in (
+            "soul-section-identity",
+            "soul-section-memories",
+            "soul-section-pyramid",
+            "soul-section-episodic",
+        ):
+            assert f'<details class="card soul-section-card" id="{section_id}">' in r_html.text
+        assert r_html.text.count('class="soul-section-desc"') == 4
+        assert 'id="soul-identity-pill"' in r_html.text
+        assert 'id="soul-memories-count-tag"' in r_html.text
         assert 'id="timeline-pyramid-tree"' in r_html.text
         assert 'id="btn-timeline-refresh"' in r_html.text
         assert 'id="btn-timeline-collapse-all"' in r_html.text
