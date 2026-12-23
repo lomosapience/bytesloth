@@ -30,26 +30,30 @@ providers:
     api_key_env: GEMINI_API_KEY
     timeout_sec: 15
 
-  # --- Optional OpenAI-compatible provider examples (uncomment to mix in without touching code) ---
-  # openrouter:
-  #   type: openai_compatible
-  #   base_url: "https://openrouter.ai/api/v1"
-  #   api_key_env: OPENROUTER_API_KEY
-  #   timeout_sec: 15
-  #   extra_headers:
-  #     HTTP-Referer: "https://github.com/lomosapience/bytesloth"
-  #     X-Title: "ByteSloth"
-  #
-  # groq:
-  #   type: openai_compatible
-  #   base_url: "https://api.groq.com/openai/v1"
-  #   api_key_env: GROQ_API_KEY
-  #   timeout_sec: 12
-  #   reset_policy:
-  #     timezone: "UTC"
-  #     reset_time: "00:00"
-  #     buffer_minutes: 1
-  #
+  groq:
+    type: openai_compatible
+    base_url: "https://api.groq.com/openai/v1"
+    api_key_env: GROQ_API_KEY
+    timeout_sec: 12
+    reset_policy:
+      timezone: "UTC"
+      reset_time: "00:00"
+      buffer_minutes: 1
+
+  openrouter:
+    type: openai_compatible
+    base_url: "https://openrouter.ai/api/v1"
+    api_key_env: OPENROUTER_API_KEY
+    timeout_sec: 25
+    reset_policy:
+      timezone: "UTC"
+      reset_time: "00:00"
+      buffer_minutes: 1
+    extra_headers:
+      HTTP-Referer: "https://github.com/lomosapience/bytesloth"
+      X-Title: "ByteSloth"
+
+  # --- Optional local Ollama example (uncomment to mix in without touching code) ---
   # local_ollama:
   #   type: openai_compatible
   #   base_url: "http://host.docker.internal:11434/v1"
@@ -141,16 +145,72 @@ models:
     max_input_tokens: 12000   # Strict 16K TPM guard (leaves headroom for response tokens)
     supports_vision: false
 
-  # --- Example OpenAI-compatible models (uncomment alongside providers above) ---
-  # groq-llama-3.3-70b:
-  #   provider: groq
-  #   model_name: llama-3.3-70b-versatile
-  #   rpm: 30
-  #   tpm: 12000
-  #   rpd: 1000
-  #   max_input_tokens: 9000
-  #   supports_vision: false
-  #
+  # --- Groq Free Tier Models (1,000 RPD, strict 6K-8K TPM guards) ---
+  groq-gpt-oss-120b:
+    provider: groq
+    model_name: openai/gpt-oss-120b
+    rpm: 30
+    tpm: 8000
+    rpd: 1000
+    max_input_tokens: 6000
+    supports_vision: false
+
+  groq-qwen3.8-27b:
+    provider: groq
+    model_name: qwen/qwen3.8-27b
+    rpm: 30
+    tpm: 6000
+    rpd: 1000
+    max_input_tokens: 4500
+    supports_vision: false
+
+  groq-gpt-oss-20b:
+    provider: groq
+    model_name: openai/gpt-oss-20b
+    rpm: 30
+    tpm: 8000
+    rpd: 1000
+    max_input_tokens: 6000
+    supports_vision: false
+
+  # --- OpenRouter Tier 1 `:free` Models (50 RPD shared across account) ---
+  nemotron-3-ultra-550b-a55b-free:
+    provider: openrouter
+    model_name: nvidia/nemotron-3-ultra-550b-a55b:free
+    rpm: 8
+    tpm: 60000
+    rpd: 8
+    max_input_tokens: 24000
+    supports_vision: false
+
+  nemotron-3.5-super-vl-free:
+    provider: openrouter
+    model_name: nvidia/nemotron-3.5-super-vl:free
+    rpm: 10
+    tpm: 80000
+    rpd: 14
+    max_input_tokens: 24000
+    supports_vision: true
+
+  nemotron-3.5-lightning-free:
+    provider: openrouter
+    model_name: nvidia/nemotron-3.5-lightning:free
+    rpm: 12
+    tpm: 80000
+    rpd: 20
+    max_input_tokens: 16000
+    supports_vision: false
+
+  openrouter-free:
+    provider: openrouter
+    model_name: openrouter/free
+    rpm: 10
+    tpm: 60000
+    rpd: 8
+    max_input_tokens: 16000
+    supports_vision: false
+
+  # --- Example local Ollama model (uncomment alongside local_ollama above) ---
   # ollama-qwen2.5-7b:
   #   provider: local_ollama
   #   model_name: qwen2.5:7b
@@ -166,14 +226,18 @@ pools:
       - gemini-4-hydrogen
       - gemini-helium
       - gemini-3.8-flash
+      - groq-gpt-oss-120b
+      - nemotron-3-ultra-550b-a55b-free
+      - nemotron-3.5-super-vl-free
+      - openrouter-free
     fallback_pool: smart
     budget:
-      memory_limit: 20
-      recent_log_limit: 20
-      max_output_tokens: 1200
-      shared_sprite_limit: 32
+      memory_limit: 45
+      recent_log_limit: 25
+      max_output_tokens: 2400
+      shared_sprite_limit: 64
       deck_refresh_hours: 6
-      deck_items_per_bucket: 8
+      deck_items_per_bucket: 12
 
   smart:
     description: "Direct chat / Telegram conversations and deeper thoughts every 15-20 min"
@@ -184,14 +248,19 @@ pools:
       - gemini-3.5-flash
       - gemini-helium
       - gemini-4-hydrogen
+      - groq-gpt-oss-120b
+      - groq-qwen3.8-27b
+      - nemotron-3.5-super-vl-free
+      - nemotron-3.5-lightning-free
+      - openrouter-free
     fallback_pool: pulse
     budget:
-      memory_limit: 14
-      recent_log_limit: 16
-      max_output_tokens: 480
-      shared_sprite_limit: 32
+      memory_limit: 30
+      recent_log_limit: 20
+      max_output_tokens: 900
+      shared_sprite_limit: 64
       deck_refresh_hours: 4
-      deck_items_per_bucket: 8
+      deck_items_per_bucket: 12
 
   pulse:
     description: "Frequent e-ink status updates, news, transit, and weather quips"
@@ -200,11 +269,13 @@ pools:
       - gemini-3.1-flash-lite
       - gemma-4-31b-it
       - gemma-4-26b-a4b-it
+      - groq-qwen3.8-27b
+      - groq-gpt-oss-20b
     fallback_pool: null
     budget:
-      memory_limit: 8
-      recent_log_limit: 10
-      max_output_tokens: 260
-      shared_sprite_limit: 24
-      deck_refresh_hours: 6
-      deck_items_per_bucket: 6
+      memory_limit: 14
+      recent_log_limit: 14
+      max_output_tokens: 380
+      shared_sprite_limit: 40
+      deck_refresh_hours: 4
+      deck_items_per_bucket: 12

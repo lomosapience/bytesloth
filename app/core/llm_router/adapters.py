@@ -432,6 +432,7 @@ class OpenAICompatibleAdapter:
         max_output_tokens = int(kwargs.get("max_output_tokens", 260))
         timeout_sec = float(kwargs.get("timeout_sec") or self.provider_spec.timeout_sec)
         response_schema: dict[str, Any] | None = kwargs.get("response_schema")
+        thinking_level = str(kwargs.get("thinking_level") or "").strip().lower()
 
         sys_text = system_prompt.strip()
         if response_schema is not None:
@@ -460,15 +461,25 @@ class OpenAICompatibleAdapter:
         }
         if response_schema is not None:
             payload["response_format"] = {"type": "json_object"}
+        if "openrouter.ai" in base_url.lower() and thinking_level in {
+            "minimal",
+            "low",
+            "medium",
+            "high",
+        }:
+            payload["reasoning"] = {"effort": thinking_level}
 
         try:
             async with self._make_client(timeout_sec) as client:
                 resp = await client.post(
                     f"{base_url}/chat/completions", headers=headers, json=payload
                 )
-                if resp.status_code in (400, 422) and "response_format" in payload:
+                if resp.status_code in (400, 422) and (
+                    "response_format" in payload or "reasoning" in payload
+                ):
                     retry_payload = dict(payload)
                     retry_payload.pop("response_format", None)
+                    retry_payload.pop("reasoning", None)
                     resp = await client.post(
                         f"{base_url}/chat/completions", headers=headers, json=retry_payload
                     )
@@ -502,7 +513,12 @@ class OpenAICompatibleAdapter:
             )
         text = str(content).strip()
         if not text:
-            raise ProviderError("OpenAI-compatible response returned empty message content.")
+            finish_reason = choices[0].get("finish_reason")
+            reasoning_present = bool(msg.get("reasoning") or msg.get("reasoning_content"))
+            raise ProviderError(
+                "OpenAI-compatible response returned empty message content "
+                f"(finish_reason={finish_reason}, reasoning_present={reasoning_present})."
+            )
         return text
 
 

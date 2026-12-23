@@ -865,9 +865,9 @@ class MemoryTimelineEngine:
         """Return a token-bounded hierarchical memory slice + FTS5 recalled past moments."""
         is_full = detail == "full"
         tier_limits = (
-            {"hour": 6, "day": 5, "week": 3, "month": 3, "year": 5}
+            {"hour": 12, "day": 10, "week": 6, "month": 6, "year": 5}
             if is_full
-            else {"hour": 3, "day": 2, "week": 1}
+            else {"hour": 4, "day": 3, "week": 2}
         )
         pyramid: dict[str, list[dict[str, Any]]] = {}
         seen_keys: set[tuple[str, str]] = set()
@@ -885,7 +885,7 @@ class MemoryTimelineEngine:
 
         recalled: list[dict[str, Any]] = []
         if query_text.strip():
-            for hit in self.search(query_text, limit=6):
+            for hit in self.search(query_text, limit=12 if is_full else 8):
                 key = (hit["tier"], hit["period_key"])
                 if key in seen_keys:
                     continue
@@ -896,11 +896,11 @@ class MemoryTimelineEngine:
                         "tier": hit["tier"],
                         "period": hit["period_key"],
                         "mood": hit.get("mood", "idle"),
-                        "facts": (payload.get("facts") or [])[:3],
+                        "facts": (payload.get("facts") or [])[: (4 if is_full else 3)],
                         **({"reflection": payload["reflection"]} if payload.get("reflection") else {}),
                     }
                 )
-                if len(recalled) >= (3 if is_full else 2):
+                if len(recalled) >= (6 if is_full else 4):
                     break
 
         if not pyramid and not recalled:
@@ -1238,10 +1238,10 @@ class MemoryTimelineEngine:
 
         # 2. Parent tiers rolled upward strictly from factual child summaries
         tier_chain = (
-            ("hour", "day", format_day_key(local_dt), day_bounds, "smart", 360),
-            ("day", "week", format_week_key(local_dt), week_bounds, "smart", 420),
-            ("week", "month", format_month_key(local_dt), month_bounds, "evolution", 480),
-            ("month", "year", format_year_key(local_dt), year_bounds, "evolution", 560),
+            ("hour", "day", format_day_key(local_dt), day_bounds, "pulse", 480),
+            ("day", "week", format_week_key(local_dt), week_bounds, "smart", 520),
+            ("week", "month", format_month_key(local_dt), month_bounds, "evolution", 640),
+            ("month", "year", format_year_key(local_dt), year_bounds, "evolution", 760),
         )
         min_day = format_day_key(local_dt - timedelta(days=DAY_CATCHUP_LOOKBACK_DAYS))
         for child_tier, parent_tier, cur_pkey, bfn, pool, max_tok in tier_chain:

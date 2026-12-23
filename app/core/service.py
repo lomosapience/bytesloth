@@ -203,25 +203,26 @@ class ByteSlothService:
         """Schedule autonomous reflection or offline caption deck caching using pool budgets."""
         if not self._bg_maintenance_enabled or not self.model_router.has_enabled_providers():
             return
-        smart_budget = self.model_router.get_pool_budget("smart")
+        pulse_budget = self.model_router.get_pool_budget("pulse")
         reflection_cycles = self.model_router.get_pool_reflection_cycles(
             self._effective_refresh_minutes(), 6
         )
         if self.soul.should_reflect(reflection_interval=reflection_cycles):
             async def _run_reflect() -> None:
                 try:
-                    await self.soul.run_reflection(self.model_router)
+                    await self.soul.run_reflection(self.model_router, pool="pulse")
                 except Exception as exc:
                     logger.warning("Background soul reflection failed: %s", exc)
 
             self._spawn_bg(_run_reflect(), name="bytesloth-soul-reflection")
-        elif self.soul.needs_deck_refresh(refresh_hours=smart_budget.deck_refresh_hours):
+        elif self.soul.needs_deck_refresh(refresh_hours=pulse_budget.deck_refresh_hours):
             async def _run_deck() -> None:
                 try:
                     await self.soul.refresh_offline_deck(
                         self.model_router,
                         recent_context=context_summary,
-                        items_per_bucket=smart_budget.deck_items_per_bucket,
+                        items_per_bucket=pulse_budget.deck_items_per_bucket,
+                        pool="pulse",
                     )
                 except Exception as exc:
                     logger.warning("Background offline deck refresh failed: %s", exc)
@@ -236,7 +237,7 @@ class ByteSlothService:
                     await self.soul.timeline.run_catchup(
                         self.model_router,
                         now_local=datetime.now(self.plugin_manager._tz),
-                        max_rollups=2,
+                        max_rollups=3,
                     )
                 except Exception as exc:
                     logger.warning("Background timeline catchup skipped: %s", exc)
@@ -1266,9 +1267,18 @@ class ByteSlothService:
                         return reconn_payload
 
             active_lp = self.plugin_manager.get_plugin(resolved.active_plugin_id)
-            pulse_budget = self.model_router.get_pool_budget("pulse")
-            recent_captions = self.history.get_recent_captions(limit=12)
-            recent_log_json = self.history.format_recent_for_llm(limit=pulse_budget.recent_log_limit)
+            target_pool = (
+                "smart"
+                if source in {"RECONNECTED_AFTER_ISOLATION", "manual_refresh"}
+                else "pulse"
+            )
+            target_budget = self.model_router.get_pool_budget(target_pool)
+            recent_captions = self.history.get_recent_captions(
+                limit=max(12, target_budget.recent_log_limit)
+            )
+            recent_log_json = self.history.format_recent_for_llm(
+                limit=target_budget.recent_log_limit
+            )
             result: BrainResult = await self.brain.decide(
                 resolved,
                 active_lp,

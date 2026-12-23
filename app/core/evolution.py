@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.config import Settings
 from app.core.brain import BehaviorLogStore
+from app.core.llm_router.config import DEFAULT_POOL_BUDGETS
 from app.core.model_router import ModelRouter
 from app.core.persistence import atomic_write_json, atomic_write_text
 from app.core.soul import EVOLVED_RULE_ID_RE, SoulEngine
@@ -915,23 +916,25 @@ class EvolutionEngine:
         atomic_write_text(md_path, md)
         return md_path
 
-    def _build_soul_experience_snapshot(self, day_key: str = "") -> dict[str, Any]:
+    def _build_soul_experience_snapshot(
+        self, day_key: str = "", memory_limit: int = 35
+    ) -> dict[str, Any]:
         """Extract compact Soul identity, live vitals telemetry, core memories, and episodic notes for Evolution."""
         if self.soul is None:
             return {"available": False, "core_memories": [], "recent_memory_notes": []}
         ident = self.soul.identity
         memories = [
             {"category": m.category, "text": m.text, "source": m.source}
-            for m in self.soul.memories[:15]
+            for m in self.soul.memories[:memory_limit]
         ]
         seen_notes: set[str] = set()
         recent_notes: list[str] = []
-        for entry in self.soul.get_recent_episodic(limit=40):
+        for entry in self.soul.get_recent_episodic(limit=80):
             note = (entry.memory_note or "").strip()
             if note and note.lower() not in seen_notes:
                 seen_notes.add(note.lower())
                 recent_notes.append(f"[{entry.plugin_id}/{entry.emotion}] {note}")
-            if len(recent_notes) >= 12:
+            if len(recent_notes) >= 24:
                 break
         timeline_ctx = self.soul.timeline.build_pyramid_context(detail="full")
         return {
@@ -1086,12 +1089,19 @@ class EvolutionEngine:
     ) -> EvolutionProposal:
         """Generate ONE experience-driven evolution proposal from Soul memories, transitions, metrics & 2x2 sheet."""
         day_key = now_local.date().isoformat()
+        evo_budget = (
+            self.model_router.get_pool_budget("evolution")
+            if self.model_router is not None
+            else DEFAULT_POOL_BUDGETS["evolution"]
+        )
         self.evaluate_applied_impacts()
         entries = self.behavior_log.get_recent_entries(limit=200)
         metrics = compute_daily_metrics(entries, day_key, installed_plugins=installed_plugins)
         sheet_png, snap_count = self.sampler.build_contact_sheet_png(day_key)
-        recent_log = self.behavior_log.format_recent_for_llm(limit=18)
-        soul_snapshot = self._build_soul_experience_snapshot(day_key=day_key)
+        recent_log = self.behavior_log.format_recent_for_llm(limit=evo_budget.recent_log_limit)
+        soul_snapshot = self._build_soul_experience_snapshot(
+            day_key=day_key, memory_limit=evo_budget.memory_limit
+        )
 
         plugin_summary = [
             {
@@ -1197,7 +1207,6 @@ class EvolutionEngine:
         parsed: EvolutionProposalOutput | None = None
 
         if self.model_router is not None and self.model_router.has_enabled_providers():
-            evo_budget = self.model_router.get_pool_budget("evolution")
             res = await self.model_router.generate_structured(
                 EvolutionProposalOutput,
                 system_instruction=EVOLUTION_SYSTEM_PROMPT,

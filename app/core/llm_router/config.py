@@ -153,38 +153,38 @@ class PoolBudget(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    memory_limit: int = Field(default=10, ge=1, le=40)
-    recent_log_limit: int = Field(default=12, ge=1, le=40)
-    max_output_tokens: int = Field(default=320, ge=64, le=4096)
-    shared_sprite_limit: int = Field(default=24, ge=4, le=64)
-    deck_refresh_hours: int = Field(default=6, ge=1, le=24)
-    deck_items_per_bucket: int = Field(default=6, ge=3, le=12)
+    memory_limit: int = Field(default=14, ge=1, le=80)
+    recent_log_limit: int = Field(default=14, ge=1, le=60)
+    max_output_tokens: int = Field(default=380, ge=64, le=4096)
+    shared_sprite_limit: int = Field(default=40, ge=4, le=128)
+    deck_refresh_hours: int = Field(default=4, ge=1, le=24)
+    deck_items_per_bucket: int = Field(default=12, ge=3, le=12)
 
 
 DEFAULT_POOL_BUDGETS: dict[str, PoolBudget] = {
     "evolution": PoolBudget(
-        memory_limit=20,
-        recent_log_limit=20,
-        max_output_tokens=1200,
-        shared_sprite_limit=32,
+        memory_limit=45,
+        recent_log_limit=25,
+        max_output_tokens=2400,
+        shared_sprite_limit=64,
         deck_refresh_hours=6,
-        deck_items_per_bucket=8,
+        deck_items_per_bucket=12,
     ),
     "smart": PoolBudget(
-        memory_limit=14,
-        recent_log_limit=16,
-        max_output_tokens=480,
-        shared_sprite_limit=32,
+        memory_limit=30,
+        recent_log_limit=20,
+        max_output_tokens=900,
+        shared_sprite_limit=64,
         deck_refresh_hours=4,
-        deck_items_per_bucket=8,
+        deck_items_per_bucket=12,
     ),
     "pulse": PoolBudget(
-        memory_limit=8,
-        recent_log_limit=10,
-        max_output_tokens=260,
-        shared_sprite_limit=24,
-        deck_refresh_hours=6,
-        deck_items_per_bucket=6,
+        memory_limit=14,
+        recent_log_limit=14,
+        max_output_tokens=380,
+        shared_sprite_limit=40,
+        deck_refresh_hours=4,
+        deck_items_per_bucket=12,
     ),
 }
 
