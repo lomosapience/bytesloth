@@ -78,18 +78,29 @@ class _ScriptedAdapter:
 
 
 def test_default_and_example_yaml_configs_and_validation() -> None:
-    # 1. Shipped default config matches exact Gemini Free Tier quotas & pools
+    # 1. Shipped default config matches exact Gemini + Groq + OpenRouter quotas & pools
     cfg = load_router_config(PROJECT_ROOT / "config" / "llm_router.yaml")
     assert cfg.reset_policy.timezone == "America/Los_Angeles"
     assert cfg.reset_policy.reset_time == "00:00"
     assert cfg.reset_policy.buffer_minutes == 1
     assert cfg.providers["gemini_free"].type == "gemini"
     assert cfg.providers["gemini_free"].api_key_env == "GEMINI_API_KEY"
+    assert cfg.providers["groq"].type == "openai_compatible"
+    assert cfg.providers["groq"].api_key_env == "GROQ_API_KEY"
+    assert cfg.effective_reset_policy("groq").timezone == "UTC"
+    assert cfg.providers["openrouter"].type == "openai_compatible"
+    assert cfg.providers["openrouter"].api_key_env == "OPENROUTER_API_KEY"
+    assert cfg.providers["openrouter"].timeout_sec == 25.0
+    assert cfg.effective_reset_policy("openrouter").timezone == "UTC"
 
     assert cfg.pools["evolution"].models == [
         "gemini-4-hydrogen",
         "gemini-helium",
         "gemini-3.8-flash",
+        "groq-gpt-oss-120b",
+        "nemotron-3-ultra-550b-a55b-free",
+        "nemotron-3.5-super-vl-free",
+        "openrouter-free",
     ]
     assert cfg.pools["evolution"].fallback_pool == "smart"
 
@@ -100,6 +111,11 @@ def test_default_and_example_yaml_configs_and_validation() -> None:
         "gemini-3.5-flash",
         "gemini-helium",
         "gemini-4-hydrogen",
+        "groq-gpt-oss-120b",
+        "groq-qwen3.8-27b",
+        "nemotron-3.5-super-vl-free",
+        "nemotron-3.5-lightning-free",
+        "openrouter-free",
     ]
     assert cfg.pools["smart"].fallback_pool == "pulse"
 
@@ -108,13 +124,21 @@ def test_default_and_example_yaml_configs_and_validation() -> None:
         "gemini-3.1-flash-lite",
         "gemma-4-31b-it",
         "gemma-4-26b-a4b-it",
+        "groq-qwen3.8-27b",
+        "groq-gpt-oss-20b",
     ]
     assert cfg.pools["pulse"].fallback_pool is None
 
-    # Exact quota checks including 16K TPM guard on Gemma models + per-pool budgets
+    # Exact quota checks across Gemini, Groq & OpenRouter Tier 1 `:free` + per-pool budgets
     assert (cfg.models["gemini-4-hydrogen"].rpm, cfg.models["gemini-4-hydrogen"].tpm, cfg.models["gemini-4-hydrogen"].rpd) == (5, 250000, 20)
     assert (cfg.models["gemini-3.5-flash-lite"].rpm, cfg.models["gemini-3.5-flash-lite"].tpm, cfg.models["gemini-3.5-flash-lite"].rpd) == (15, 250000, 500)
     assert (cfg.models["gemma-4-31b-it"].rpm, cfg.models["gemma-4-31b-it"].tpm, cfg.models["gemma-4-31b-it"].rpd) == (30, 16000, 14400)
+    assert (cfg.models["groq-gpt-oss-120b"].rpm, cfg.models["groq-gpt-oss-120b"].tpm, cfg.models["groq-gpt-oss-120b"].rpd) == (30, 8000, 1000)
+    assert (cfg.models["groq-qwen3.8-27b"].rpm, cfg.models["groq-qwen3.8-27b"].tpm, cfg.models["groq-qwen3.8-27b"].rpd) == (30, 6000, 1000)
+    assert (cfg.models["nemotron-3-ultra-550b-a55b-free"].rpm, cfg.models["nemotron-3-ultra-550b-a55b-free"].tpm, cfg.models["nemotron-3-ultra-550b-a55b-free"].rpd) == (8, 60000, 8)
+    assert (cfg.models["nemotron-3.5-super-vl-free"].rpm, cfg.models["nemotron-3.5-super-vl-free"].tpm, cfg.models["nemotron-3.5-super-vl-free"].rpd) == (10, 80000, 14)
+    assert (cfg.models["nemotron-3.5-lightning-free"].rpm, cfg.models["nemotron-3.5-lightning-free"].tpm, cfg.models["nemotron-3.5-lightning-free"].rpd) == (12, 80000, 20)
+    assert (cfg.models["openrouter-free"].rpm, cfg.models["openrouter-free"].tpm, cfg.models["openrouter-free"].rpd) == (10, 60000, 8)
     assert cfg.models["gemma-4-31b-it"].effective_max_input_tokens() <= 13600
     assert cfg.models["gemma-4-26b-a4b-it"].effective_max_input_tokens() <= 13600
     assert cfg.scheduler.evolution_interval_hours == 24
@@ -158,7 +182,13 @@ def test_round_robin_rotation_and_persistence(tmp_path: Path) -> None:
     clock = _MutableClock(datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc))
     state_path = tmp_path / "router_state.json"
 
-    router = LLMRouter(cfg, state_path=state_path, adapters={"gemini_free": adapter}, clock=clock)
+    router = LLMRouter(
+        cfg,
+        state_path=state_path,
+        adapters={"gemini_free": adapter},
+        env={"GEMINI_API_KEY": "test-key"},
+        clock=clock,
+    )
 
     picks: list[str] = []
     for _ in range(6):
@@ -176,7 +206,13 @@ def test_round_robin_rotation_and_persistence(tmp_path: Path) -> None:
     assert state_path.exists()
 
     # After simulated Pi reboot (reload from disk), RPD counts & cursor persist
-    reloaded = LLMRouter(cfg, state_path=state_path, adapters={"gemini_free": adapter}, clock=clock)
+    reloaded = LLMRouter(
+        cfg,
+        state_path=state_path,
+        adapters={"gemini_free": adapter},
+        env={"GEMINI_API_KEY": "test-key"},
+        clock=clock,
+    )
     status = reloaded.get_status_payload()
     assert status["models"]["gemini-4-hydrogen"]["requests_today"] == 2
     assert status["models"]["gemini-4-hydrogen"]["remaining_rpd"] == 18
@@ -187,7 +223,11 @@ def test_rpm_429_cooldown_skips_without_retry_spam_and_recovers(tmp_path: Path) 
     adapter = _ScriptedAdapter("mock")
     clock = _MutableClock(datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc))
     router = LLMRouter(
-        cfg, state_path=tmp_path / "state.json", adapters={"gemini_free": adapter}, clock=clock
+        cfg,
+        state_path=tmp_path / "state.json",
+        adapters={"gemini_free": adapter},
+        env={"GEMINI_API_KEY": "test-key"},
+        clock=clock,
     )
 
     # First model in evolution hits 429 RPM -> immediate switch to 2nd model, no retry on 1st
@@ -227,7 +267,13 @@ def test_rpd_429_exhaustion_until_timezone_aware_midnight_pt_reset(tmp_path: Pat
     _, expected_reset_utc = compute_reset_window(start_utc, ResetPolicy())
     assert expected_reset_utc == datetime(2026, 12, 20, 0, 1, tzinfo=pt).astimezone(timezone.utc)
 
-    router = LLMRouter(cfg, state_path=state_path, adapters={"gemini_free": adapter}, clock=clock)
+    router = LLMRouter(
+        cfg,
+        state_path=state_path,
+        adapters={"gemini_free": adapter},
+        env={"GEMINI_API_KEY": "test-key"},
+        clock=clock,
+    )
     adapter.queue_error(
         "gemini-4-hydrogen",
         RateLimitError("429 GenerateRequestsPerDayPerProjectPerModel exceeded", kind="rpd"),
@@ -238,7 +284,13 @@ def test_rpd_429_exhaustion_until_timezone_aware_midnight_pt_reset(tmp_path: Pat
 
     # Reload from disk at 00:00:30 PT (still inside 1-min buffer) -> STILL exhausted!
     clock.now = datetime(2026, 12, 20, 0, 0, 30, tzinfo=pt).astimezone(timezone.utc)
-    reloaded = LLMRouter(cfg, state_path=state_path, adapters={"gemini_free": adapter}, clock=clock)
+    reloaded = LLMRouter(
+        cfg,
+        state_path=state_path,
+        adapters={"gemini_free": adapter},
+        env={"GEMINI_API_KEY": "test-key"},
+        clock=clock,
+    )
     st_before = reloaded.get_status_payload()["models"]["gemini-4-hydrogen"]
     assert st_before["status"] == "exhausted"
     assert st_before["remaining_rpd"] == 0
@@ -255,7 +307,11 @@ def test_16k_tpm_token_guard_skips_gemma_on_large_prompts(tmp_path: Path) -> Non
     adapter = _ScriptedAdapter("mock")
     clock = _MutableClock(datetime(2026, 12, 19, 14, 0, tzinfo=timezone.utc))
     router = LLMRouter(
-        cfg, state_path=tmp_path / "state.json", adapters={"gemini_free": adapter}, clock=clock
+        cfg,
+        state_path=tmp_path / "state.json",
+        adapters={"gemini_free": adapter},
+        env={"GEMINI_API_KEY": "test-key"},
+        clock=clock,
     )
 
     # Start pulse cursor right on gemma-4-31b-it (index 2)
@@ -279,7 +335,11 @@ def test_cross_pool_fallback_evolution_to_smart_to_pulse(tmp_path: Path) -> None
     adapter = _ScriptedAdapter("mock")
     clock = _MutableClock(datetime(2026, 12, 19, 15, 0, tzinfo=timezone.utc))
     router = LLMRouter(
-        cfg, state_path=tmp_path / "state.json", adapters={"gemini_free": adapter}, clock=clock
+        cfg,
+        state_path=tmp_path / "state.json",
+        adapters={"gemini_free": adapter},
+        env={"GEMINI_API_KEY": "test-key"},
+        clock=clock,
     )
 
     # Exhaust all 3 models in `evolution` -> should fall back to `smart` (`gemini-3.7-flash` / `gemini-3.6-flash` / `gemini-3.5-flash`)
@@ -1159,3 +1219,70 @@ def test_404_cooldown_thinking_level_payload_and_fetch_models_inheritance(
         mr.fetch_router_provider_models(RouterFetchModelsRequest(provider_id="gemini_free"))
     )
     assert "gemini-3.7-flash" in found
+
+
+def test_openrouter_reasoning_effort_retry_and_empty_content_diagnostics() -> None:
+    from app.core.llm_router.adapters import OpenAICompatibleAdapter, ProviderError
+
+    sent_payloads: list[dict[str, Any]] = []
+    mode = {"case": "retry_400"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        sent_payloads.append(body)
+        if mode["case"] == "retry_400":
+            if "reasoning" in body or "response_format" in body:
+                return httpx.Response(400, json={"error": "unsupported reasoning param"})
+            return httpx.Response(
+                200,
+                json={"choices": [{"finish_reason": "stop", "message": {"content": '{"ok": true}'}}]},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {"content": "", "reasoning": "thinking consumed budget"},
+                    }
+                ]
+            },
+        )
+
+    pspec = ProviderSpec(
+        type="openai_compatible",
+        base_url="https://openrouter.ai/api/v1",
+        api_key_env="OPENROUTER_API_KEY",
+    )
+    mspec = ModelSpec(
+        provider="openrouter",
+        model_name="nvidia/nemotron-3.5-lightning:free",
+        rpm=12,
+        tpm=80000,
+        rpd=20,
+    )
+    adapter = OpenAICompatibleAdapter(
+        pspec,
+        env={"OPENROUTER_API_KEY": "test-or-key"},
+        http_transport=httpx.MockTransport(handler),
+    )
+
+    out = asyncio.run(
+        adapter.generate(
+            "Say hi",
+            "System",
+            mspec,
+            thinking_level="LOW",
+            response_schema={"type": "object"},
+        )
+    )
+    assert out == '{"ok": true}'
+    assert len(sent_payloads) == 2
+    assert sent_payloads[0]["reasoning"] == {"effort": "low"}
+    assert sent_payloads[0]["response_format"] == {"type": "json_object"}
+    assert "reasoning" not in sent_payloads[1]
+    assert "response_format" not in sent_payloads[1]
+
+    mode["case"] = "empty_reasoning"
+    with pytest.raises(ProviderError, match="finish_reason=length, reasoning_present=True"):
+        asyncio.run(adapter.generate("Say hi", "System", mspec, thinking_level="LOW"))
