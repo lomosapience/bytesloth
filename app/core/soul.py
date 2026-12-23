@@ -34,7 +34,7 @@ OFFLINE_DECK_REFRESH_HOURS = 6
 RECONNECTION_THRESHOLD_MINUTES = 30
 MAX_CORE_MEMORIES = 40
 MAX_EPISODIC_ENTRIES = 250
-MAX_CAPTIONS_PER_BUCKET = 12
+MAX_CAPTIONS_PER_BUCKET = 16
 MAX_EVOLVED_RULES = 25
 LOCAL_BRAIN_MAX_CABIN_FEVER = 30
 LOCAL_VITAL_MAPPINGS_MAX_BYTES = 64 * 1024
@@ -2609,6 +2609,7 @@ class SoulEngine:
         *,
         recent_context: str = "",
         items_per_bucket: int = 5,
+        pool: str = "pulse",
     ) -> bool:
         """Pre-generate fresh mood-tagged captions via the active LLM and merge into rolling reservoir."""
         self._last_deck_attempt_utc = datetime.now(timezone.utc)
@@ -2616,7 +2617,7 @@ class SoulEngine:
             return False
 
         per_bucket = max(5, min(MAX_CAPTIONS_PER_BUCKET, int(items_per_bucket)))
-        soul_ctx = self.format_soul_context_for_prompt(memory_limit=8)
+        soul_ctx = self.format_soul_context_for_prompt(memory_limit=14)
         prompt = (
             f"Soul State:\n{json.dumps(soul_ctx, ensure_ascii=True, indent=2)}\n\n"
             f"Recent Context: {recent_context or 'Regular developer desk day in Stockholm.'}\n\n"
@@ -2628,8 +2629,8 @@ class SoulEngine:
             system_instruction=DECK_SYSTEM_PROMPT,
             user_prompt=prompt,
             temperature=0.9,
-            max_output_tokens=max(900, per_bucket * 160),
-            pool="smart",
+            max_output_tokens=max(1200, per_bucket * 160),
+            pool=pool,
         )
         if res is None:
             return False
@@ -2703,9 +2704,9 @@ class SoulEngine:
             "streak_break_active": streak.should_break,
         }
 
-    async def run_reflection(self, router: ModelRouter) -> dict[str, Any]:
+    async def run_reflection(self, router: ModelRouter, *, pool: str = "pulse") -> dict[str, Any]:
         """Distill recent episodic logs into core_memories.json and subtly drift personality traits."""
-        recent_entries = list(reversed(self._episodic[:12]))
+        recent_entries = list(reversed(self._episodic[:18]))
         if not recent_entries:
             return {"reflected": False, "reason": "No episodic thoughts recorded yet."}
 
@@ -2724,10 +2725,17 @@ class SoulEngine:
             }
             for e in recent_entries
         ]
-        existing_memories = [f"[{m.category}] {m.text}" for m in self.memories[:15]]
+        existing_memories = [f"[{m.category}] {m.text}" for m in self.memories[:25]]
+        timeline_ctx = self.timeline.build_pyramid_context(detail="compact")
+        timeline_block = (
+            f"Hierarchical Memory Timeline:\n{json.dumps(timeline_ctx, ensure_ascii=True, indent=2)}\n\n"
+            if timeline_ctx
+            else ""
+        )
         prompt = (
             f"Current Identity:\n{self.identity.model_dump_json(indent=2)}\n\n"
             f"Existing Core Memories (do NOT repeat):\n{json.dumps(existing_memories, ensure_ascii=True, indent=2)}\n\n"
+            f"{timeline_block}"
             f"Recent Episodic Thoughts (chronological):\n{json.dumps(compact_episodes, ensure_ascii=True, indent=2)}\n\n"
             f"Distill 1-2 lasting core memories or inside jokes and return subtle trait deltas (-5..+5)."
         )
@@ -2737,8 +2745,8 @@ class SoulEngine:
             system_instruction=REFLECTION_SYSTEM_PROMPT,
             user_prompt=prompt,
             temperature=0.7,
-            max_output_tokens=450,
-            pool="smart",
+            max_output_tokens=600,
+            pool=pool,
         )
         if res is None:
             return {"reflected": False, "reason": "All LLM providers unavailable during reflection."}

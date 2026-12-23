@@ -118,9 +118,9 @@ def test_default_and_example_yaml_configs_and_validation() -> None:
     assert cfg.models["gemma-4-31b-it"].effective_max_input_tokens() <= 13600
     assert cfg.models["gemma-4-26b-a4b-it"].effective_max_input_tokens() <= 13600
     assert cfg.scheduler.evolution_interval_hours == 24
-    assert cfg.effective_pool_budget("evolution").max_output_tokens == 1200
-    assert cfg.effective_pool_budget("smart").max_output_tokens == 480
-    assert cfg.effective_pool_budget("pulse").max_output_tokens == 260
+    assert cfg.effective_pool_budget("evolution").max_output_tokens == 2400
+    assert cfg.effective_pool_budget("smart").max_output_tokens == 900
+    assert cfg.effective_pool_budget("pulse").max_output_tokens == 380
 
     # 2. Multi-provider example config also validates cleanly
     ex_cfg = load_router_config(PROJECT_ROOT / "config" / "llm_router.example.yaml")
@@ -515,7 +515,7 @@ def test_llm_router_api_and_reload_endpoint(tmp_path: Path) -> None:
         assert r_status.status_code == 200
         body = r_status.json()
         assert body["enabled"] is True
-        assert body["pools"]["pulse"]["budget"]["max_output_tokens"] == 260
+        assert body["pools"]["pulse"]["budget"]["max_output_tokens"] == 380
 
         # Place live override in ./data/config/llm_router.yaml and hot-reload via API
         override_dir = data_dir / "config"

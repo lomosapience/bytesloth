@@ -300,9 +300,9 @@ def test_full_hierarchy_rollup_chain_catchup_and_sleep_skip(tmp_path: Path) -> N
         ("year", "2025"),
     ]
 
-    # Verify routing pool selection across tiers
+    # Verify routing pool selection across tiers (day rollup now routed to pulse)
     pools_called = [c["pool"] for c in router.calls]
-    assert pools_called == ["pulse", "pulse", "smart", "smart", "evolution", "evolution"]
+    assert pools_called == ["pulse", "pulse", "pulse", "smart", "evolution", "evolution"]
 
     # Third run is idempotent -> 0 duplicate rollups
     res3 = asyncio.run(engine.run_catchup(router, now_local=now_local, max_rollups=6))
@@ -314,7 +314,7 @@ def test_full_hierarchy_rollup_chain_catchup_and_sleep_skip(tmp_path: Path) -> N
     assert "Pulp Fiction beat the delay blues" not in day_call["prompt"]
 
     # Verify compact vs full pyramid context + deduplicated FTS recall
-    compact = engine.build_pyramid_context(query_text="Plugin hub birthday", detail="compact")
+    compact = engine.build_pyramid_context(query_text="Pi prototype", detail="compact")
     full = engine.build_pyramid_context(query_text="Barca prototype", detail="full")
     assert "hour" in compact and "day" in compact and "month" not in compact
     assert "year" in full and "month" in full
@@ -443,7 +443,7 @@ def test_timeline_rollup_logging_and_rotating_file_log(
     assert "Timeline rollup saved: hour 2026-12-21T14" in caplog.text
     assert "pool=pulse" in caplog.text
     assert "Timeline rollup saved: day 2026-12-21" in caplog.text
-    assert "pool=smart" in caplog.text
+    assert "Timeline rollup saved: day 2026-12-21 (1 sources, pool=pulse" in caplog.text
 
     # Empty LLM response logs a clear WARNING
     engine.record_event(

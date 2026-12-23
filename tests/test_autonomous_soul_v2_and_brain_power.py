@@ -69,9 +69,22 @@ def test_pool_budgets_live_config_override_and_legacy_chain_compat(tmp_path: Pat
     evo_b = router.get_pool_budget("evolution")
     smart_b = router.get_pool_budget("smart")
     pulse_b = router.get_pool_budget("pulse")
-    assert evo_b.max_output_tokens == 1200 and evo_b.memory_limit == 20
-    assert smart_b.max_output_tokens == 480 and smart_b.memory_limit == 14
-    assert pulse_b.max_output_tokens == 260 and pulse_b.memory_limit == 8
+    assert (
+        evo_b.max_output_tokens == 2400
+        and evo_b.memory_limit == 45
+        and evo_b.deck_items_per_bucket == 12
+    )
+    assert (
+        smart_b.max_output_tokens == 900
+        and smart_b.memory_limit == 30
+        and smart_b.recent_log_limit == 20
+    )
+    assert (
+        pulse_b.max_output_tokens == 380
+        and pulse_b.memory_limit == 14
+        and pulse_b.recent_log_limit == 14
+        and pulse_b.deck_items_per_bucket == 12
+    )
     assert router.get_evolution_interval_hours() == 24
 
     # Live override in ./data/config/llm_router.yaml takes precedence on reload_pool_router()
@@ -727,3 +740,139 @@ def test_brain_streak_breaker_offline_online_and_guardrails(tmp_path: Path) -> N
     )
     assert res_auto.frame_state.plugin_id == "system_vitals"
     assert res_auto.frame_state.emotion == "overheat"
+
+
+def test_reflection_and_offline_deck_route_to_pulse_with_expanded_buckets(tmp_path: Path) -> None:
+    """Background reflection & offline deck refresh default to `pulse` and support 12-item buckets."""
+    from types import SimpleNamespace
+    from app.core.soul import (
+        EpisodicEntry,
+        OfflineDeckOutput,
+        ReflectedMemoryDraft,
+        SoulReflectionOutput,
+    )
+
+    class _RecordingRouter:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        def has_enabled_providers(self) -> bool:
+            return True
+
+        async def generate_structured(
+            self,
+            schema: Any,
+            *,
+            pool: str = "pulse",
+            max_output_tokens: int = 380,
+            user_prompt: str = "",
+            **kwargs: Any,
+        ) -> Any:
+            self.calls.append(
+                {
+                    "schema": schema.__name__,
+                    "pool": pool,
+                    "max_output_tokens": max_output_tokens,
+                    "user_prompt": user_prompt,
+                }
+            )
+            if schema is SoulReflectionOutput:
+                parsed = SoulReflectionOutput(
+                    new_memories=[ReflectedMemoryDraft(category="routine", text="Loves filter coffee.")],
+                    personality_summary="Calm, caffeinated coder.",
+                )
+            else:
+                lines = [f"Offline line {i}" for i in range(12)]
+                parsed = OfflineDeckOutput(
+                    idle=lines,
+                    night=lines,
+                    weekend=lines,
+                    cabin_fever_mild=lines,
+                    cabin_fever_deep=lines,
+                )
+            return SimpleNamespace(parsed=parsed, provider_name="stub", model="flash-lite")
+
+    soul = SoulEngine(tmp_path / "soul")
+    soul._episodic.append(
+        EpisodicEntry(
+            timestamp="2026-12-23T12:00:00Z",
+            trigger="scheduled",
+            plugin_id="core_hoodie",
+            emotion="coding",
+            caption="Compiling silently.",
+            used_llm=True,
+            model="flash-lite",
+        )
+    )
+    router = _RecordingRouter()
+
+    refl = asyncio.run(soul.run_reflection(router))
+    assert len(refl["added_memories"]) == 1
+    assert router.calls[0]["pool"] == "pulse"
+    assert router.calls[0]["max_output_tokens"] == 600
+
+    ok = asyncio.run(soul.refresh_offline_deck(router, items_per_bucket=12))
+    assert ok is True
+    assert router.calls[1]["pool"] == "pulse"
+    assert router.calls[1]["max_output_tokens"] == 1920
+    soul.timeline.close()
+
+
+def test_manual_refresh_uses_smart_pool_recent_log_limit(tmp_path: Path) -> None:
+    """manual_refresh queries smart pool's recent_log_limit instead of clamping to pulse's."""
+    import shutil
+    from app.core.brain import BrainResult
+    from app.core.service import ByteSlothService
+    from app.models import ActiveFrameState
+
+    project_root = Path(__file__).resolve().parent.parent
+    plugins_dir = tmp_path / "plugins"
+    shutil.copytree(project_root / "plugins" / "core_hoodie", plugins_dir / "core_hoodie")
+
+    cfg = Settings(
+        display_backend="mock",
+        gemini_api_key="",
+        plugins_dir=str(plugins_dir),
+        data_dir=str(tmp_path / "data"),
+        hub_registry_dir=str(tmp_path / "hub"),
+        evolution_enabled=False,
+    )
+    svc = ByteSlothService(cfg)
+    recorded_limits: list[int] = []
+    orig_format = svc.history.format_recent_for_llm
+
+    def _spy_format(limit: int = 8) -> str:
+        recorded_limits.append(limit)
+        return orig_format(limit=limit)
+
+    svc.history.format_recent_for_llm = _spy_format  # type: ignore[method-assign]
+
+    async def _fake_decide(
+        resolved: Any,
+        active_lp: Any,
+        recent_captions: list[str],
+        **kwargs: Any,
+    ) -> BrainResult:
+        return BrainResult(
+            frame_state=ActiveFrameState(
+                plugin_id=active_lp.manifest.id,
+                plugin_name=active_lp.manifest.name,
+                emotion="idle",
+                caption="Test caption.",
+                badge="TEST",
+                source=kwargs.get("trigger", "scheduled"),
+                updated_at="2026-12-23T12:00:00Z",
+            ),
+            reason="Test",
+            used_llm=False,
+            model="stub",
+            prompt_preview="",
+            context_summary="",
+        )
+
+    svc.brain.decide = _fake_decide  # type: ignore[method-assign]
+
+    asyncio.run(svc.refresh(source="manual_refresh"))
+    asyncio.run(svc.refresh(source="scheduled"))
+
+    assert recorded_limits == [20, 14]
