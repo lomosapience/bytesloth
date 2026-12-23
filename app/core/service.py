@@ -1206,7 +1206,7 @@ class ByteSlothService:
                 used_llm=used_llm,
                 context_summary=context_summary,
                 stat_deltas=applied_deltas,
-                declared_plugin_deltas=bool(declared_deltas),
+                declared_plugin_deltas=bool(declared_deltas) or self.soul.has_plugin_vital_mapping(frame_state.plugin_id),
             )
         except Exception as exc:
             logger.debug("Soul episodic recording skipped: %s", exc)
