@@ -119,62 +119,27 @@
         </div>
       </div>
 
-      <!-- Controls Grid -->
-      <div class="controls-grid">
-        <!-- Manual Sprite Preview -->
-        <div class="card">
-          <div class="card-header">
-            <h2>Force-Preview Sprite</h2>
-          </div>
-          <div class="form-row">
-            <label for="plugin-select">Plugin</label>
-            <select id="plugin-select"></select>
-          </div>
-          <div class="form-row">
-            <label for="emotion-select">Emotion</label>
-            <select id="emotion-select"></select>
-          </div>
-          <p class="sprite-desc" id="sprite-description">Select a plugin and emotion to preview.</p>
-          <div class="btn-row">
-            <button class="btn btn-secondary" id="btn-preview-sprite">Preview Sprite</button>
-          </div>
-        </div>
-
-        <!-- Custom Message -->
-        <div class="card">
-          <div class="card-header">
-            <h2>Custom Caption</h2>
-            <span class="char-counter" id="char-counter">0 / 70</span>
-          </div>
-          <form id="custom-message-form">
-            <div class="form-row">
-              <label for="custom-caption">Make ByteSloth say (plain ASCII, max 70 chars)</label>
-              <input
-                type="text"
-                id="custom-caption"
-                maxlength="70"
-                placeholder="e.g. Deploy blocked until espresso arrives."
-                autocomplete="off"
-                required
-              />
-            </div>
-            <div class="btn-row">
-              <button type="submit" class="btn btn-primary" id="btn-send-message">Send to Screen</button>
-            </div>
-          </form>
-        </div>
-      </div>
-
       <!-- AI-Native Behavior Change Log -->
-      <div class="card history-card">
-        <div class="card-header">
-          <h2>Behavior Change Log <span class="muted">(AI-readable JSONL &middot; <a href="/api/behavior-log" target="_blank" style="color:#79c0ff">/api/behavior-log</a>)</span></h2>
-          <button class="btn btn-ghost" id="btn-reload-history">Reload Log</button>
+      <details class="card soul-section-card history-card" id="behavior-log-section">
+        <summary class="soul-section-summary">
+          <div class="soul-section-heading">
+            <div class="soul-section-title-row">
+              <h2>Behavior Change Log</h2>
+              <span class="tag" id="history-count-tag">0 entries</span>
+            </div>
+            <p class="soul-section-desc">Chronological trail of screen transitions, captions, active LLM/fallback providers, and context snapshots recorded by ByteSloth.</p>
+          </div>
+        </summary>
+        <div class="soul-section-body">
+          <div class="soul-section-toolbar">
+            <span class="muted">AI-readable JSONL &middot; <a href="/api/behavior-log" target="_blank" style="color:#79c0ff">/api/behavior-log</a></span>
+            <button class="btn btn-ghost btn-sm" id="btn-reload-history">Reload Log</button>
+          </div>
+          <div id="history-list" class="history-list">
+            <p class="muted">Loading behavior log...</p>
+          </div>
         </div>
-        <div id="history-list" class="history-list">
-          <p class="muted">Loading behavior log...</p>
-        </div>
-      </div>
+      </details>
     </section>
 
     <!-- TAB 2: Models / Generic LLM Router -->

@@ -148,9 +148,6 @@
   const proposalsList = document.getElementById("proposals-list");
   const btnGenerateProposal = document.getElementById("btn-generate-proposal");
 
-  const pluginSelect = document.getElementById("plugin-select");
-  const emotionSelect = document.getElementById("emotion-select");
-  const spriteDesc = document.getElementById("sprite-description");
   const pluginHubOverview = document.getElementById("plugin-hub-overview");
   const pluginHubGrid = document.getElementById("plugin-hub-grid");
   const pluginDetailView = document.getElementById("plugin-detail-view");
@@ -166,7 +163,6 @@
   const dynamicPluginTabs = document.getElementById("dynamic-plugin-tabs");
   const dynamicPluginPanels = document.getElementById("dynamic-plugin-panels");
 
-  const btnPreview = document.getElementById("btn-preview-sprite");
   const btnRefresh = document.getElementById("btn-refresh");
   const btnReloadHistory = document.getElementById("btn-reload-history");
   const spotlightCadenceSelect = document.getElementById("spotlight-cadence-select");
@@ -178,11 +174,8 @@
   const btnCadenceWeb = document.getElementById("btn-cadence-web");
   const btnCadenceEink = document.getElementById("btn-cadence-eink");
 
-  const customForm = document.getElementById("custom-message-form");
-  const customInput = document.getElementById("custom-caption");
-  const btnSendMessage = document.getElementById("btn-send-message");
-  const charCounter = document.getElementById("char-counter");
   const historyList = document.getElementById("history-list");
+  const historyCountTag = document.getElementById("history-count-tag");
   const toastEl = document.getElementById("toast");
 
   let pluginsCache = [];
@@ -631,42 +624,6 @@
     return resp.json();
   }
 
-  // ---- Sprite Preview Dropdowns ----
-
-  function populatePluginDropdowns(plugins) {
-    const prevPlugin = pluginSelect.value;
-    const prevEmotion = emotionSelect.value;
-    pluginSelect.innerHTML = "";
-    plugins.forEach((p) => {
-      const opt = document.createElement("option");
-      opt.value = p.id;
-      opt.textContent = `${p.name} (${p.id})`;
-      if (p.id === prevPlugin) opt.selected = true;
-      pluginSelect.appendChild(opt);
-    });
-    updateEmotionDropdown(prevEmotion);
-  }
-
-  function updateEmotionDropdown(preferredEmotion = null) {
-    const plugin = pluginsCache.find((p) => p.id === pluginSelect.value);
-    emotionSelect.innerHTML = "";
-    if (!plugin) return;
-    Object.keys(plugin.sprites || {}).forEach((em) => {
-      const opt = document.createElement("option");
-      opt.value = em;
-      opt.textContent = em;
-      if (preferredEmotion && em === preferredEmotion) opt.selected = true;
-      emotionSelect.appendChild(opt);
-    });
-    updateSpriteDescription();
-  }
-
-  function updateSpriteDescription() {
-    const plugin = pluginsCache.find((p) => p.id === pluginSelect.value);
-    const desc = plugin?.sprites?.[emotionSelect.value] || "";
-    spriteDesc.textContent = desc;
-  }
-
   // ---- Render Live State & Dynamic Scenarios ----
 
   function renderState(state, { forceDomRefresh = false } = {}) {
@@ -770,7 +727,6 @@
 
     pluginsCache = state.plugins || [];
     pluginCountBadge.textContent = String(pluginsCache.length);
-    populatePluginDropdowns(pluginsCache);
     if (state.rotation) {
       const rot = state.rotation;
       const n = Number(rot.spotlight_every_n_cycles || 4);
@@ -3567,6 +3523,10 @@
   // ---- History ----
 
   function renderHistory(items) {
+    const count = Array.isArray(items) ? items.length : 0;
+    if (historyCountTag) {
+      historyCountTag.textContent = `${count} ${count === 1 ? "entry" : "entries"}`;
+    }
     if (!items || items.length === 0) {
       historyList.innerHTML = '<p class="muted">No behavior changes logged yet.</p>';
       return;
@@ -4639,23 +4599,6 @@
   }
 
   // Event listeners
-  pluginSelect.addEventListener("change", () => updateEmotionDropdown());
-  emotionSelect.addEventListener("change", () => updateSpriteDescription());
-
-  btnPreview.addEventListener("click", () => {
-    const plugin_id = pluginSelect.value;
-    const emotion = emotionSelect.value;
-    runAction(
-      () =>
-        apiJson("/api/preview", {
-          method: "POST",
-          body: JSON.stringify({ plugin_id, emotion }),
-        }),
-      `Previewed ${plugin_id}/${emotion}`,
-      { button: btnPreview, busyLabel: "Previewing..." }
-    );
-  });
-
   btnRefresh.addEventListener("click", () => {
     runAction(
       () => apiJson("/api/refresh", { method: "POST" }),
@@ -4664,21 +4607,23 @@
     );
   });
 
-  btnReloadHistory.addEventListener("click", () => {
-    withButtonLoading(
-      btnReloadHistory,
-      async () => {
-        setBusy(true);
-        try {
-          await syncAll();
-          showToast("History reloaded");
-        } finally {
-          setBusy(false);
-        }
-      },
-      "Reloading..."
-    );
-  });
+  if (btnReloadHistory) {
+    btnReloadHistory.addEventListener("click", () => {
+      withButtonLoading(
+        btnReloadHistory,
+        async () => {
+          setBusy(true);
+          try {
+            await syncAll();
+            showToast("History reloaded");
+          } finally {
+            setBusy(false);
+          }
+        },
+        "Reloading..."
+      );
+    });
+  }
 
   if (hubFilterBar) {
     hubFilterBar.querySelectorAll(".hub-filter-btn").forEach((btn) => {
@@ -4841,25 +4786,6 @@
         { button: btn, busyLabel: "Applying..." }
       );
     });
-  });
-
-  customInput.addEventListener("input", () => {
-    charCounter.textContent = `${customInput.value.length} / 70`;
-  });
-
-  customForm.addEventListener("submit", (e) => {
-    e.preventDefault();
-    const caption = customInput.value.trim();
-    if (!caption) return;
-    runAction(
-      () =>
-        apiJson("/api/say", {
-          method: "POST",
-          body: JSON.stringify({ caption }),
-        }),
-      "Custom caption sent to screen!",
-      { button: btnSendMessage, busyLabel: "Sending..." }
-    );
   });
 
   hubZipUpload.addEventListener("change", () => {
