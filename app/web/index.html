@@ -488,71 +488,109 @@
 
     <!-- TAB 3: Soul & Memory Inspector -->
     <section id="tab-soul" class="tab-panel">
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <h2>Living Soul Identity <span class="muted">(persisted in ./data/soul/identity.json)</span></h2>
+      <details class="card soul-section-card" id="soul-section-identity">
+        <summary class="soul-section-summary">
+          <div class="soul-section-heading">
+            <div class="soul-section-title-row">
+              <h2>Living Soul Identity</h2>
+              <span class="tag" id="soul-identity-pill">Day --</span>
+            </div>
+            <p class="soul-section-desc">Live vitals, slow-evolving personality DNA, and custom traits that shape ByteSloth's mood, humor, and reactions.</p>
           </div>
-          <div class="btn-row">
-            <button class="btn btn-secondary btn-sm" id="btn-sim-isolation">Simulate Isolation (Cabin Fever)</button>
-            <button class="btn btn-primary btn-sm" id="btn-sim-reconnection">Simulate Reconnection</button>
-            <button class="btn btn-secondary btn-sm" id="btn-run-reflection">Reflect Now</button>
+        </summary>
+        <div class="soul-section-body">
+          <div class="soul-section-toolbar">
+            <span class="muted">./data/soul/identity.json</span>
+            <div class="btn-row">
+              <button class="btn btn-secondary btn-sm" id="btn-sim-isolation">Simulate Isolation (Cabin Fever)</button>
+              <button class="btn btn-primary btn-sm" id="btn-sim-reconnection">Simulate Reconnection</button>
+              <button class="btn btn-secondary btn-sm" id="btn-run-reflection">Reflect Now</button>
+            </div>
+          </div>
+
+          <div class="context-strip" id="soul-stats-strip">Loading soul identity...</div>
+          <p class="soul-voice-summary" id="soul-voice-summary"></p>
+
+          <div class="trait-bars-grid" id="soul-trait-bars"></div>
+        </div>
+      </details>
+
+      <details class="card soul-section-card" id="soul-section-memories">
+        <summary class="soul-section-summary">
+          <div class="soul-section-heading">
+            <div class="soul-section-title-row">
+              <h2>Core Memories</h2>
+              <span class="tag" id="soul-memories-count-tag">0 memories</span>
+            </div>
+            <p class="soul-section-desc">Long-term facts, preferences, and inside jokes (auto-distilled every 6 LLM cycles or added manually) injected into AI prompts.</p>
+          </div>
+        </summary>
+        <div class="soul-section-body">
+          <div class="soul-section-toolbar">
+            <span class="muted">./data/soul/core_memories.json &middot; auto-distilled every 6 LLM cycles</span>
+          </div>
+          <form id="add-memory-form" class="memory-add-row">
+            <select id="memory-category" aria-label="Memory category">
+              <option value="custom">custom</option>
+              <option value="inside_joke">inside_joke</option>
+              <option value="routine">routine</option>
+              <option value="weather">weather</option>
+              <option value="sports">sports</option>
+              <option value="holiday">holiday</option>
+              <option value="milestone">milestone</option>
+            </select>
+            <input type="text" id="memory-text" maxlength="200" placeholder="Add a core memory or inside joke (plain ASCII English)..." required />
+            <button type="submit" class="btn btn-primary btn-sm">Add Memory</button>
+          </form>
+          <div id="soul-memories-list" class="plugin-cards" style="margin-top:12px;">
+            <p class="muted">No core memories recorded yet.</p>
           </div>
         </div>
+      </details>
 
-        <div class="context-strip" id="soul-stats-strip">Loading soul identity...</div>
-        <p class="soul-voice-summary" id="soul-voice-summary"></p>
-
-        <div class="trait-bars-grid" id="soul-trait-bars"></div>
-      </div>
-
-      <div class="card">
-        <div class="card-header">
-          <h2>Core Memories <span class="muted">(./data/soul/core_memories.json &middot; auto-distilled every 6 LLM cycles)</span></h2>
-        </div>
-        <form id="add-memory-form" class="memory-add-row">
-          <select id="memory-category" aria-label="Memory category">
-            <option value="custom">custom</option>
-            <option value="inside_joke">inside_joke</option>
-            <option value="routine">routine</option>
-            <option value="weather">weather</option>
-            <option value="sports">sports</option>
-            <option value="holiday">holiday</option>
-            <option value="milestone">milestone</option>
-          </select>
-          <input type="text" id="memory-text" maxlength="200" placeholder="Add a core memory or inside joke (plain ASCII English)..." required />
-          <button type="submit" class="btn btn-primary btn-sm">Add Memory</button>
-        </form>
-        <div id="soul-memories-list" class="plugin-cards" style="margin-top:12px;">
-          <p class="muted">No core memories recorded yet.</p>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <h2>Memory Pyramid <span class="muted">(Year &rarr; Month &rarr; Week &rarr; Day &rarr; Hour &middot; ./data/soul/timeline.db)</span></h2>
+      <details class="card soul-section-card" id="soul-section-pyramid">
+        <summary class="soul-section-summary">
+          <div class="soul-section-heading">
+            <div class="soul-section-title-row">
+              <h2>Memory Pyramid</h2>
+              <span class="tag" id="timeline-pyramid-stats">0h &middot; 0d &middot; 0w</span>
+            </div>
+            <p class="soul-section-desc">Time-ordered summary hierarchy (Year &rarr; Month &rarr; Week &rarr; Day &rarr; Hour) compressed from activity for fast long-term recall.</p>
           </div>
-          <div class="btn-row">
-            <span class="tag" id="timeline-pyramid-stats">0h &middot; 0d &middot; 0w</span>
-            <button type="button" class="btn btn-ghost btn-sm" id="btn-timeline-collapse-all" style="display:none;">Collapse All</button>
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-timeline-refresh">Refresh</button>
+        </summary>
+        <div class="soul-section-body">
+          <div class="soul-section-toolbar">
+            <span class="muted">./data/soul/timeline.db</span>
+            <div class="btn-row">
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-timeline-collapse-all" style="display:none;">Collapse All</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-timeline-refresh">Refresh</button>
+            </div>
+          </div>
+          <div id="timeline-pyramid-tree" class="timeline-tree">
+            <p class="muted">Loading memory hierarchy...</p>
           </div>
         </div>
-        <div id="timeline-pyramid-tree" class="timeline-tree">
-          <p class="muted">Loading memory hierarchy...</p>
-        </div>
-      </div>
+      </details>
 
-      <div class="card">
-        <div class="card-header">
-          <h2>Episodic Thought Imprints &amp; Offline Deck <span class="muted">(<a href="/api/soul/episodic-log" target="_blank" style="color:#79c0ff">/api/soul/episodic-log</a>)</span></h2>
-          <span class="tag" id="offline-deck-tag">Offline Deck: --</span>
+      <details class="card soul-section-card" id="soul-section-episodic">
+        <summary class="soul-section-summary">
+          <div class="soul-section-heading">
+            <div class="soul-section-title-row">
+              <h2>Episodic Thought Imprints &amp; Offline Deck</h2>
+              <span class="tag" id="offline-deck-tag">Offline Deck: --</span>
+            </div>
+            <p class="soul-section-desc">Recent screen thoughts, stat impacts, and the cached offline caption deck used whenever cloud LLMs are unavailable.</p>
+          </div>
+        </summary>
+        <div class="soul-section-body">
+          <div class="soul-section-toolbar">
+            <span class="muted"><a href="/api/soul/episodic-log" target="_blank" style="color:#79c0ff">/api/soul/episodic-log</a></span>
+          </div>
+          <div id="soul-episodic-list" class="history-list">
+            <p class="muted">No episodic entries yet.</p>
+          </div>
         </div>
-        <div id="soul-episodic-list" class="history-list">
-          <p class="muted">No episodic entries yet.</p>
-        </div>
-      </div>
+      </details>
     </section>
 
     <!-- TAB 4: Plugin Hub -->

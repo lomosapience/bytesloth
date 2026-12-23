@@ -112,6 +112,9 @@
   const btnSaveProviderEdit = document.getElementById("btn-save-provider-edit");
 
   // Soul & Memory DOM
+  const soulIdentityPill = document.getElementById("soul-identity-pill");
+  const soulMemoriesCountTag = document.getElementById("soul-memories-count-tag");
+  const soulSectionPyramid = document.getElementById("soul-section-pyramid");
   const soulStatsStrip = document.getElementById("soul-stats-strip");
   const soulVoiceSummary = document.getElementById("soul-voice-summary");
   const soulTraitBars = document.getElementById("soul-trait-bars");
@@ -2621,6 +2624,13 @@
     const deck = soul.offline_deck || {};
 
     if (memoryCountBadge) memoryCountBadge.textContent = String(memories.length);
+    if (soulIdentityPill) {
+      soulIdentityPill.textContent = `Day ${id.days_alive ?? 0} · ${id.total_thoughts ?? 0} thoughts`;
+    }
+    if (soulMemoriesCountTag) {
+      soulMemoriesCountTag.textContent =
+        memories.length === 1 ? "1 memory" : `${memories.length} memories`;
+    }
 
     if (soulStatsStrip) {
       const tc = soul.timeline_stats?.counts_by_tier || {};
@@ -3133,6 +3143,14 @@
       timelineExpandedNodes.clear();
       timelineExpandedDrilldowns.clear();
       renderTimelineTree();
+    });
+  }
+
+  if (soulSectionPyramid) {
+    soulSectionPyramid.addEventListener("toggle", () => {
+      if (soulSectionPyramid.open && !timelineLoaded) {
+        loadTimelineTree();
+      }
     });
   }
 
