@@ -165,11 +165,15 @@ class ByteSlothService:
                 name="bytesloth-verify-untested-models",
             )
 
-    async def _verify_untested_models_bg(self) -> None:
+    async def _verify_untested_models_bg(self, delay_sec: float = 15.0) -> None:
         try:
+            if delay_sec > 0:
+                await asyncio.sleep(delay_sec)
             await self.model_router.verify_router_provider_models(
                 provider_id=None, force=False
             )
+        except asyncio.CancelledError:
+            return
         except Exception as exc:
             logger.debug("Background model smoke verification skipped: %s", exc)
 

@@ -139,11 +139,15 @@ class RouterStateStore:
         exh_dt = _parse_iso_utc(st.exhausted_until_iso)
         if exh_dt is not None and _ensure_utc(now_utc) >= exh_dt:
             st.exhausted_until_iso = None
+            if st.verified_ok is not False:
+                st.last_error = None
             changed = True
 
         cd_dt = _parse_iso_utc(st.cooldown_until_iso)
         if cd_dt is not None and _ensure_utc(now_utc) >= cd_dt:
             st.cooldown_until_iso = None
+            if st.verified_ok is not False:
+                st.last_error = None
             changed = True
 
         if changed:

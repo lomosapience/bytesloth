@@ -2869,11 +2869,15 @@
             ? `<span class="tag">&rarr; ${escapeHtml(pool.fallback_pool)}</span>`
             : '<span class="tag">terminal pool</span>';
           let failedPoolModels = 0;
+          const failedPoolProviders = [];
           const chips = (pool.models || [])
             .map((mid) => {
               const m = modelsMap[mid] || {};
               if (m.status === "unverified_failed" || m.verified_ok === false) {
                 failedPoolModels += 1;
+                if (m.provider && !failedPoolProviders.includes(m.provider)) {
+                  failedPoolProviders.push(m.provider);
+                }
                 return "";
               }
               const st = m.enabled === false ? "disabled" : m.credentials_ready === false ? "no-key" : m.status || "ready";
@@ -2911,17 +2915,22 @@
             .filter(Boolean)
             .join("") +
             (failedPoolModels > 0
-              ? `<span class="tag status-disabled" title="Hidden failed smoke-test models (inspect inside Provider panel)">+${failedPoolModels} failed</span>`
+              ? `<button type="button" class="tag status-disabled router-pool-failed-btn" data-provider="${escapeHtml(failedPoolProviders[0] || "")}" title="Click to inspect or re-test failed models">+${failedPoolModels} failed &rarr;</button>`
               : "");
 
           const readyCount = Number(pool.ready_models ?? 0);
           const totalCount = Number(pool.total_models ?? 0);
+          const activeCount = Math.max(0, totalCount - failedPoolModels);
           const readyBadgeCls =
             readyCount <= 0
               ? "status-disabled"
-              : totalCount > 0 && readyCount < totalCount
+              : activeCount > 0 && readyCount < activeCount
                 ? "status-cooldown"
                 : "tag-active";
+          const readyBadgeTitle =
+            failedPoolModels > 0
+              ? `${readyCount} ready out of ${activeCount} verified/active (${failedPoolModels} hidden failed)`
+              : `${readyCount} ready out of ${totalCount}`;
           const thinkTag = pool.thinking_level
             ? ` &middot; think: ${escapeHtml(pool.thinking_level)}`
             : "";
@@ -2937,7 +2946,7 @@
                 <div>
                   <div class="plugin-title-row">
                     <h3><code>${escapeHtml(name)}</code></h3>
-                    <span class="tag ${readyBadgeCls}">${escapeHtml(readyCount)}/${escapeHtml(totalCount)} ready</span>
+                    <span class="tag ${readyBadgeCls}" title="${escapeHtml(readyBadgeTitle)}">${escapeHtml(readyCount)}/${escapeHtml(activeCount)} ready</span>
                     ${fallbackBadge}
                     <span class="tag">${escapeHtml(budget.memory_limit ?? 10)} mem &middot; ${escapeHtml(budget.max_output_tokens ?? 320)} tok &middot; ${escapeHtml(budget.shared_sprite_limit ?? 24)} sprites${thinkTag}</span>
                   </div>
@@ -2957,6 +2966,14 @@
       llmRouterPools.querySelectorAll(".router-pool-chip-btn").forEach((chip) => {
         chip.addEventListener("click", () => {
           openModelFromPoolChip(chip.dataset.provider, chip.dataset.model);
+        });
+      });
+      llmRouterPools.querySelectorAll(".router-pool-failed-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const pid = btn.dataset.provider;
+          if (!pid) return;
+          showFailedModelsByProvider.add(pid);
+          selectRouterProvider(pid, "models");
         });
       });
       llmRouterPools.querySelectorAll(".btn-edit-router-pool").forEach((btn) => {

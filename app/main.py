@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.config import Settings, get_settings
@@ -122,8 +122,18 @@ def create_app(
         app.mount("/static", NoCacheStaticFiles(directory=WEB_DIR), name="static")
 
     @app.get("/", include_in_schema=False)
-    async def index() -> FileResponse:
-        return FileResponse(WEB_DIR / "index.html", headers={"Cache-Control": "no-cache"})
+    async def index() -> Response:
+        index_path = WEB_DIR / "index.html"
+        html = index_path.read_text(encoding="utf-8")
+        mtimes = [
+            int(p.stat().st_mtime)
+            for p in (WEB_DIR / "app.js", WEB_DIR / "style.css")
+            if p.exists()
+        ]
+        ver = str(max(mtimes)) if mtimes else "1"
+        html = html.replace('"/static/style.css"', f'"/static/style.css?v={ver}"')
+        html = html.replace('"/static/app.js"', f'"/static/app.js?v={ver}"')
+        return HTMLResponse(content=html, headers={"Cache-Control": "no-cache"})
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
