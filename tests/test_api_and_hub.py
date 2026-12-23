@@ -97,6 +97,13 @@ def test_api_dashboard_and_plugin_hub_install(tmp_path: Path) -> None:
         r_home = client.get("/")
         assert r_home.status_code == 200
         assert "Plugin Hub" in r_home.text
+        assert "Force-Preview Sprite" not in r_home.text
+        assert "Custom Caption" not in r_home.text
+        assert 'id="plugin-select"' not in r_home.text
+        assert 'id="custom-message-form"' not in r_home.text
+        assert '<details class="card soul-section-card history-card" id="behavior-log-section">' in r_home.text
+        assert 'id="history-count-tag"' in r_home.text
+        assert 'id="btn-reload-history"' in r_home.text
 
         r_health = client.get("/health")
         assert r_health.status_code == 200
