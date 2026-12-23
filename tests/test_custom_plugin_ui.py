@@ -105,6 +105,10 @@ def test_custom_plugin_ui_asset_serving_and_path_containment(tmp_path: Path) -> 
         r_js = client.get("/static/app.js")
         assert r_js.status_code == 200
         assert r_js.headers.get("cache-control") == "no-cache"
+        assert 'msg.type === "bytesloth:copy"' in r_js.text
+        assert "preventScroll: true" in r_js.text
+        assert 'ta.setAttribute("readonly"' not in r_js.text
+        assert "selectElementText" in r_js.text
         r_css = client.get("/static/style.css")
         assert r_css.status_code == 200
         assert r_css.headers.get("cache-control") == "no-cache"

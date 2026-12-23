@@ -251,6 +251,19 @@
     }
   }
 
+  function selectElementText(el) {
+    if (!el) return;
+    try {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const sel = window.getSelection();
+      if (sel) {
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    } catch (_) {}
+  }
+
   async function copyTextToClipboard(text) {
     const clean = String(text ?? "");
     if (!clean) return false;
@@ -266,16 +279,17 @@
 
     const ta = document.createElement("textarea");
     ta.value = clean;
-    ta.setAttribute("readonly", "");
-    ta.style.position = "fixed";
-    ta.style.top = "-9999px";
-    ta.style.left = "-9999px";
-    ta.style.opacity = "0";
+    ta.style.cssText =
+      "position:fixed;top:0;left:0;width:2px;height:2px;padding:0;border:0;outline:none;box-shadow:none;background:transparent;font-size:16px;";
     document.body.appendChild(ta);
 
     const selection = document.getSelection();
     const prevRange = selection && selection.rangeCount > 0 ? selection.getRangeAt(0) : null;
-    ta.focus();
+    try {
+      ta.focus({ preventScroll: true });
+    } catch (_) {
+      ta.focus();
+    }
     ta.select();
     ta.setSelectionRange(0, clean.length);
 
@@ -3612,7 +3626,8 @@
           flashCopiedButton(btn);
           showToast("Copied AI prompt to clipboard!");
         } else {
-          showToast("Could not copy automatically - select & copy below");
+          selectElementText(pre);
+          showToast("Selected prompt - press Cmd/Ctrl+C");
         }
       });
     });
@@ -3686,7 +3701,8 @@
           flashCopiedButton(btn);
           showToast("Copied command to clipboard!");
         } else {
-          showToast("Could not copy automatically - select & copy the code block");
+          selectElementText(codeEl);
+          showToast("Selected command - press Cmd/Ctrl+C");
         }
       });
     });
@@ -3877,6 +3893,12 @@
 
     if (msg.type === "bytesloth:toast") {
       if (msg.message) showToast(String(msg.message).slice(0, 120));
+      return;
+    }
+
+    if (msg.type === "bytesloth:copy") {
+      const ok = await copyTextToClipboard(String(msg.text || ""));
+      reply({ type: "bytesloth:response", reqId: msg.reqId, ok });
       return;
     }
 
