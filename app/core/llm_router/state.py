@@ -75,6 +75,9 @@ class ModelRuntimeState(BaseModel):
     requests_today: int = 0
     last_error: str | None = None
     last_used_iso: str | None = None
+    verified_ok: bool | None = None
+    verified_at_iso: str | None = None
+    verified_error: str | None = None
 
 
 class RouterPersistedState(BaseModel):
@@ -84,6 +87,7 @@ class RouterPersistedState(BaseModel):
     updated_at: str = ""
     pool_cursors: dict[str, int] = Field(default_factory=dict)
     models: dict[str, ModelRuntimeState] = Field(default_factory=dict)
+    discovered_probes: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
 
 class RouterStateStore:
@@ -220,13 +224,100 @@ class RouterStateStore:
     ) -> int:
         utc_now = _ensure_utc(now_utc)
         st = self._sync_window(model_id, utc_now, policy)
+        now_iso = utc_now.isoformat(timespec="seconds")
         st.requests_today += 1
         st.cooldown_until_iso = None
         st.last_error = None
-        st.last_used_iso = utc_now.isoformat(timespec="seconds")
+        st.last_used_iso = now_iso
+        st.verified_ok = True
+        st.verified_at_iso = now_iso
+        st.verified_error = None
         self._minute_hits.setdefault(model_id, []).append((utc_now.timestamp(), max(1, int(estimated_tokens))))
         self.save()
         return st.requests_today
+
+    def effective_verified_ok(self, model_id: str) -> bool | None:
+        st = self._state.models.get(model_id)
+        if st is None:
+            return None
+        if st.verified_ok is True:
+            return True
+        if st.verified_ok is False:
+            return False
+        if st.last_used_iso:
+            return True
+        return None
+
+    def needs_verification(self, model_id: str) -> bool:
+        return self.effective_verified_ok(model_id) is None
+
+    def is_verification_failed(self, model_id: str) -> bool:
+        return self.effective_verified_ok(model_id) is False
+
+    def record_verification(
+        self,
+        model_id: str,
+        *,
+        ok: bool,
+        error: str | None = None,
+        now_utc: datetime,
+    ) -> None:
+        utc_now = _ensure_utc(now_utc)
+        st = self._model_state(model_id)
+        st.verified_ok = bool(ok)
+        st.verified_at_iso = utc_now.isoformat(timespec="seconds")
+        if ok:
+            st.verified_error = None
+            st.cooldown_until_iso = None
+            st.last_error = None
+        else:
+            err_msg = str(error or "Smoke test failed")[:220]
+            st.verified_error = err_msg
+            st.last_error = err_msg
+        self.save()
+
+    def clear_verification(self, model_id: str) -> None:
+        st = self._state.models.get(model_id)
+        if st is None:
+            return
+        st.verified_ok = None
+        st.verified_at_iso = None
+        st.verified_error = None
+        self.save()
+
+    @staticmethod
+    def _discovered_key(provider_id: str, model_name: str) -> str:
+        return f"{provider_id}::{model_name}"
+
+    def get_discovered_probe(self, provider_id: str, model_name: str) -> dict[str, Any] | None:
+        entry = self._state.discovered_probes.get(self._discovered_key(provider_id, model_name))
+        return dict(entry) if isinstance(entry, dict) else None
+
+    def record_discovered_probe(
+        self,
+        provider_id: str,
+        model_name: str,
+        *,
+        ok: bool,
+        error: str | None = None,
+        latency_ms: int = 0,
+        now_utc: datetime,
+    ) -> dict[str, Any]:
+        utc_now = _ensure_utc(now_utc)
+        entry = {
+            "provider": provider_id,
+            "model_name": model_name,
+            "ok": bool(ok),
+            "checked_at": utc_now.isoformat(timespec="seconds"),
+            "error": str(error)[:220] if error else None,
+            "latency_ms": max(0, int(latency_ms)),
+        }
+        self._state.discovered_probes[self._discovered_key(provider_id, model_name)] = entry
+        self.save()
+        return dict(entry)
+
+    def list_discovered_probes(self) -> dict[str, dict[str, Any]]:
+        return {k: dict(v) for k, v in self._state.discovered_probes.items() if isinstance(v, dict)}
 
     def mark_cooldown(
         self,
@@ -280,8 +371,17 @@ class RouterStateStore:
         cd_rem = self.cooldown_remaining_sec(model_id, now_utc, policy)
         exh = self.is_exhausted(model_id, rpd_limit=rpd_limit, now_utc=now_utc, policy=policy)
         req_m, tok_m = self.minute_usage(model_id, now_utc)
+        eff_verified = self.effective_verified_ok(model_id)
+        if eff_verified is False:
+            status = "unverified_failed"
+        elif exh:
+            status = "exhausted"
+        elif cd_rem > 0:
+            status = "cooldown"
+        else:
+            status = "ready"
         return {
-            "status": "exhausted" if exh else ("cooldown" if cd_rem > 0 else "ready"),
+            "status": status,
             "requests_today": st.requests_today,
             "remaining_rpd": self.remaining_rpd(
                 model_id, rpd_limit=rpd_limit, now_utc=now_utc, policy=policy
@@ -294,4 +394,7 @@ class RouterStateStore:
             "next_reset_utc": next_reset_utc.isoformat(timespec="seconds"),
             "last_used_utc": st.last_used_iso,
             "last_error": st.last_error,
+            "verified_ok": eff_verified,
+            "verified_at_utc": st.verified_at_iso,
+            "verified_error": st.verified_error,
         }

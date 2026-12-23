@@ -52,6 +52,9 @@ providers:
     extra_headers:
       HTTP-Referer: "https://github.com/lomosapience/bytesloth"
       X-Title: "ByteSloth"
+    extra_body:
+      reasoning:
+        effort: "low"
 
   # --- Optional local Ollama example (uncomment to mix in without touching code) ---
   # local_ollama:

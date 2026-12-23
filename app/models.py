@@ -331,6 +331,7 @@ class RouterProviderUpsertRequest(BaseModel):
     api_key_env: str = Field(default="", max_length=100)
     timeout_sec: float = Field(default=15.0, ge=1.0, le=180.0)
     extra_headers: dict[str, str] = Field(default_factory=dict)
+    extra_body: dict[str, Any] = Field(default_factory=dict)
     reset_policy: RouterResetPolicyInput | None = None
     enabled: bool = True
 
@@ -354,6 +355,13 @@ class RouterFetchModelsRequest(BaseModel):
     extra_headers: dict[str, str] = Field(default_factory=dict)
 
 
+class RouterProbeDiscoveredRequest(BaseModel):
+    """Run capped 1-letter smoke probes against discovered models on a provider."""
+
+    models: list[str] = Field(default_factory=list, max_length=10)
+    force: bool = False
+
+
 class RouterModelUpsertRequest(BaseModel):
     """Create or update a model entry and its optional limits/pool memberships."""
 
@@ -367,6 +375,8 @@ class RouterModelUpsertRequest(BaseModel):
     default_cooldown_sec: float = Field(default=60.0, ge=1.0, le=3600.0)
     enabled: bool = True
     pools: list[str] | None = None
+    extra_body: dict[str, Any] = Field(default_factory=dict)
+    verify: bool = False
 
 
 class RouterPoolUpsertRequest(BaseModel):

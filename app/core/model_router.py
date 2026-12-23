@@ -472,6 +472,11 @@ class ModelRouter:
             api_key_env=req.api_key_env.strip(),
             timeout_sec=req.timeout_sec,
             extra_headers={str(k).strip(): str(v).strip() for k, v in req.extra_headers.items() if str(k).strip()},
+            extra_body={
+                str(k).strip(): v
+                for k, v in (req.extra_body or {}).items()
+                if str(k).strip() and str(k).strip() not in {"model", "messages"}
+            },
             reset_policy=reset_pol,
             enabled=req.enabled,
         )
@@ -498,9 +503,14 @@ class ModelRouter:
         cfg = self._clone_pool_router_config()
         if req.provider not in cfg.providers:
             raise ValueError(f"Unknown provider '{req.provider}'. Create the provider first.")
+        prev = cfg.models.get(mid)
+        clean_name = req.model_name.strip()
+        identity_changed = prev is not None and (
+            prev.provider != req.provider or prev.model_name != clean_name
+        )
         cfg.models[mid] = ModelSpec(
             provider=req.provider,
-            model_name=req.model_name.strip(),
+            model_name=clean_name,
             rpm=req.rpm,
             tpm=req.tpm,
             rpd=req.rpd,
@@ -508,7 +518,14 @@ class ModelRouter:
             supports_vision=req.supports_vision,
             default_cooldown_sec=req.default_cooldown_sec,
             enabled=req.enabled,
+            extra_body={
+                str(k).strip(): v
+                for k, v in (req.extra_body or {}).items()
+                if str(k).strip() and str(k).strip() not in {"model", "messages"}
+            },
         )
+        if identity_changed and self.pool_router is not None:
+            self.pool_router.state.clear_verification(mid)
         if req.pools is not None:
             wanted = set()
             for pname in req.pools:
@@ -731,6 +748,45 @@ class ModelRouter:
             )
 
         raise ValueError(f"Unsupported provider protocol '{ptype}'.")
+
+    async def verify_router_model(
+        self, model_id: str, *, force: bool = False
+    ) -> dict[str, Any]:
+        """Run a 1-letter smoke test for one configured Pool Router model."""
+        if self.pool_router is None:
+            raise ValueError("Pool router is not active.")
+        return await self.pool_router.probe_model(model_id, force=force)
+
+    async def verify_router_provider_models(
+        self, provider_id: str | None = None, *, force: bool = False
+    ) -> dict[str, Any]:
+        """Verify all untested configured models (optionally scoped to one provider)."""
+        if self.pool_router is None:
+            raise ValueError("Pool router is not active.")
+        return await self.pool_router.verify_untested_models(
+            provider_id=provider_id, force=force
+        )
+
+    async def probe_discovered_provider_models(
+        self,
+        provider_id: str,
+        models: list[str],
+        *,
+        force: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Run capped (<=10) 1-letter smoke probes against discovered models on a provider."""
+        if self.pool_router is None:
+            raise ValueError("Pool router is not active.")
+        clean_names = list(dict.fromkeys(str(m or "").strip() for m in models if str(m or "").strip()))[:10]
+        sem = asyncio.Semaphore(2)
+
+        async def _probe_one(mname: str) -> dict[str, Any]:
+            async with sem:
+                return await self.pool_router.probe_raw_model(  # type: ignore[union-attr]
+                    provider_id, mname, force=force
+                )
+
+        return list(await asyncio.gather(*[_probe_one(m) for m in clean_names]))
 
     # ---- Pool-driven cadence (only when no local OpenAI-compatible provider is enabled) ----
 

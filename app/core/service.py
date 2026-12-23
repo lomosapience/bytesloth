@@ -160,6 +160,18 @@ class ByteSlothService:
                         await lp.plugin.on_start(dict(lp.settings))
                     except Exception as exc:
                         logger.warning("Plugin '%s' on_start failed: %s", lp.manifest.id, exc)
+            self._spawn_bg(
+                self._verify_untested_models_bg(),
+                name="bytesloth-verify-untested-models",
+            )
+
+    async def _verify_untested_models_bg(self) -> None:
+        try:
+            await self.model_router.verify_router_provider_models(
+                provider_id=None, force=False
+            )
+        except Exception as exc:
+            logger.debug("Background model smoke verification skipped: %s", exc)
 
     async def stop(self) -> None:
         for lp in self.plugin_manager.list_plugins():

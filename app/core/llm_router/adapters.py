@@ -432,7 +432,6 @@ class OpenAICompatibleAdapter:
         max_output_tokens = int(kwargs.get("max_output_tokens", 260))
         timeout_sec = float(kwargs.get("timeout_sec") or self.provider_spec.timeout_sec)
         response_schema: dict[str, Any] | None = kwargs.get("response_schema")
-        thinking_level = str(kwargs.get("thinking_level") or "").strip().lower()
 
         sys_text = system_prompt.strip()
         if response_schema is not None:
@@ -461,60 +460,90 @@ class OpenAICompatibleAdapter:
         }
         if response_schema is not None:
             payload["response_format"] = {"type": "json_object"}
-        if "openrouter.ai" in base_url.lower() and thinking_level in {
-            "minimal",
-            "low",
-            "medium",
-            "high",
-        }:
-            payload["reasoning"] = {"effort": thinking_level}
 
-        try:
+        merged_extra_body: dict[str, Any] = {}
+        for src_extra in (self.provider_spec.extra_body, model_config.extra_body):
+            if isinstance(src_extra, dict):
+                for ek, ev in src_extra.items():
+                    if ek not in {"model", "messages"}:
+                        merged_extra_body[ek] = ev
+        extra_keys = set(merged_extra_body.keys())
+        payload.update(merged_extra_body)
+
+        async def _post_completion(req_payload: dict[str, Any]) -> tuple[httpx.Response, dict[str, Any]]:
+            active_payload = dict(req_payload)
             async with self._make_client(timeout_sec) as client:
-                resp = await client.post(
-                    f"{base_url}/chat/completions", headers=headers, json=payload
+                r = await client.post(
+                    f"{base_url}/chat/completions", headers=headers, json=active_payload
                 )
-                if resp.status_code in (400, 422) and (
-                    "response_format" in payload or "reasoning" in payload
+                if r.status_code in (400, 422) and (
+                    "response_format" in active_payload or any(k in active_payload for k in extra_keys)
                 ):
-                    retry_payload = dict(payload)
+                    retry_payload = dict(active_payload)
                     retry_payload.pop("response_format", None)
-                    retry_payload.pop("reasoning", None)
-                    resp = await client.post(
+                    for ek in extra_keys:
+                        retry_payload.pop(ek, None)
+                    r = await client.post(
                         f"{base_url}/chat/completions", headers=headers, json=retry_payload
                     )
+                    active_payload = retry_payload
+            return r, active_payload
+
+        try:
+            resp, sent_payload = await _post_completion(payload)
         except Exception as exc:
             raise ProviderError(f"{type(exc).__name__}: {exc}") from exc
 
-        if resp.status_code == 429:
-            body_text = resp.text[:400]
-            retry_sec = parse_retry_after_seconds(resp.headers.get("Retry-After"), body_text)
-            kind = classify_rate_limit_kind(body_text, retry_sec)
-            raise RateLimitError(
-                f"HTTP 429 from {base_url} ({model_config.model_name}): {body_text}",
-                kind=kind,
-                retry_after_sec=retry_sec,
+        def _extract_choice_text(resp_obj: httpx.Response) -> tuple[str, Any, bool]:
+            if resp_obj.status_code == 429:
+                body_text = resp_obj.text[:400]
+                retry_sec = parse_retry_after_seconds(resp_obj.headers.get("Retry-After"), body_text)
+                kind = classify_rate_limit_kind(body_text, retry_sec)
+                raise RateLimitError(
+                    f"HTTP 429 from {base_url} ({model_config.model_name}): {body_text}",
+                    kind=kind,
+                    retry_after_sec=retry_sec,
+                )
+            if resp_obj.status_code >= 400:
+                raise ProviderError(
+                    f"HTTP {resp_obj.status_code} from {base_url} ({model_config.model_name}): {resp_obj.text[:300]}"
+                )
+            body = resp_obj.json()
+            choices = body.get("choices") or []
+            if not choices:
+                raise ProviderError("OpenAI-compatible response contained no choices.")
+            msg = choices[0].get("message") or {}
+            content = msg.get("content") or ""
+            if isinstance(content, list):
+                content = "".join(
+                    str(part.get("text", "")) for part in content if isinstance(part, dict)
+                )
+            return (
+                str(content).strip(),
+                choices[0].get("finish_reason"),
+                bool(msg.get("reasoning") or msg.get("reasoning_content")),
             )
 
-        if resp.status_code >= 400:
-            raise ProviderError(
-                f"HTTP {resp.status_code} from {base_url} ({model_config.model_name}): {resp.text[:300]}"
-            )
+        text, finish_reason, reasoning_present = _extract_choice_text(resp)
 
-        body = resp.json()
-        choices = body.get("choices") or []
-        if not choices:
-            raise ProviderError("OpenAI-compatible response contained no choices.")
-        msg = choices[0].get("message") or {}
-        content = msg.get("content") or ""
-        if isinstance(content, list):
-            content = "".join(
-                str(part.get("text", "")) for part in content if isinstance(part, dict)
-            )
-        text = str(content).strip()
+        # Protocol-level recovery: reasoning models that hit finish_reason=length before emitting
+        # final content often just need slightly higher max_tokens headroom.
+        if (
+            not text
+            and reasoning_present
+            and finish_reason == "length"
+            and max_output_tokens < 2048
+        ):
+            boosted_tokens = min(4096, max(1024, max_output_tokens * 2))
+            retry_budget_payload = dict(sent_payload)
+            retry_budget_payload["max_tokens"] = boosted_tokens
+            try:
+                resp2, _ = await _post_completion(retry_budget_payload)
+            except Exception as exc:
+                raise ProviderError(f"{type(exc).__name__}: {exc}") from exc
+            text, finish_reason, reasoning_present = _extract_choice_text(resp2)
+
         if not text:
-            finish_reason = choices[0].get("finish_reason")
-            reasoning_present = bool(msg.get("reasoning") or msg.get("reasoning_content"))
             raise ProviderError(
                 "OpenAI-compatible response returned empty message content "
                 f"(finish_reason={finish_reason}, reasoning_present={reasoning_present})."

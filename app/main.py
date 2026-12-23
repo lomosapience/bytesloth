@@ -34,6 +34,7 @@ from app.models import (
     RouterFetchModelsRequest,
     RouterModelUpsertRequest,
     RouterPoolUpsertRequest,
+    RouterProbeDiscoveredRequest,
     RouterProviderUpsertRequest,
     RouterYamlUpdateRequest,
     SimulateIsolationRequest,
@@ -699,11 +700,76 @@ def create_app(
             status = router.upsert_router_model(model_id, req)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {
+        verification: dict[str, Any] | None = None
+        if req.verify:
+            try:
+                verification = await router.verify_router_model(model_id, force=False)
+                status = router.get_pool_router_status() or status
+            except Exception as exc:
+                verification = {"model_id": model_id, "ok": False, "error": str(exc)[:220]}
+        out: dict[str, Any] = {
             "ok": True,
             "model_id": model_id,
             "pool_router": status,
             "chain": router.get_chain_payload(),
+        }
+        if verification is not None:
+            out["verification"] = verification
+        return out
+
+    @app.post("/api/llm-router/models/{model_id}/verify")
+    async def verify_llm_router_model(model_id: str, force: bool = True) -> dict[str, Any]:
+        router = app.state.service.model_router
+        try:
+            res = await router.verify_router_model(model_id, force=force)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "ok": bool(res.get("ok")),
+            "result": res,
+            "pool_router": router.get_pool_router_status(),
+        }
+
+    @app.post("/api/llm-router/providers/{provider_id}/verify-models")
+    async def verify_llm_router_provider_models(
+        provider_id: str, force: bool = False
+    ) -> dict[str, Any]:
+        router = app.state.service.model_router
+        try:
+            summary = await router.verify_router_provider_models(
+                provider_id=provider_id, force=force
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "ok": True,
+            "summary": summary,
+            "pool_router": router.get_pool_router_status(),
+        }
+
+    @app.post("/api/llm-router/providers/{provider_id}/probe-discovered")
+    async def probe_llm_router_discovered_models(
+        provider_id: str, req: RouterProbeDiscoveredRequest
+    ) -> dict[str, Any]:
+        router = app.state.service.model_router
+        try:
+            results = await router.probe_discovered_provider_models(
+                provider_id, req.models, force=req.force
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        pool_status = router.get_pool_router_status() or {}
+        return {
+            "ok": True,
+            "results": results,
+            "discovered_probes": pool_status.get("discovered_probes", {}),
+            "pool_router": pool_status,
         }
 
     @app.delete("/api/llm-router/models/{model_id}")

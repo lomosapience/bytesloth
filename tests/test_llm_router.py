@@ -1221,7 +1221,7 @@ def test_404_cooldown_thinking_level_payload_and_fetch_models_inheritance(
     assert "gemini-3.7-flash" in found
 
 
-def test_openrouter_reasoning_effort_retry_and_empty_content_diagnostics() -> None:
+def test_agnostic_extra_body_retry_and_reasoning_budget_boost() -> None:
     from app.core.llm_router.adapters import OpenAICompatibleAdapter, ProviderError
 
     sent_payloads: list[dict[str, Any]] = []
@@ -1231,11 +1231,28 @@ def test_openrouter_reasoning_effort_retry_and_empty_content_diagnostics() -> No
         body = json.loads(request.content.decode("utf-8"))
         sent_payloads.append(body)
         if mode["case"] == "retry_400":
-            if "reasoning" in body or "response_format" in body:
-                return httpx.Response(400, json={"error": "unsupported reasoning param"})
+            if "reasoning" in body or "response_format" in body or "custom_flag" in body:
+                return httpx.Response(400, json={"error": "unsupported extra param"})
             return httpx.Response(
                 200,
                 json={"choices": [{"finish_reason": "stop", "message": {"content": '{"ok": true}'}}]},
+            )
+        if mode["case"] == "boost_recovers":
+            if body.get("max_tokens", 0) < 1024:
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "finish_reason": "length",
+                                "message": {"content": "", "reasoning": "thinking consumed budget"},
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={"choices": [{"finish_reason": "stop", "message": {"content": "A"}}]},
             )
         return httpx.Response(
             200,
@@ -1243,7 +1260,7 @@ def test_openrouter_reasoning_effort_retry_and_empty_content_diagnostics() -> No
                 "choices": [
                     {
                         "finish_reason": "length",
-                        "message": {"content": "", "reasoning": "thinking consumed budget"},
+                        "message": {"content": "", "reasoning": "still thinking"},
                     }
                 ]
             },
@@ -1251,19 +1268,21 @@ def test_openrouter_reasoning_effort_retry_and_empty_content_diagnostics() -> No
 
     pspec = ProviderSpec(
         type="openai_compatible",
-        base_url="https://openrouter.ai/api/v1",
-        api_key_env="OPENROUTER_API_KEY",
+        base_url="https://any-provider.test/v1",
+        api_key_env="ANY_PROVIDER_KEY",
+        extra_body={"reasoning": {"effort": "low"}, "custom_flag": True},
     )
     mspec = ModelSpec(
-        provider="openrouter",
-        model_name="nvidia/nemotron-3.5-lightning:free",
+        provider="any_provider",
+        model_name="vendor/model-x",
         rpm=12,
         tpm=80000,
         rpd=20,
+        extra_body={"reasoning": {"effort": "minimal"}},
     )
     adapter = OpenAICompatibleAdapter(
         pspec,
-        env={"OPENROUTER_API_KEY": "test-or-key"},
+        env={"ANY_PROVIDER_KEY": "test-or-key"},
         http_transport=httpx.MockTransport(handler),
     )
 
@@ -1272,17 +1291,208 @@ def test_openrouter_reasoning_effort_retry_and_empty_content_diagnostics() -> No
             "Say hi",
             "System",
             mspec,
-            thinking_level="LOW",
             response_schema={"type": "object"},
         )
     )
     assert out == '{"ok": true}'
     assert len(sent_payloads) == 2
-    assert sent_payloads[0]["reasoning"] == {"effort": "low"}
+    assert sent_payloads[0]["reasoning"] == {"effort": "minimal"}
+    assert sent_payloads[0]["custom_flag"] is True
     assert sent_payloads[0]["response_format"] == {"type": "json_object"}
     assert "reasoning" not in sent_payloads[1]
+    assert "custom_flag" not in sent_payloads[1]
     assert "response_format" not in sent_payloads[1]
 
-    mode["case"] = "empty_reasoning"
+    # Protocol-level reasoning budget boost recovers when max_tokens < 1024 hits length+reasoning
+    sent_payloads.clear()
+    mode["case"] = "boost_recovers"
+    out_boost = asyncio.run(adapter.generate("Reply A", "Sys", mspec, max_output_tokens=200))
+    assert out_boost == "A"
+    assert len(sent_payloads) == 2
+    assert sent_payloads[1]["max_tokens"] == 1024
+
+    # Diagnostic ProviderError if still empty after max_tokens boost
+    mode["case"] = "empty_always"
     with pytest.raises(ProviderError, match="finish_reason=length, reasoning_present=True"):
-        asyncio.run(adapter.generate("Say hi", "System", mspec, thinking_level="LOW"))
+        asyncio.run(adapter.generate("Say hi", "System", mspec, max_output_tokens=2500))
+
+
+def test_one_letter_smoke_verification_skips_used_hides_failed_and_api_routes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    from fastapi.testclient import TestClient
+    from app.core.plugin_manager import PluginManager
+    from app.core.service import ByteSlothService
+    from app.main import create_app
+
+    # 1. Unit tests for probe_model / verify_untested_models / probe_raw_model
+    adapter = _ScriptedAdapter("probe")
+    adapter.queue_error("bad-m", RuntimeError("model endpoint disabled"))
+    adapter.queue_error("rate-m", RateLimitError("429 busy", kind="rpm", retry_after_sec=15.0))
+
+    cfg = LLMRouterConfig(
+        providers={"p1": ProviderSpec(type="openai_compatible", base_url="https://x.test/v1")},
+        models={
+            "used-m": ModelSpec(provider="p1", model_name="used-m"),
+            "ok-m": ModelSpec(provider="p1", model_name="ok-m"),
+            "bad-m": ModelSpec(provider="p1", model_name="bad-m"),
+            "rate-m": ModelSpec(provider="p1", model_name="rate-m"),
+        },
+        pools={
+            "smart": PoolSpec(models=["bad-m", "ok-m"], fallback_pool="pulse"),
+            "pulse": PoolSpec(models=["used-m", "ok-m"]),
+            "evolution": PoolSpec(models=["ok-m"]),
+        },
+    )
+    clock = _MutableClock(datetime(2026, 12, 23, 18, 0, tzinfo=timezone.utc))
+    state_path = tmp_path / "router_state.json"
+    router = LLMRouter(cfg, state_path=state_path, adapters={"p1": adapter}, clock=clock)
+
+    # Mark used-m as already used once in production -> must be skipped by force=False
+    router.state.record_success(
+        "used-m",
+        estimated_tokens=50,
+        now_utc=clock.now,
+        policy=cfg.effective_reset_policy("p1"),
+    )
+    summary = asyncio.run(router.verify_untested_models(force=False))
+    assert summary["skipped"] == 1
+    assert summary["tested"] == 3
+    assert "used-m" not in adapter.calls
+    assert router.state.effective_verified_ok("used-m") is True
+    assert router.state.effective_verified_ok("ok-m") is True
+    assert router.state.effective_verified_ok("bad-m") is False
+    # Transient 429 must NOT mark rate-m as permanently failed
+    assert router.state.effective_verified_ok("rate-m") is None
+
+    # Failed status persists across disk reload and is excluded from pool routing
+    reloaded = LLMRouter(cfg, state_path=state_path, adapters={"p1": _ScriptedAdapter("p2")}, clock=clock)
+    st_bad = reloaded.get_status_payload()["models"]["bad-m"]
+    assert st_bad["status"] == "unverified_failed"
+    assert st_bad["verified_ok"] is False
+    res_smart = asyncio.run(reloaded.generate("hello", pool="smart"))
+    assert res_smart.model_id == "ok-m"
+
+    # probe_raw_model caches failures and skips repeated probe unless force=True
+    probe_adapter = _ScriptedAdapter("raw")
+    probe_adapter.queue_error("broken/free", RuntimeError("502 upstream gone"))
+    raw_router = LLMRouter(
+        LLMRouterConfig(
+            providers={"p1": ProviderSpec(type="openai_compatible", base_url="https://x.test/v1")},
+            models={},
+            pools={"pulse": PoolSpec(models=[])},
+        ),
+        state_path=tmp_path / "raw_state.json",
+        adapters={"p1": probe_adapter},
+        clock=clock,
+    )
+    r_fail = asyncio.run(raw_router.probe_raw_model("p1", "broken/free"))
+    assert r_fail["ok"] is False and r_fail["skipped"] is False
+    r_cached = asyncio.run(raw_router.probe_raw_model("p1", "broken/free"))
+    assert r_cached["skipped"] is True and r_cached["ok"] is False
+    r_forced = asyncio.run(raw_router.probe_raw_model("p1", "broken/free", force=True))
+    assert r_forced["skipped"] is False and r_forced["ok"] is True
+
+    # 2. FastAPI endpoints + HTML UI contract
+    monkeypatch.setenv("PROBE_API_KEY", "test-probe-secret")
+    plugins_dir = tmp_path / "plugins"
+    shutil.copytree(PROJECT_ROOT / "plugins" / "core_hoodie", plugins_dir / "core_hoodie")
+
+    def http_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/chat/completions"):
+            body = json.loads(request.content.decode("utf-8"))
+            if body.get("model") == "fail/remote":
+                return httpx.Response(404, json={"error": "not found"})
+            return httpx.Response(
+                200,
+                json={"choices": [{"finish_reason": "stop", "message": {"content": "A"}}]},
+            )
+        return httpx.Response(404)
+
+    settings = Settings(
+        display_backend="mock",
+        gemini_api_key="",
+        plugins_dir=str(plugins_dir),
+        data_dir=str(tmp_path / "app_data"),
+        hub_registry_dir=str(PROJECT_ROOT / "hub_registry"),
+        evolution_enabled=False,
+    )
+    pm = PluginManager(settings)
+    svc = ByteSlothService(settings, plugin_manager=pm)
+    svc.model_router._http_transport = httpx.MockTransport(http_handler)
+    svc.model_router.reload_pool_router()
+
+    app = create_app(settings, service=svc, run_scheduler=False)
+    with TestClient(app) as client:
+        html = client.get("/").text
+        assert 'id="btn-provider-verify-models"' in html
+        assert 'id="btn-probe-discovered"' in html
+        assert 'id="rprov-extra-body"' in html
+        assert 'id="chk-show-failed-discovered"' in html
+
+        # Upsert generic provider with extra_body
+        rp = client.put(
+            "/api/llm-router/providers/custom_probe",
+            json={
+                "type": "openai_compatible",
+                "base_url": "https://probe.test/v1",
+                "api_key_env": "PROBE_API_KEY",
+                "extra_body": {"reasoning": {"effort": "low"}},
+            },
+        )
+        assert rp.status_code == 200
+        assert rp.json()["pool_router"]["providers"]["custom_probe"]["extra_body"] == {
+            "reasoning": {"effort": "low"}
+        }
+
+        # Add working + broken models with verify=True
+        rm_ok = client.put(
+            "/api/llm-router/models/ok-remote",
+            json={
+                "provider": "custom_probe",
+                "model_name": "ok/remote",
+                "pools": ["smart"],
+                "verify": True,
+            },
+        )
+        assert rm_ok.status_code == 200
+        assert rm_ok.json()["verification"]["ok"] is True
+        assert rm_ok.json()["pool_router"]["models"]["ok-remote"]["verified_ok"] is True
+
+        rm_bad = client.put(
+            "/api/llm-router/models/bad-remote",
+            json={
+                "provider": "custom_probe",
+                "model_name": "fail/remote",
+                "pools": ["smart"],
+                "verify": True,
+            },
+        )
+        assert rm_bad.status_code == 200
+        assert rm_bad.json()["verification"]["ok"] is False
+        assert rm_bad.json()["pool_router"]["models"]["bad-remote"]["status"] == "unverified_failed"
+
+        # Discovered probe endpoint checks 1-letter responses & caches
+        r_disc = client.post(
+            "/api/llm-router/providers/custom_probe/probe-discovered",
+            json={"models": ["ok/remote", "fail/remote", "new/remote"]},
+        )
+        assert r_disc.status_code == 200
+        probes = r_disc.json()["discovered_probes"]
+        assert probes["custom_probe::new/remote"]["ok"] is True
+        assert probes["custom_probe::fail/remote"]["ok"] is False
+
+        # Re-verify endpoint with force=true after model name changes to valid
+        client.put(
+            "/api/llm-router/models/bad-remote",
+            json={
+                "provider": "custom_probe",
+                "model_name": "ok/remote",
+                "pools": ["smart"],
+            },
+        )
+        r_re = client.post("/api/llm-router/models/bad-remote/verify?force=true")
+        assert r_re.status_code == 200
+        assert r_re.json()["ok"] is True
+        assert r_re.json()["pool_router"]["models"]["bad-remote"]["status"] == "ready"
