@@ -10,6 +10,7 @@ from app.core.llm_router.adapters import (
     RateLimitError,
     RateLimitKind,
     classify_rate_limit_kind,
+    compact_json_schema,
     is_transient_provider_error,
 )
 from app.core.llm_router.config import (
@@ -56,6 +57,7 @@ __all__ = [
     "RouterStructuredResponse",
     "SchedulerHints",
     "classify_rate_limit_kind",
+    "compact_json_schema",
     "compute_reset_window",
     "estimate_input_tokens",
     "is_transient_provider_error",
