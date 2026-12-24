@@ -31,25 +31,31 @@ from app.models import ActiveFrameState, sanitize_caption
 
 logger = logging.getLogger(__name__)
 
-_BULKY_SIGNAL_KEYS: frozenset[str] = frozenset(
-    {"state_before", "state_after", "context_snapshot", "raw_payload", "frame", "history", "devices"}
+_SIGNAL_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "timestamp",
+        "source",
+        "plugin_id",
+        "signal_label",
+        "user_message",
+        "reply",
+        "feedback_signal",
+        "memory_note",
+        "summary",
+    }
 )
 
 
 def _compact_evolution_signal(sig: dict[str, Any]) -> dict[str, Any]:
-    """Strip heavy state snapshots from plugin evolution signals while keeping core feedback fields."""
+    """Keep only concise, high-signal evolution fields and drop noisy per-turn state snapshots."""
     out: dict[str, Any] = {}
     for k, v in sig.items():
-        if k in _BULKY_SIGNAL_KEYS or v is None or v == "":
+        if k not in _SIGNAL_ALLOWLIST or v is None or v == "":
             continue
         if isinstance(v, str):
-            out[k] = v[:160]
+            out[k] = v[:140]
         elif isinstance(v, (int, float, bool)):
             out[k] = v
-        elif isinstance(v, (dict, list)):
-            encoded = json.dumps(v, ensure_ascii=True, separators=(",", ":"))
-            if len(encoded) <= 200:
-                out[k] = v
     return out
 
 
