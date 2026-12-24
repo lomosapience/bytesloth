@@ -1589,9 +1589,10 @@ def test_evolution_schema_cleanup_gemini_json_fallback_structured_failover_and_v
 ) -> None:
     import types as py_types
     from app.core.evolution import EvolutionProposalOutput
-    from app.core.llm_router import GeminiAdapter, compact_json_schema
+    from app.core.llm_router import GeminiAdapter, compact_json_schema, is_complex_json_schema
+    from app.models import BrainOutput
 
-    # 1. _clean_schema preserves property named "default", and compact_json_schema preserves property "title"
+    # 1. _clean_schema preserves property named "default", compact_json_schema preserves "title", and complexity detector distinguishes simple vs complex
     raw_evo_schema = EvolutionProposalOutput.model_json_schema()
     cleaned = GeminiAdapter._clean_schema(raw_evo_schema)
     assert "default" in cleaned["$defs"]["AutoPatchCustomStat"]["properties"]
@@ -1602,8 +1603,40 @@ def test_evolution_schema_cleanup_gemini_json_fallback_structured_failover_and_v
     assert "title" in compacted_obj["properties"]
     assert "default" in compacted_obj["$defs"]["AutoPatchCustomStat"]["properties"]
     assert len(compacted_str) < len(json.dumps(raw_evo_schema))
+    assert is_complex_json_schema(BrainOutput.model_json_schema()) is False
+    assert is_complex_json_schema(raw_evo_schema) is True
 
-    # 2. GeminiAdapter uses response_json_schema natively and falls back cleanly on 400 schema rejection
+    # 2a. GeminiAdapter proactively uses fast JSON mode + compact prompt schema for complex schemas (1 call, no grammar compile hang)
+    gemini_complex_calls: list[dict[str, Any]] = []
+
+    class _FakeComplexOkModels:
+        def generate_content(self, *, model: str, contents: Any, config: Any) -> Any:
+            gemini_complex_calls.append({"contents": contents, "config": config})
+            return py_types.SimpleNamespace(text='{"reply": "fast"}', parsed=None, candidates=[])
+
+    g_complex = GeminiAdapter(
+        ProviderSpec(type="gemini", api_key_env="GEMINI_API_KEY", timeout_sec=15.0),
+        env={"GEMINI_API_KEY": "test-gem-key"},
+    )
+    g_complex._clients["test-gem-key"] = py_types.SimpleNamespace(models=_FakeComplexOkModels())
+    out_complex = asyncio.run(
+        g_complex.generate(
+            "Propose evolution",
+            "System",
+            ModelSpec(provider="gemini_free", model_name="gemini-3-flash-preview"),
+            max_output_tokens=2400,
+            timeout_sec=25.0,
+            response_schema=raw_evo_schema,
+        )
+    )
+    assert '"fast"' in out_complex
+    assert len(gemini_complex_calls) == 1
+    assert getattr(gemini_complex_calls[0]["config"], "response_mime_type", None) == "application/json"
+    assert getattr(gemini_complex_calls[0]["config"], "response_json_schema", None) is None
+    assert getattr(gemini_complex_calls[0]["config"], "response_schema", None) is None
+    assert "IMPORTANT: Reply ONLY" in str(gemini_complex_calls[0]["contents"])
+
+    # 2b. GeminiAdapter uses response_json_schema natively for simple schemas and falls back cleanly on 400 schema rejection
     gemini_calls: list[dict[str, Any]] = []
 
     class _FakeSchemaRejectModels:
@@ -1626,12 +1659,12 @@ def test_evolution_schema_cleanup_gemini_json_fallback_structured_failover_and_v
     g_adapter._clients["test-gem-key"] = py_types.SimpleNamespace(models=_FakeSchemaRejectModels())
     out = asyncio.run(
         g_adapter.generate(
-            "Propose evolution",
+            "Reply simply",
             "System",
             ModelSpec(provider="gemini_free", model_name="gemini-3-flash-preview"),
             max_output_tokens=2000,
             timeout_sec=15.0,
-            response_schema=raw_evo_schema,
+            response_schema=_SimpleOutput.model_json_schema(),
         )
     )
     assert '"recovered"' in out
@@ -1641,6 +1674,37 @@ def test_evolution_schema_cleanup_gemini_json_fallback_structured_failover_and_v
     assert getattr(gemini_calls[1]["config"], "response_schema", None) is None
     assert getattr(gemini_calls[1]["config"], "response_mime_type", None) == "application/json"
     assert "IMPORTANT: Reply ONLY" in str(gemini_calls[1]["contents"])
+
+    # 2c. GeminiAdapter boosts max_output_tokens=2400 -> 4096 when MAX_TOKENS returns empty text
+    seen_gem_max_toks: list[int] = []
+
+    class _FakeGemMaxToks2400Models:
+        def generate_content(self, *, model: str, contents: Any, config: Any) -> Any:
+            seen_gem_max_toks.append(int(config.max_output_tokens))
+            if int(config.max_output_tokens) < 4096:
+                return py_types.SimpleNamespace(
+                    text="",
+                    parsed=None,
+                    candidates=[py_types.SimpleNamespace(finish_reason="FinishReason.MAX_TOKENS")],
+                )
+            return py_types.SimpleNamespace(text='{"reply": "boosted"}', parsed=None, candidates=[])
+
+    g_boost = GeminiAdapter(
+        ProviderSpec(type="gemini", api_key_env="GEMINI_API_KEY", timeout_sec=25.0),
+        env={"GEMINI_API_KEY": "test-gem-key"},
+    )
+    g_boost._clients["test-gem-key"] = py_types.SimpleNamespace(models=_FakeGemMaxToks2400Models())
+    out_gem_boost = asyncio.run(
+        g_boost.generate(
+            "Propose",
+            "Sys",
+            ModelSpec(provider="gemini_free", model_name="gemini-4-hydrogen"),
+            max_output_tokens=2400,
+            timeout_sec=25.0,
+        )
+    )
+    assert '"boosted"' in out_gem_boost
+    assert seen_gem_max_toks == [2400, 4096]
 
     # 3. generate_structured fails over when first model returns invalid/incomplete JSON & evolution raises timeout>=35s
     seen_timeouts: list[float] = []
