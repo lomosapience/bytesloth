@@ -31,6 +31,27 @@ from app.models import ActiveFrameState, sanitize_caption
 
 logger = logging.getLogger(__name__)
 
+_BULKY_SIGNAL_KEYS: frozenset[str] = frozenset(
+    {"state_before", "state_after", "context_snapshot", "raw_payload", "frame", "history", "devices"}
+)
+
+
+def _compact_evolution_signal(sig: dict[str, Any]) -> dict[str, Any]:
+    """Strip heavy state snapshots from plugin evolution signals while keeping core feedback fields."""
+    out: dict[str, Any] = {}
+    for k, v in sig.items():
+        if k in _BULKY_SIGNAL_KEYS or v is None or v == "":
+            continue
+        if isinstance(v, str):
+            out[k] = v[:160]
+        elif isinstance(v, (int, float, bool)):
+            out[k] = v
+        elif isinstance(v, (dict, list)):
+            encoded = json.dumps(v, ensure_ascii=True, separators=(",", ":"))
+            if len(encoded) <= 200:
+                out[k] = v
+    return out
+
 
 class ByteSlothService:
     """Decouples the slow AI Brain Loop (15 min) from the fast Animation Ticker Loop (0.33s / 3.5s)."""
@@ -1931,7 +1952,9 @@ class ByteSlothService:
                 sigs = lp.plugin.get_evolution_signals(limit=limit, since=since)
                 for s in sigs or []:
                     if isinstance(s, dict):
-                        combined.append(s)
+                        cleaned = _compact_evolution_signal(s)
+                        if cleaned:
+                            combined.append(cleaned)
             except Exception as exc:
                 logger.debug("Plugin '%s' evolution signals skipped: %s", lp.manifest.id, exc)
         combined.sort(key=lambda x: str(x.get("timestamp") or ""), reverse=True)
