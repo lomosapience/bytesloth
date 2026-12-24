@@ -272,6 +272,7 @@ class RouterStateStore:
         st.verified_at_iso = utc_now.isoformat(timespec="seconds")
         if ok:
             st.verified_error = None
+            st.exhausted_until_iso = None
             st.cooldown_until_iso = None
             st.last_error = None
         else:

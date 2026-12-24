@@ -21,6 +21,7 @@ from app.core.llm_router.adapters import (
     MissingCredentialsError,
     RateLimitError,
     classify_rate_limit_kind,
+    compact_json_schema,
     create_adapter,
     is_rate_limit_exception,
     is_transient_provider_error,
@@ -383,7 +384,7 @@ class LLMRouter:
 
         return None
 
-    async def generate(
+    async def _generate_impl(
         self,
         prompt: str,
         *,
@@ -396,18 +397,24 @@ class LLMRouter:
         response_schema: dict[str, Any] | None = None,
         timeout_sec: float | None = None,
         total_timeout_sec: float | None = None,
+        validator: Callable[[str], Any] | None = None,
         **kwargs: Any,
-    ) -> RouterResponse:
-        """Route a prompt through `pool` (with round-robin, TPM guard, 429 breaker & fallback pools)."""
+    ) -> tuple[RouterResponse, Any]:
+        """Route a prompt through `pool` (with round-robin, TPM guard, 429/schema breaker & fallback pools)."""
         pool_chain = self._pool_chain(pool)
-        est_tokens = estimate_input_tokens(prompt, system_prompt, image_bytes=image_bytes)
+        base_text_tokens = estimate_input_tokens(prompt, system_prompt, image_bytes=None)
+        schema_tokens = (
+            max(1, (len(compact_json_schema(response_schema)) + 3) // 4)
+            if response_schema is not None
+            else 0
+        )
         attempted_models: set[str] = set()
         errors: list[str] = []
         explicit_thinking = kwargs.pop("thinking_level", None)
         if total_timeout_sec is not None:
             eff_total_timeout = float(total_timeout_sec)
         elif pool == "evolution":
-            eff_total_timeout = 60.0
+            eff_total_timeout = 90.0
         elif timeout_sec is not None:
             eff_total_timeout = max(float(timeout_sec) * 2.0, 22.0)
         else:
@@ -443,8 +450,20 @@ class LLMRouter:
                 policy = self.config.effective_reset_policy(mspec.provider)
                 now_utc = self._now_utc()
 
+                model_est_tokens = base_text_tokens
+                if (
+                    image_bytes is not None
+                    and mspec.supports_vision
+                    and pspec.type in {"gemini", "anthropic_compatible"}
+                ):
+                    model_est_tokens += 512
+                if response_schema is not None and (
+                    pspec.type != "gemini" or mspec.model_name.lower().startswith("gemma-")
+                ):
+                    model_est_tokens += schema_tokens
+
                 skip_reason = self._check_model_eligibility(
-                    model_id, mspec, est_tokens=est_tokens, now_utc=now_utc
+                    model_id, mspec, est_tokens=model_est_tokens, now_utc=now_utc
                 )
                 if skip_reason is not None:
                     logger.debug(
@@ -462,7 +481,12 @@ class LLMRouter:
                 self.state.set_pool_cursor(current_pool, next_cursor)
 
                 adapter = self._adapters[mspec.provider]
-                base_timeout = float(timeout_sec) if timeout_sec is not None else pspec.timeout_sec
+                if timeout_sec is not None:
+                    base_timeout = float(timeout_sec)
+                elif pool == "evolution":
+                    base_timeout = max(float(pspec.timeout_sec), 35.0)
+                else:
+                    base_timeout = float(pspec.timeout_sec)
                 eff_timeout = min(base_timeout, remaining)
                 t0 = time.perf_counter()
                 try:
@@ -552,9 +576,34 @@ class LLMRouter:
                         )
                     continue
 
+                parsed_obj: Any = None
+                if validator is not None:
+                    try:
+                        parsed_obj = validator(raw_text)
+                    except Exception as exc:
+                        err_str = f"ValidationError: {exc}"
+                        cd_sec = min(float(mspec.default_cooldown_sec), 60.0)
+                        self.state.mark_cooldown(
+                            model_id,
+                            cooldown_sec=cd_sec,
+                            error=err_str,
+                            now_utc=self._now_utc(),
+                            policy=policy,
+                        )
+                        logger.warning(
+                            "LLMRouter structured validation error (%ds cooldown): pool='%s' provider='%s' model='%s': %s",
+                            int(cd_sec),
+                            current_pool,
+                            mspec.provider,
+                            model_id,
+                            str(exc)[:180],
+                        )
+                        errors.append(f"{model_id}: {err_str}")
+                        continue
+
                 latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
                 now_ok = self._now_utc()
-                total_est = est_tokens + max(1, len(raw_text) // 4)
+                total_est = model_est_tokens + max(1, len(raw_text) // 4)
                 self.state.record_success(
                     model_id,
                     estimated_tokens=total_est,
@@ -574,22 +623,56 @@ class LLMRouter:
                     latency_ms,
                     rpd_disp,
                 )
-                return RouterResponse(
-                    text=raw_text,
-                    requested_pool=pool,
-                    resolved_pool=current_pool,
-                    model_id=model_id,
-                    model_name=mspec.model_name,
-                    provider_id=mspec.provider,
-                    provider_type=pspec.type,
-                    latency_ms=latency_ms,
-                    remaining_rpd=rem_rpd,
+                return (
+                    RouterResponse(
+                        text=raw_text,
+                        requested_pool=pool,
+                        resolved_pool=current_pool,
+                        model_id=model_id,
+                        model_name=mspec.model_name,
+                        provider_id=mspec.provider,
+                        provider_type=pspec.type,
+                        latency_ms=latency_ms,
+                        remaining_rpd=rem_rpd,
+                    ),
+                    parsed_obj,
                 )
 
         detail = "; ".join(errors[-6:]) if errors else "no models configured"
         raise RouterExhaustedError(
             f"All pools exhausted for request pool='{pool}' (chain={' -> '.join(pool_chain)}): {detail}"
         )
+
+    async def generate(
+        self,
+        prompt: str,
+        *,
+        pool: str,
+        system_prompt: str = "",
+        temperature: float = 0.85,
+        max_output_tokens: int = 260,
+        image_bytes: bytes | None = None,
+        image_mime: str = "image/png",
+        response_schema: dict[str, Any] | None = None,
+        timeout_sec: float | None = None,
+        total_timeout_sec: float | None = None,
+        **kwargs: Any,
+    ) -> RouterResponse:
+        """Route a prompt through `pool` (with round-robin, TPM guard, 429 breaker & fallback pools)."""
+        resp, _ = await self._generate_impl(
+            prompt,
+            pool=pool,
+            system_prompt=system_prompt,
+            temperature=temperature,
+            max_output_tokens=max_output_tokens,
+            image_bytes=image_bytes,
+            image_mime=image_mime,
+            response_schema=response_schema,
+            timeout_sec=timeout_sec,
+            total_timeout_sec=total_timeout_sec,
+            **kwargs,
+        )
+        return resp
 
     async def generate_structured(
         self,
@@ -607,7 +690,7 @@ class LLMRouter:
         **kwargs: Any,
     ) -> RouterStructuredResponse:
         """Route a structured JSON request through `pool` and validate against Pydantic `schema_cls`."""
-        resp = await self.generate(
+        resp, parsed = await self._generate_impl(
             user_prompt,
             pool=pool,
             system_prompt=system_instruction,
@@ -618,10 +701,9 @@ class LLMRouter:
             response_schema=schema_cls.model_json_schema(),
             timeout_sec=timeout_sec,
             total_timeout_sec=total_timeout_sec,
+            validator=lambda raw_text: schema_cls.model_validate(_extract_json_object(raw_text)),
             **kwargs,
         )
-        data = _extract_json_object(resp.text)
-        parsed = schema_cls.model_validate(data)
         return RouterStructuredResponse(
             parsed=parsed,
             text=resp.text,

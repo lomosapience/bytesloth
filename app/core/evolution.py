@@ -1158,27 +1158,27 @@ class EvolutionEngine:
         plugin_signals = self._collect_plugin_signals(limit=10)
         signals_block = (
             f"Interactive Plugin & User Feedback Signals (HIGH PRIORITY — honor owner requests):\n"
-            f"{json.dumps(plugin_signals, ensure_ascii=True, indent=2)}\n\n"
+            f"{json.dumps(plugin_signals, ensure_ascii=True, separators=(',', ':'))}\n\n"
             if plugin_signals
             else ""
         )
         wishes_block = (
             "Owner Steering Wishes (HIGH PRIORITY — address cleanly in this proposal):\n"
-            + json.dumps([{"id": w.id, "text": w.text} for w in active_wishes], ensure_ascii=True, indent=2)
+            + json.dumps([{"id": w.id, "text": w.text} for w in active_wishes], ensure_ascii=True, separators=(",", ":"))
             + "\n\n"
             if active_wishes
             else ""
         )
         rejected_block = (
             "Owner Dismissals & Rollbacks (DO NOT REPEAT these ideas or categories unnecessarily):\n"
-            + json.dumps(rejected_or_rolled_back, ensure_ascii=True, indent=2)
+            + json.dumps(rejected_or_rolled_back, ensure_ascii=True, separators=(",", ":"))
             + "\n\n"
             if rejected_or_rolled_back
             else ""
         )
         impacts_block = (
             "Past Evolution Impact Outcomes (24-48h before/after measurements):\n"
-            + json.dumps(past_impacts, ensure_ascii=True, indent=2)
+            + json.dumps(past_impacts, ensure_ascii=True, separators=(",", ":"))
             + "\n\n"
             if past_impacts
             else ""
@@ -1188,13 +1188,13 @@ class EvolutionEngine:
             f"Date: {day_key} ({now_local.strftime('%A %H:%M')})\n\n"
             f"{wishes_block}"
             f"{signals_block}"
-            f"ByteSloth Living Soul & Lived Memories:\n{json.dumps(soul_snapshot, ensure_ascii=True, indent=2)}\n\n"
-            f"Installed Plugins:\n{json.dumps(plugin_summary, ensure_ascii=True)}\n\n"
-            f"Behavior Variability, 7-Day Baseline, Streaks & Transition Metrics:\n{json.dumps(metrics, ensure_ascii=True, indent=2)}\n\n"
+            f"ByteSloth Living Soul & Lived Memories:\n{json.dumps(soul_snapshot, ensure_ascii=True, separators=(',', ':'))}\n\n"
+            f"Installed Plugins:\n{json.dumps(plugin_summary, ensure_ascii=True, separators=(',', ':'))}\n\n"
+            f"Behavior Variability, 7-Day Baseline, Streaks & Transition Metrics:\n{json.dumps(metrics, ensure_ascii=True, separators=(',', ':'))}\n\n"
             f"Recent Behavior Transitions (JSONL summary):\n{recent_log}\n\n"
             f"{impacts_block}"
             f"{rejected_block}"
-            f"Previous Proposals (do NOT repeat titles or recent categories):\n{json.dumps(past_proposals_brief, ensure_ascii=True)}\n\n"
+            f"Previous Proposals (do NOT repeat titles or recent categories):\n{json.dumps(past_proposals_brief, ensure_ascii=True, separators=(',', ':'))}\n\n"
             f"Attached image: 2x2 contact sheet of today's actual 250x122 1-bit e-ink display frames "
             f"({snap_count} frame(s) captured).\n"
             f"Propose ONE specific, creative behavioral variability upgrade grounded in Sloth's lived memories, "

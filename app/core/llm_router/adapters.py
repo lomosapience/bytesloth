@@ -15,6 +15,45 @@ import httpx
 
 from app.core.llm_router.config import ModelSpec, ProviderSpec
 
+
+def _strip_schema_keys(
+    node: Any,
+    *,
+    strip_keys: set[str],
+    in_properties: bool = False,
+) -> Any:
+    """Recursively remove schema metadata keys without ever deleting field names inside `properties`."""
+    if isinstance(node, dict):
+        out: dict[str, Any] = {}
+        for k, v in node.items():
+            if not in_properties and k in strip_keys:
+                continue
+            out[k] = _strip_schema_keys(
+                v,
+                strip_keys=strip_keys,
+                in_properties=(not in_properties and k == "properties"),
+            )
+        return out
+    if isinstance(node, list):
+        return [_strip_schema_keys(item, strip_keys=strip_keys, in_properties=False) for item in node]
+    return node
+
+
+def compact_json_schema(schema: Mapping[str, Any]) -> str:
+    """Serialize a JSON schema compactly without redundant Pydantic `title` metadata."""
+    cleaned = _strip_schema_keys(dict(schema), strip_keys={"title"})
+    return json.dumps(cleaned, ensure_ascii=True, separators=(",", ":"))
+
+
+def _append_schema_instruction(contents: Any, response_schema: Mapping[str, Any]) -> Any:
+    schema_note = (
+        "\n\nIMPORTANT: Reply ONLY with one valid JSON object matching this JSON Schema:\n"
+        + compact_json_schema(response_schema)
+    )
+    if isinstance(contents, list):
+        return [str(contents[0]) + schema_note, *contents[1:]]
+    return str(contents) + schema_note
+
 RateLimitKind = Literal["rpm", "tpm", "rpd", "unknown"]
 
 _RETRY_AFTER_RE = re.compile(r"retry\s*(?:in|after)?\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(s|sec|seconds|m|min|h|hr)?", re.I)
@@ -272,15 +311,10 @@ class GeminiAdapter:
 
     @staticmethod
     def _clean_schema(node: Any) -> Any:
-        if isinstance(node, dict):
-            return {
-                k: GeminiAdapter._clean_schema(v)
-                for k, v in node.items()
-                if k not in {"default", "additionalProperties", "additional_properties"}
-            }
-        if isinstance(node, list):
-            return [GeminiAdapter._clean_schema(item) for item in node]
-        return node
+        return _strip_schema_keys(
+            node,
+            strip_keys={"default", "additionalProperties", "additional_properties"},
+        )
 
     async def generate(
         self,
@@ -354,35 +388,43 @@ class GeminiAdapter:
             if int(cfg_kwargs["max_output_tokens"]) < min_toks:
                 cfg_kwargs["max_output_tokens"] = min_toks
 
+        supports_json_schema = hasattr(types, "GenerateContentConfig") and (
+            "response_json_schema" in getattr(types.GenerateContentConfig, "model_fields", {})
+        )
         if response_schema is not None and not is_gemma:
             cfg_kwargs["response_mime_type"] = "application/json"
-            cfg_kwargs["response_schema"] = self._clean_schema(response_schema)
-        elif response_schema is not None and is_gemma:
-            schema_note = (
-                "\n\nIMPORTANT: Reply ONLY with one valid JSON object matching this JSON Schema:\n"
-                + json.dumps(response_schema, ensure_ascii=True)
-            )
-            if isinstance(contents, list):
-                contents = [str(contents[0]) + schema_note, *contents[1:]]
+            if supports_json_schema:
+                cfg_kwargs["response_json_schema"] = response_schema
             else:
-                contents = str(contents) + schema_note
+                cfg_kwargs["response_schema"] = self._clean_schema(response_schema)
+        elif response_schema is not None and is_gemma:
+            contents = _append_schema_instruction(contents, response_schema)
 
         t_start = time.monotonic()
         try:
-            try:
-                coro = asyncio.to_thread(
-                    client.models.generate_content,
-                    model=model_config.model_name,
-                    contents=contents,
-                    config=types.GenerateContentConfig(**cfg_kwargs),
+            response = None
+            for _attempt in range(3):
+                rem_timeout = (
+                    timeout_sec
+                    if _attempt == 0
+                    else max(1.5, timeout_sec - (time.monotonic() - t_start))
                 )
-                response = await asyncio.wait_for(coro, timeout=timeout_sec)
-            except Exception as exc:
-                low_err = f"{type(exc).__name__}: {exc}".lower()
-                if (
-                    "thinking_config" in cfg_kwargs
-                    and "thinking" in low_err
-                    and any(
+                if _attempt > 0:
+                    retry_http = _build_gemini_http_options(types, timeout_sec=rem_timeout)
+                    if retry_http is not None:
+                        cfg_kwargs["http_options"] = retry_http
+                try:
+                    coro = asyncio.to_thread(
+                        client.models.generate_content,
+                        model=model_config.model_name,
+                        contents=contents,
+                        config=types.GenerateContentConfig(**cfg_kwargs),
+                    )
+                    response = await asyncio.wait_for(coro, timeout=rem_timeout)
+                    break
+                except Exception as exc:
+                    low_err = f"{type(exc).__name__}: {exc}".lower()
+                    is_bad_arg = any(
                         tok in low_err
                         for tok in (
                             "400",
@@ -392,21 +434,32 @@ class GeminiAdapter:
                             "unknown field",
                         )
                     )
-                ):
-                    self._unsupported_thinking_models.add(model_config.model_name)
-                    cfg_kwargs.pop("thinking_config", None)
-                    rem_timeout = max(1.5, timeout_sec - (time.monotonic() - t_start))
-                    retry_http = _build_gemini_http_options(types, timeout_sec=rem_timeout)
-                    if retry_http is not None:
-                        cfg_kwargs["http_options"] = retry_http
-                    coro_retry = asyncio.to_thread(
-                        client.models.generate_content,
-                        model=model_config.model_name,
-                        contents=contents,
-                        config=types.GenerateContentConfig(**cfg_kwargs),
+                    if "thinking_config" in cfg_kwargs and "thinking" in low_err and is_bad_arg:
+                        self._unsupported_thinking_models.add(model_config.model_name)
+                        cfg_kwargs.pop("thinking_config", None)
+                        continue
+                    has_cfg_schema = (
+                        "response_json_schema" in cfg_kwargs or "response_schema" in cfg_kwargs
                     )
-                    response = await asyncio.wait_for(coro_retry, timeout=rem_timeout)
-                else:
+                    if (
+                        has_cfg_schema
+                        and response_schema is not None
+                        and is_bad_arg
+                        and any(
+                            tok in low_err
+                            for tok in (
+                                "schema",
+                                "additionalproperties",
+                                "non-empty",
+                                "object type",
+                                "nesting",
+                            )
+                        )
+                    ):
+                        cfg_kwargs.pop("response_json_schema", None)
+                        cfg_kwargs.pop("response_schema", None)
+                        contents = _append_schema_instruction(contents, response_schema)
+                        continue
                     raise
         except Exception as exc:
             err_str = f"{type(exc).__name__}: {exc}"
@@ -518,7 +571,7 @@ class OpenAICompatibleAdapter:
 
         sys_text = system_prompt.strip()
         if response_schema is not None:
-            schema_json = json.dumps(response_schema, ensure_ascii=True)
+            schema_json = compact_json_schema(response_schema)
             sys_text = (
                 f"{sys_text}\n\n"
                 f"IMPORTANT: Respond ONLY with a single valid JSON object matching this JSON Schema "
@@ -679,7 +732,7 @@ class AnthropicCompatibleAdapter:
 
         sys_text = system_prompt.strip()
         if response_schema is not None:
-            schema_json = json.dumps(response_schema, ensure_ascii=True)
+            schema_json = compact_json_schema(response_schema)
             sys_text = (
                 f"{sys_text}\n\n"
                 f"IMPORTANT: Respond ONLY with a single valid JSON object matching this JSON Schema "

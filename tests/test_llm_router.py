@@ -1582,3 +1582,126 @@ def test_transient_probe_classification_gemini_max_tokens_boost_and_stale_error_
     )
     assert out == "A"
     assert sent_max_tokens == [256, 2048]
+
+
+def test_evolution_schema_cleanup_gemini_json_fallback_structured_failover_and_verify_unexhaust(
+    tmp_path: Path,
+) -> None:
+    import types as py_types
+    from app.core.evolution import EvolutionProposalOutput
+    from app.core.llm_router import GeminiAdapter, compact_json_schema
+
+    # 1. _clean_schema preserves property named "default", and compact_json_schema preserves property "title"
+    raw_evo_schema = EvolutionProposalOutput.model_json_schema()
+    cleaned = GeminiAdapter._clean_schema(raw_evo_schema)
+    assert "default" in cleaned["$defs"]["AutoPatchCustomStat"]["properties"]
+    assert "additionalProperties" not in str(cleaned)
+
+    compacted_str = compact_json_schema(raw_evo_schema)
+    compacted_obj = json.loads(compacted_str)
+    assert "title" in compacted_obj["properties"]
+    assert "default" in compacted_obj["$defs"]["AutoPatchCustomStat"]["properties"]
+    assert len(compacted_str) < len(json.dumps(raw_evo_schema))
+
+    # 2. GeminiAdapter uses response_json_schema natively and falls back cleanly on 400 schema rejection
+    gemini_calls: list[dict[str, Any]] = []
+
+    class _FakeSchemaRejectModels:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def generate_content(self, *, model: str, contents: Any, config: Any) -> Any:
+            self.calls += 1
+            gemini_calls.append({"contents": contents, "config": config})
+            if getattr(config, "response_json_schema", None) is not None:
+                raise RuntimeError(
+                    "400 INVALID_ARGUMENT: * GenerateContentRequest.generation_config.response_json_schema: non-empty schema required"
+                )
+            return py_types.SimpleNamespace(text='{"reply": "recovered"}', parsed=None, candidates=[])
+
+    g_adapter = GeminiAdapter(
+        ProviderSpec(type="gemini", api_key_env="GEMINI_API_KEY", timeout_sec=15.0),
+        env={"GEMINI_API_KEY": "test-gem-key"},
+    )
+    g_adapter._clients["test-gem-key"] = py_types.SimpleNamespace(models=_FakeSchemaRejectModels())
+    out = asyncio.run(
+        g_adapter.generate(
+            "Propose evolution",
+            "System",
+            ModelSpec(provider="gemini_free", model_name="gemini-3-flash-preview"),
+            max_output_tokens=2000,
+            timeout_sec=15.0,
+            response_schema=raw_evo_schema,
+        )
+    )
+    assert '"recovered"' in out
+    assert len(gemini_calls) == 2
+    assert getattr(gemini_calls[0]["config"], "response_json_schema", None) is not None
+    assert getattr(gemini_calls[1]["config"], "response_json_schema", None) is None
+    assert getattr(gemini_calls[1]["config"], "response_schema", None) is None
+    assert getattr(gemini_calls[1]["config"], "response_mime_type", None) == "application/json"
+    assert "IMPORTANT: Reply ONLY" in str(gemini_calls[1]["contents"])
+
+    # 3. generate_structured fails over when first model returns invalid/incomplete JSON & evolution raises timeout>=35s
+    seen_timeouts: list[float] = []
+
+    class _StructuredFailoverAdapter:
+        async def generate(
+            self,
+            prompt: str,
+            system_prompt: str,
+            model_config: ModelSpec,
+            **kwargs: Any,
+        ) -> str:
+            seen_timeouts.append(float(kwargs.get("timeout_sec", 0.0)))
+            if model_config.model_name == "bad-json-model":
+                return "not valid json at all"
+            return '{"reply": "valid from second model"}'
+
+    cfg = LLMRouterConfig(
+        providers={
+            "p_fast": ProviderSpec(
+                type="openai_compatible", base_url="https://x.test/v1", timeout_sec=15.0
+            )
+        },
+        models={
+            "m_bad": ModelSpec(provider="p_fast", model_name="bad-json-model", default_cooldown_sec=45.0),
+            "m_good": ModelSpec(provider="p_fast", model_name="good-json-model"),
+        },
+        pools={"evolution": PoolSpec(models=["m_bad", "m_good"])},
+    )
+    clock = _MutableClock(datetime(2026, 12, 24, 10, 0, tzinfo=timezone.utc))
+    router = LLMRouter(
+        cfg,
+        state_path=tmp_path / "router_state.json",
+        adapters={"p_fast": _StructuredFailoverAdapter()},
+        clock=clock,
+    )
+    s_resp = asyncio.run(
+        router.generate_structured(_SimpleOutput, pool="evolution", user_prompt="go")
+    )
+    assert s_resp.model_id == "m_good"
+    assert s_resp.parsed.reply == "valid from second model"
+    assert all(t >= 35.0 for t in seen_timeouts)
+    assert router.get_status_payload()["models"]["m_bad"]["status"] == "cooldown"
+
+    # 4. Forced passing probe clears stale exhausted_until_iso and restores status='ready'
+    policy = cfg.effective_reset_policy("p_fast")
+    router.state.mark_exhausted_until_reset(
+        "m_good",
+        error="RateLimitError: HTTP 429 TPD limit",
+        now_utc=clock(),
+        policy=policy,
+    )
+    assert router.get_status_payload()["models"]["m_good"]["status"] == "exhausted"
+
+    class _VerifyOkAdapter:
+        async def generate(self, prompt: str, system_prompt: str, model_config: ModelSpec, **kwargs: Any) -> str:
+            return "A"
+
+    router._adapters["p_fast"] = _VerifyOkAdapter()
+    p_res = asyncio.run(router.probe_model("m_good", force=True))
+    assert p_res["ok"] is True
+    st_good = router.get_status_payload()["models"]["m_good"]
+    assert st_good["status"] == "ready"
+    assert st_good["exhausted_until_utc"] is None
