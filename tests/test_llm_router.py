@@ -1127,7 +1127,7 @@ def test_llm_router_pool_thinking_levels_and_wall_clock_deadline(
     assert seen_calls == [
         ("smart-1", "LOW"),
         ("pulse-1", "MINIMAL"),
-        ("evo-m", "MEDIUM"),
+        ("evo-m", "LOW"),
     ]
 
     # Fallback smart -> pulse switches thinking_level from LOW to MINIMAL automatically
@@ -1202,7 +1202,7 @@ def test_404_cooldown_thinking_level_payload_and_fetch_models_inheritance(
     assert payload["models"]["m-missing"]["cooldown_remaining_sec"] >= 21500
     assert payload["pools"]["pulse"]["thinking_level"] == "MINIMAL"
     assert payload["pools"]["smart"]["thinking_level"] == "LOW"
-    assert payload["pools"]["evolution"]["thinking_level"] == "MEDIUM"
+    assert payload["pools"]["evolution"]["thinking_level"] == "LOW"
 
     # Fetching models with only provider_id="gemini_free" inherits provider_type="gemini"
     def fake_handler(request: httpx.Request) -> httpx.Response:
@@ -1682,7 +1682,7 @@ def test_evolution_schema_cleanup_gemini_json_fallback_structured_failover_and_v
     )
     assert s_resp.model_id == "m_good"
     assert s_resp.parsed.reply == "valid from second model"
-    assert all(t >= 35.0 for t in seen_timeouts)
+    assert all(25.0 <= t <= 30.0 for t in seen_timeouts)
     assert router.get_status_payload()["models"]["m_bad"]["status"] == "cooldown"
 
     # 4. Forced passing probe clears stale exhausted_until_iso and restores status='ready'
@@ -1705,3 +1705,69 @@ def test_evolution_schema_cleanup_gemini_json_fallback_structured_failover_and_v
     st_good = router.get_status_payload()["models"]["m_good"]
     assert st_good["status"] == "ready"
     assert st_good["exhausted_until_utc"] is None
+
+    # 5. OpenAICompatibleAdapter boosts max_output_tokens=2400 -> 4096 when reasoning exhausts length
+    from app.core.llm_router import OpenAICompatibleAdapter
+    from app.core.brain import BehaviorLogStore
+    from app.models import BehaviorSnapshot, BehaviorTransition, HistoryEntry
+
+    seen_or_tokens: list[int] = []
+
+    def or_boost_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_or_tokens.append(int(body.get("max_tokens", 0)))
+        if int(body.get("max_tokens", 0)) < 4096:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {"finish_reason": "length", "message": {"content": "", "reasoning": "more"}}
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "stop", "message": {"content": '{"reply":"ok"}'}}]},
+        )
+
+    or_adapter = OpenAICompatibleAdapter(
+        ProviderSpec(type="openai_compatible", base_url="https://or.test/v1", timeout_sec=25.0),
+        http_transport=httpx.MockTransport(or_boost_handler),
+    )
+    out_2400 = asyncio.run(
+        or_adapter.generate(
+            "Propose",
+            "Sys",
+            ModelSpec(provider="openrouter", model_name="nvidia/nemotron-3.5-super-vl:free"),
+            max_output_tokens=2400,
+            timeout_sec=25.0,
+        )
+    )
+    assert '"ok"' in out_2400
+    assert seen_or_tokens == [2400, 4096]
+
+    # 6. BehaviorLogStore.format_recent_for_llm emits compact JSON (no indent=2 whitespace)
+    blog = BehaviorLogStore(tmp_path / "behavior.jsonl")
+    blog.record(
+        HistoryEntry(
+            timestamp="2026-12-24T12:00:00+00:00",
+            created_at="2026-12-24T12:00:00+00:00",
+            trigger="tick",
+            source="tick",
+            transition=BehaviorTransition(
+                to_state=BehaviorSnapshot(
+                    plugin_id="core_hoodie",
+                    emotion="idle",
+                    caption="sipping coffee",
+                )
+            ),
+            plugin_id="core_hoodie",
+            emotion="idle",
+            caption="sipping coffee",
+            reason="x" * 160,
+        )
+    )
+    formatted_log = blog.format_recent_for_llm(limit=5)
+    assert "\n" not in formatted_log
+    parsed_log = json.loads(formatted_log)
+    assert len(parsed_log[0]["reason"]) == 120

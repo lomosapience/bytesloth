@@ -44,7 +44,7 @@ TModel = TypeVar("TModel", bound=BaseModel)
 POOL_THINKING_LEVELS: dict[str, str] = {
     "pulse": "MINIMAL",
     "smart": "LOW",
-    "evolution": "MEDIUM",
+    "evolution": "LOW",
 }
 
 
@@ -484,7 +484,7 @@ class LLMRouter:
                 if timeout_sec is not None:
                     base_timeout = float(timeout_sec)
                 elif pool == "evolution":
-                    base_timeout = max(float(pspec.timeout_sec), 35.0)
+                    base_timeout = min(max(float(pspec.timeout_sec), 25.0), 30.0)
                 else:
                     base_timeout = float(pspec.timeout_sec)
                 eff_timeout = min(base_timeout, remaining)

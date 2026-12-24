@@ -923,9 +923,10 @@ class EvolutionEngine:
         if self.soul is None:
             return {"available": False, "core_memories": [], "recent_memory_notes": []}
         ident = self.soul.identity
+        mem_cap = min(max(1, int(memory_limit)), 24)
         memories = [
-            {"category": m.category, "text": m.text, "source": m.source}
-            for m in self.soul.memories[:memory_limit]
+            {"category": m.category, "text": m.text[:180], "source": m.source}
+            for m in self.soul.memories[:mem_cap]
         ]
         seen_notes: set[str] = set()
         recent_notes: list[str] = []
@@ -933,10 +934,10 @@ class EvolutionEngine:
             note = (entry.memory_note or "").strip()
             if note and note.lower() not in seen_notes:
                 seen_notes.add(note.lower())
-                recent_notes.append(f"[{entry.plugin_id}/{entry.emotion}] {note}")
-            if len(recent_notes) >= 24:
+                recent_notes.append(f"[{entry.plugin_id}/{entry.emotion}] {note[:120]}")
+            if len(recent_notes) >= 12:
                 break
-        timeline_ctx = self.soul.timeline.build_pyramid_context(detail="full")
+        timeline_ctx = self.soul.timeline.build_pyramid_context(detail="compact")
         return {
             "available": True,
             "days_alive": ident.days_alive,
@@ -956,11 +957,6 @@ class EvolutionEngine:
             "recent_memory_notes": recent_notes,
             **({"memory_timeline": timeline_ctx} if timeline_ctx else {}),
             "autonomous_soul_health": self.soul.get_autonomous_health_summary(),
-            "router_pools": (
-                self.model_router.get_pool_router_status().get("pools")
-                if self.model_router is not None and self.model_router.get_pool_router_status() is not None
-                else {}
-            ),
         }
 
     def _fallback_proposal(
@@ -1098,7 +1094,9 @@ class EvolutionEngine:
         entries = self.behavior_log.get_recent_entries(limit=200)
         metrics = compute_daily_metrics(entries, day_key, installed_plugins=installed_plugins)
         sheet_png, snap_count = self.sampler.build_contact_sheet_png(day_key)
-        recent_log = self.behavior_log.format_recent_for_llm(limit=evo_budget.recent_log_limit)
+        recent_log = self.behavior_log.format_recent_for_llm(
+            limit=min(int(evo_budget.recent_log_limit), 15)
+        )
         soul_snapshot = self._build_soul_experience_snapshot(
             day_key=day_key, memory_limit=evo_budget.memory_limit
         )

@@ -606,11 +606,17 @@ class OpenAICompatibleAdapter:
         extra_keys = set(merged_extra_body.keys())
         payload.update(merged_extra_body)
 
+        t_start = time.monotonic()
+
         async def _post_completion(req_payload: dict[str, Any]) -> tuple[httpx.Response, dict[str, Any]]:
             active_payload = dict(req_payload)
-            async with self._make_client(timeout_sec) as client:
-                r = await client.post(
-                    f"{base_url}/chat/completions", headers=headers, json=active_payload
+            rem = max(1.5, timeout_sec - (time.monotonic() - t_start))
+            async with self._make_client(rem) as client:
+                r = await asyncio.wait_for(
+                    client.post(
+                        f"{base_url}/chat/completions", headers=headers, json=active_payload
+                    ),
+                    timeout=rem,
                 )
                 if r.status_code in (400, 422) and (
                     "response_format" in active_payload or any(k in active_payload for k in extra_keys)
@@ -619,8 +625,12 @@ class OpenAICompatibleAdapter:
                     retry_payload.pop("response_format", None)
                     for ek in extra_keys:
                         retry_payload.pop(ek, None)
-                    r = await client.post(
-                        f"{base_url}/chat/completions", headers=headers, json=retry_payload
+                    rem_retry = max(1.5, timeout_sec - (time.monotonic() - t_start))
+                    r = await asyncio.wait_for(
+                        client.post(
+                            f"{base_url}/chat/completions", headers=headers, json=retry_payload
+                        ),
+                        timeout=rem_retry,
                     )
                     active_payload = retry_payload
             return r, active_payload
@@ -668,7 +678,8 @@ class OpenAICompatibleAdapter:
             not text
             and reasoning_present
             and finish_reason == "length"
-            and max_output_tokens < 2048
+            and max_output_tokens < 4096
+            and (timeout_sec - (time.monotonic() - t_start)) >= 5.0
         ):
             boosted_tokens = min(4096, max(1024, max_output_tokens * 2))
             retry_budget_payload = dict(sent_payload)
@@ -770,8 +781,9 @@ class AnthropicCompatibleAdapter:
 
         try:
             async with self._make_client(timeout_sec) as client:
-                resp = await client.post(
-                    f"{base_url}/messages", headers=headers, json=payload
+                resp = await asyncio.wait_for(
+                    client.post(f"{base_url}/messages", headers=headers, json=payload),
+                    timeout=timeout_sec,
                 )
         except Exception as exc:
             raise ProviderError(f"{type(exc).__name__}: {exc}") from exc
