@@ -148,11 +148,11 @@ class BehaviorLogStore:
                 "trigger": e.trigger,
                 "to": f"{e.plugin_id}/{e.emotion}",
                 "caption": e.caption,
-                "reason": e.reason,
+                "reason": (e.reason or "")[:120],
             }
             for e in recent
         ]
-        return json.dumps(compact, ensure_ascii=True, indent=2)
+        return json.dumps(compact, ensure_ascii=True, separators=(",", ":"))
 
 
 # Backwards-compatible alias
