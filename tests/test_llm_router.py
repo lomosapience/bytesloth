@@ -1749,7 +1749,7 @@ def test_evolution_schema_cleanup_gemini_json_fallback_structured_failover_and_v
     )
     assert s_resp.model_id == "m_good"
     assert s_resp.parsed.reply == "valid from second model"
-    assert all(25.0 <= t <= 30.0 for t in seen_timeouts)
+    assert all(45.0 <= t <= 60.0 for t in seen_timeouts)
     assert router.get_status_payload()["models"]["m_bad"]["status"] == "cooldown"
 
     # 4. Forced passing probe clears stale exhausted_until_iso and restores status='ready'
@@ -1863,17 +1863,42 @@ def test_evolution_signal_compaction_and_total_prompt_budget_under_5200_tokens(
         "reply": "Solid plan. Save me a seat if they have decent black coffee.",
         "feedback_signal": "User liked casual tone",
         "memory_note": "Prefers informal Stockholm pub banter",
+        "sprite": "weather_outfits:rain_umbrella",
+        "model": "groq-qwen3.8-27b",
+        "provider_name": "groq (smart)",
         "state_before": {"huge": "x" * 1200},
         "state_after": {"huge": "y" * 400},
         "context_snapshot": {"huge": "z" * 400},
     }
     cleaned_sig = _compact_evolution_signal(raw_sig)
-    assert "state_before" not in cleaned_sig
-    assert "state_after" not in cleaned_sig
-    assert "context_snapshot" not in cleaned_sig
+    for dropped_key in ("state_before", "state_after", "context_snapshot", "sprite", "model", "provider_name", "id"):
+        assert dropped_key not in cleaned_sig
     assert cleaned_sig["user_message"] == raw_sig["user_message"]
     assert cleaned_sig["feedback_signal"] == raw_sig["feedback_signal"]
-    assert len(json.dumps(cleaned_sig, separators=(",", ":"))) < 400
+    assert len(json.dumps(cleaned_sig, separators=(",", ":"))) < 320
+
+    # Verify LLM out-of-range auto_patch vital_mappings deltas are clamped to -15..+15
+    clamped_out = EvolutionProposalOutput.model_validate(
+        {
+            "tier": "micro",
+            "category": "vitals_evolution",
+            "target_scope": "local",
+            "title": "Tune caffeine delta",
+            "inspired_by": ["coffee habit"],
+            "observations": ["observed spike", "second obs"],
+            "expected_impact": "Balanced caffeine delta.",
+            "auto_patch": {
+                "vital_mappings": {"fika_ritual": {"fika_brewing": {"caffeine_level": 25, "stress": -30}}},
+                "custom_stats": [{"key": "grit", "label": "Grit", "default": 120, "decay_per_day": -25}],
+            },
+            "agy_prompt": "Clamp summary",
+        }
+    )
+    assert clamped_out.auto_patch is not None
+    assert clamped_out.auto_patch.vital_mappings["fika_ritual"]["fika_brewing"]["caffeine_level"] == 15
+    assert clamped_out.auto_patch.vital_mappings["fika_ritual"]["fika_brewing"]["stress"] == -15
+    assert clamped_out.auto_patch.custom_stats[0].default == 100
+    assert clamped_out.auto_patch.custom_stats[0].decay_per_day == -20
 
     soul = SoulEngine(tmp_path / "soul", tz_name="Europe/Stockholm")
     for idx in range(24):
@@ -1944,4 +1969,4 @@ def test_evolution_signal_compaction_and_total_prompt_budget_under_5200_tokens(
         + len(schema_str)
     )
     est_tokens = (total_chars + 3) // 4
-    assert est_tokens < 5200, f"Expected <5200 tokens for Groq 6K headroom, got {est_tokens}"
+    assert est_tokens < 4200, f"Expected <4200 tokens for Groq 6K live headroom, got {est_tokens}"

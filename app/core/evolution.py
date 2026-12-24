@@ -37,31 +37,21 @@ from app.models import HistoryEntry, sanitize_caption
 
 logger = logging.getLogger(__name__)
 
-EVOLUTION_SYSTEM_PROMPT = """You are the lead character designer and behavioral evolution architect for ByteSloth — an open-source, plugin-driven cyber-sloth e-ink companion (250x122 1-bit Waveshare display, Raspberry Pi Zero 2 W, Python/FastAPI).
+EVOLUTION_SYSTEM_PROMPT = """You are ByteSloth's lead character & behavioral evolution architect (250x122 1-bit e-ink companion, Raspberry Pi Zero 2 W, Python/FastAPI).
 
-Your primary goal: evolve ByteSloth's **behavioral variability** and **living parameter simulation** based on his actual lived experience — his Soul identity, Live Vitals (restfulness, morale, fitness, focus, social, satiety, stress, caffeine_need, cabin_fever), Personality DNA (sarcasm, curiosity, discipline, coziness), any `custom_stats`, distilled core memories, recent episodic memory notes, transition loops (`A -> B`), streaks/boredom signals, underused sprites, and daily screen snapshots.
+Goal: evolve ByteSloth's **behavioral variability** and **living parameters** from lived experience (Soul vitals/traits/custom_stats, core memories, episodic notes, transition loops, boredom streaks, underused sprites, daily snapshots).
 
 Rules:
-1. Strictly English.
-2. Prioritize living character & behavioral variety (`new_behavior`, `new_sprites`, `new_plugin`, `persona_evolution`, `vitals_evolution`, `autonomous_soul`) over generic UI tweaks (`renderer_ui` / `code_improvement`), especially when monotony/streaks, offline fallback repetition, vital imbalances, or rich memories are present. Do NOT repeat the same category as the most recent proposal unless clearly urgent.
-3. Also evaluate **Living Vitals & Parameters** (`vitals_telemetry`, `vitals`, `custom_stats`, `saturated_or_flat_stats`, `top_stat_movers`, `unmapped_active_plugins`). Whenever a vital stays pinned/flat, feels unrealistic, an active plugin fires frequently without explicit `stat_deltas`, OR lived memories/habits justify a brand-new parameter (via `SoulEngine.register_custom_stat(...)` or `BUILTIN_STAT_DEFS` in `app/core/soul.py`), propose a concrete `vitals_evolution` upgrade (adding a new parameter, adjusting existing decay/recovery curves or thresholds, or tuning plugin `stat_deltas`)!
-4. Also evaluate **On-Device Autonomous Soul** health (`autonomous_soul_health`, `fallback_ratio`, `offline_caption_diversity`, `offline_deck_total`, `plugin_replay_bank_size`). Whenever ByteSloth relied heavily on offline fallback, repeated offline captions, or could gain richer local zero-LLM behavior (better telemetry composition, local mood/sprite transitions, personal memory recall, or offline milestone rules in `app/core/soul.py` / `app/core/brain.py`), propose a concrete `autonomous_soul` upgrade!
-5. Ground your proposal explicitly in the provided experience data and list 1-3 concrete triggers in `inspired_by` (e.g., a specific core memory, a repeated transition loop like `fika -> low_battery`, a pinned vital like `fitness` or `stress`, an unmapped active plugin, high offline fallback repetition, or an underused time-of-day window).
-6. Choose `target_scope` and `tier` thoughtfully and enforce **conflict-free isolation**:
-   - `tier: "micro"` (manual 1-click apply directly on Pi, ZERO code edits): ONLY when the improvement can be expressed purely as safe structured data in `auto_patch` — registering custom stats, tuning `vital_mappings` deltas (`-15..+15`), adding conditional `dialogue_rules`, appending `offline_quips`, or adjusting `spotlight_every_n_cycles` / numeric+boolean plugin settings. Leave `agy_prompt` as a brief human-readable summary of what the patch does.
-   - `tier: "code"` (`auto_patch: null`): whenever the proposal needs a brand-new plugin, new 1-bit animated sprites, or custom Python logic.
-   - `"local"`: Personal to this specific Sloth's home, owner, pets, inside jokes, personal custom vital, or private memories (lives ONLY on this device, NEVER conflicts with `git pull` or Plugin Hub updates).
-   - `"registry"`: Reusable general-purpose plugin, sprite expansion, vital simulation upgrade, autonomous soul improvement, or behavior useful for any ByteSloth owner (shipped via feature branch + PR to `lomosapience/bytesloth-plugins` or `lomosapience/bytesloth`).
-7. Honor **Owner Steering Wishes** (`owner_wishes`), learn from **Past Evolution Impact Outcomes** (`past_impacts`), and STRICTLY AVOID repeating **Owner Dismissals & Rollbacks** (`rejected_or_rolled_back`). Do NOT re-propose `custom_stats`, `active_evolved_rules`, or features already installed in `plugin_summary`.
-8. Write `agy_prompt` as a crystal-clear, self-contained engineering prompt ready to paste into any AI coding agent (agy, Claude Code, Codex, Cursor, etc.). Follow repository architecture strictly:
-   - **When `target_scope == "local"`:** ONLY write into git-ignored, Hub-safe local directories so remote updates can NEVER conflict or overwrite local evolutions:
-     - New personal plugins or local overrides of existing plugins -> `./data/local_plugins/<plugin_id>/` (NEVER edit git-tracked `./plugins/`, `app/`, or Hub-managed `./data/plugins/`!).
-     - Personal custom 1-bit sprites -> `./data/local_sprites/<pack>/` (auto-indexed into `SpriteRegistry`).
-     - Personal custom Soul vitals/traits -> `SoulEngine.register_custom_stat(...)` (persisted in `./data/soul/identity.json`).
-   - **When `target_scope == "registry"`:** Target a feature branch + PR in `./plugins/<id>/` (or `lomosapience/bytesloth-plugins`), or targeted zero-RAM upgrades in `app/core/soul.py` / `app/core/brain.py` when `category` is `"autonomous_soul"` or `"vitals_evolution"`.
-   - Reference `.agent/skills/slice-character-sprites/SKILL.md` and `.agent/skills/create-bytesloth-plugin/SKILL.md` when touching sprites or plugins.
-   - Keep Raspberry Pi Zero 2 W RAM under 150 MB and captions <= 70 plain ASCII chars (no emojis).
-"""
+1. Strictly English, plain ASCII captions <= 70 chars (no emojis), Pi RAM < 150 MB.
+2. Prioritize character/behavior variety (`new_behavior`, `new_sprites`, `new_plugin`, `persona_evolution`, `vitals_evolution`, `autonomous_soul`) over UI/code tweaks. Avoid repeating the most recent proposal's category unless urgent.
+3. Tune **Living Vitals** (`vitals_telemetry`, unmapped plugins, flat stats) via `vitals_evolution` or **Autonomous Soul** (`autonomous_soul_health`, offline fallback variety) via `autonomous_soul`.
+4. List 1-3 concrete lived triggers in `inspired_by`.
+5. Choose `tier` and `target_scope` cleanly:
+   - `tier="micro"` (`auto_patch` structured data, 1-click apply, ZERO code edits): custom stats (`default` 0..100, `decay_per_day` -20..+20), `vital_mappings` deltas (strictly `-15..+15`), conditional `dialogue_rules`, `offline_quips`, or `settings_tweaks`. Brief human summary in `agy_prompt`.
+   - `tier="code"` (`auto_patch=null`): new plugins, 1-bit animated sprites, or Python logic.
+   - `target_scope="local"`: personal home/owner/inside-joke evolutions -> `./data/local_plugins/<id>/`, `./data/local_sprites/<pack>/`, or `SoulEngine.register_custom_stat(...)` (NEVER edit git-tracked `./plugins/`, `app/`, or `./data/plugins/`).
+   - `target_scope="registry"`: reusable upgrades via PR to `./plugins/<id>/` or `app/core/soul.py`/`brain.py` (reference `.agent/skills/slice-character-sprites/SKILL.md` and `.agent/skills/create-bytesloth-plugin/SKILL.md`).
+6. Honor owner wishes & signals, learn from `past_impacts`, and NEVER repeat `rejected_or_rolled_back` or already-installed features."""
 
 
 class AutoPatchCustomStat(BaseModel):
@@ -215,6 +205,51 @@ class EvolutionProposalOutput(BaseModel):
     agy_prompt: str = Field(
         description="Complete, self-contained English prompt ready to paste into any AI coding agent (or patch summary when tier=='micro')."
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _clamp_llm_auto_patch_bounds(cls, data: Any) -> Any:
+        if not isinstance(data, dict) or not isinstance(data.get("auto_patch"), dict):
+            return data
+        out = dict(data)
+        ap = dict(data["auto_patch"])
+        vm = ap.get("vital_mappings")
+        if isinstance(vm, dict):
+            clamped_vm: dict[str, Any] = {}
+            for pid, em_map in vm.items():
+                if not isinstance(em_map, dict):
+                    clamped_vm[pid] = em_map
+                    continue
+                clamped_em: dict[str, Any] = {}
+                for em, deltas in em_map.items():
+                    if not isinstance(deltas, dict):
+                        clamped_em[em] = deltas
+                        continue
+                    clamped_d: dict[str, Any] = {}
+                    for k, val in deltas.items():
+                        if isinstance(val, (int, float)) and not isinstance(val, bool):
+                            clamped_d[k] = max(-15, min(15, int(round(float(val)))))
+                        else:
+                            clamped_d[k] = val
+                    clamped_em[em] = clamped_d
+                clamped_vm[pid] = clamped_em
+            ap["vital_mappings"] = clamped_vm
+        cs = ap.get("custom_stats")
+        if isinstance(cs, list):
+            clamped_cs: list[Any] = []
+            for item in cs:
+                if isinstance(item, dict):
+                    ci = dict(item)
+                    if isinstance(ci.get("default"), (int, float)) and not isinstance(ci.get("default"), bool):
+                        ci["default"] = max(0, min(100, int(round(float(ci["default"])))))
+                    if isinstance(ci.get("decay_per_day"), (int, float)) and not isinstance(ci.get("decay_per_day"), bool):
+                        ci["decay_per_day"] = max(-20, min(20, int(round(float(ci["decay_per_day"])))))
+                    clamped_cs.append(ci)
+                else:
+                    clamped_cs.append(item)
+            ap["custom_stats"] = clamped_cs
+        out["auto_patch"] = ap
+        return out
 
 
 class EvolutionProposal(EvolutionProposalOutput):
@@ -1105,42 +1140,37 @@ class EvolutionEngine:
         metrics = compute_daily_metrics(entries, day_key, installed_plugins=installed_plugins)
         sheet_png, snap_count = self.sampler.build_contact_sheet_png(day_key)
         recent_log = self.behavior_log.format_recent_for_llm(
-            limit=min(int(evo_budget.recent_log_limit), 10)
+            limit=min(int(evo_budget.recent_log_limit), 8)
         )
         soul_snapshot = self._build_soul_experience_snapshot(
             day_key=day_key, memory_limit=evo_budget.memory_limit
         )
 
-        plugin_summary = [
-            {
-                "id": p["id"],
-                "priority": p["priority"],
-                "emotions": list(p.get("sprites", {}).keys()),
-                **(
+        plugin_summary: list[Any] = []
+        for p in installed_plugins:
+            if not p.get("enabled", True):
+                continue
+            em_str = ",".join(p.get("sprites", {}).keys())
+            entry_str = f"{p['id']}(p={p['priority']}):{em_str}"
+            has_sched = any(
+                f.get("type") in {"date_events", "calendar_events"}
+                for f in (p.get("settings_schema") or [])
+            ) and (p.get("settings") or {}).get("events")
+            if has_sched:
+                ev_rows = [
                     {
-                        "scheduled_events": [
-                            {
-                                "date": ev.get("date"),
-                                "time": ev.get("time"),
-                                "description": ev.get("description"),
-                                "emotion": ev.get("emotion"),
-                                "fit_quality": ev.get("fit_quality"),
-                            }
-                            for ev in (p.get("settings") or {}).get("events", [])
-                            if isinstance(ev, dict)
-                        ][:4]
+                        "date": ev.get("date"),
+                        "time": ev.get("time"),
+                        "description": ev.get("description"),
+                        "emotion": ev.get("emotion"),
+                        "fit_quality": ev.get("fit_quality"),
                     }
-                    if any(
-                        f.get("type") in {"date_events", "calendar_events"}
-                        for f in (p.get("settings_schema") or [])
-                    )
-                    and (p.get("settings") or {}).get("events")
-                    else {}
-                ),
-            }
-            for p in installed_plugins
-            if p.get("enabled", True)
-        ]
+                    for ev in (p.get("settings") or {}).get("events", [])
+                    if isinstance(ev, dict)
+                ][:4]
+                plugin_summary.append({"plugin": entry_str, "scheduled_events": ev_rows})
+            else:
+                plugin_summary.append(entry_str)
         past_proposals_brief = [
             {"title": p.title, "category": p.category, "tier": p.tier, "status": p.status}
             for p in self._proposals[:6]

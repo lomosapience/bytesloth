@@ -415,7 +415,7 @@ class LLMRouter:
         if total_timeout_sec is not None:
             eff_total_timeout = float(total_timeout_sec)
         elif pool == "evolution":
-            eff_total_timeout = 90.0
+            eff_total_timeout = 150.0
         elif timeout_sec is not None:
             eff_total_timeout = max(float(timeout_sec) * 2.0, 22.0)
         else:
@@ -487,7 +487,7 @@ class LLMRouter:
                 if timeout_sec is not None:
                     base_timeout = float(timeout_sec)
                 elif pool == "evolution":
-                    base_timeout = min(max(float(pspec.timeout_sec), 25.0), 30.0)
+                    base_timeout = min(max(float(pspec.timeout_sec), 45.0), 60.0)
                 else:
                     base_timeout = float(pspec.timeout_sec)
                 eff_timeout = min(base_timeout, remaining)
