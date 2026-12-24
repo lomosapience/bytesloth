@@ -23,6 +23,7 @@ from app.core.llm_router.adapters import (
     classify_rate_limit_kind,
     compact_json_schema,
     create_adapter,
+    is_complex_json_schema,
     is_rate_limit_exception,
     is_transient_provider_error,
     parse_retry_after_seconds,
@@ -458,7 +459,9 @@ class LLMRouter:
                 ):
                     model_est_tokens += 512
                 if response_schema is not None and (
-                    pspec.type != "gemini" or mspec.model_name.lower().startswith("gemma-")
+                    pspec.type != "gemini"
+                    or mspec.model_name.lower().startswith("gemma-")
+                    or is_complex_json_schema(response_schema)
                 ):
                     model_est_tokens += schema_tokens
 

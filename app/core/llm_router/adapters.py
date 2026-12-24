@@ -45,6 +45,14 @@ def compact_json_schema(schema: Mapping[str, Any]) -> str:
     return json.dumps(cleaned, ensure_ascii=True, separators=(",", ":"))
 
 
+def is_complex_json_schema(schema: Mapping[str, Any]) -> bool:
+    """Return True for deeply nested/dynamic schemas that stall Gemini's constrained-decoding compiler."""
+    compacted = compact_json_schema(schema)
+    if "additionalProperties" in compacted:
+        return True
+    return "$defs" in schema and len(compacted) > 1800
+
+
 def _append_schema_instruction(contents: Any, response_schema: Mapping[str, Any]) -> Any:
     schema_note = (
         "\n\nIMPORTANT: Reply ONLY with one valid JSON object matching this JSON Schema:\n"
@@ -393,7 +401,9 @@ class GeminiAdapter:
         )
         if response_schema is not None and not is_gemma:
             cfg_kwargs["response_mime_type"] = "application/json"
-            if supports_json_schema:
+            if is_complex_json_schema(response_schema):
+                contents = _append_schema_instruction(contents, response_schema)
+            elif supports_json_schema:
                 cfg_kwargs["response_json_schema"] = response_schema
             else:
                 cfg_kwargs["response_schema"] = self._clean_schema(response_schema)
@@ -484,7 +494,7 @@ class GeminiAdapter:
             if (
                 finish_reason is not None
                 and "MAX_TOKENS" in str(finish_reason).upper()
-                and int(cfg_kwargs["max_output_tokens"]) < 2048
+                and int(cfg_kwargs["max_output_tokens"]) < 4096
                 and rem_timeout >= 2.5
             ):
                 cfg_kwargs["max_output_tokens"] = min(
