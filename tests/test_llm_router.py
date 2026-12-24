@@ -1675,15 +1675,15 @@ def test_evolution_schema_cleanup_gemini_json_fallback_structured_failover_and_v
     assert getattr(gemini_calls[1]["config"], "response_mime_type", None) == "application/json"
     assert "IMPORTANT: Reply ONLY" in str(gemini_calls[1]["contents"])
 
-    # 2c. GeminiAdapter boosts max_output_tokens=2400 -> 4096 when MAX_TOKENS returns empty text
+    # 2c. GeminiAdapter adds LOW thinking headroom (2400 -> 4448) and retries truncated MAX_TOKENS JSON
     seen_gem_max_toks: list[int] = []
 
     class _FakeGemMaxToks2400Models:
         def generate_content(self, *, model: str, contents: Any, config: Any) -> Any:
             seen_gem_max_toks.append(int(config.max_output_tokens))
-            if int(config.max_output_tokens) < 4096:
+            if int(config.max_output_tokens) <= 4448:
                 return py_types.SimpleNamespace(
-                    text="",
+                    text='{"reply": "trunc',
                     parsed=None,
                     candidates=[py_types.SimpleNamespace(finish_reason="FinishReason.MAX_TOKENS")],
                 )
@@ -1698,13 +1698,15 @@ def test_evolution_schema_cleanup_gemini_json_fallback_structured_failover_and_v
         g_boost.generate(
             "Propose",
             "Sys",
-            ModelSpec(provider="gemini_free", model_name="gemini-4-hydrogen"),
+            ModelSpec(provider="gemini_free", model_name="gemini-3-flash-preview"),
             max_output_tokens=2400,
             timeout_sec=25.0,
+            thinking_level="LOW",
+            response_schema=_SimpleOutput.model_json_schema(),
         )
     )
     assert '"boosted"' in out_gem_boost
-    assert seen_gem_max_toks == [2400, 4096]
+    assert seen_gem_max_toks == [4448, 8192]
 
     # 3. generate_structured fails over when first model returns invalid/incomplete JSON & evolution raises timeout>=35s
     seen_timeouts: list[float] = []

@@ -55,7 +55,8 @@ def is_complex_json_schema(schema: Mapping[str, Any]) -> bool:
 
 def _append_schema_instruction(contents: Any, response_schema: Mapping[str, Any]) -> Any:
     schema_note = (
-        "\n\nIMPORTANT: Reply ONLY with one valid JSON object matching this JSON Schema:\n"
+        "\n\nIMPORTANT: Reply ONLY with one compact single-line valid JSON object "
+        "(no indentation, no markdown fences) matching this JSON Schema:\n"
         + compact_json_schema(response_schema)
     )
     if isinstance(contents, list):
@@ -393,8 +394,14 @@ class GeminiAdapter:
                 thinking_level=getattr(types.ThinkingLevel, thinking_level)
             )
             min_toks = _THINKING_MIN_OUTPUT_TOKENS.get(thinking_level, 1024)
-            if int(cfg_kwargs["max_output_tokens"]) < min_toks:
+            cur_toks = int(cfg_kwargs["max_output_tokens"])
+            if cur_toks < min_toks:
                 cfg_kwargs["max_output_tokens"] = min_toks
+            elif cur_toks >= 1024:
+                headroom = {"MINIMAL": 512, "LOW": 2048, "MEDIUM": 4096, "HIGH": 4096}.get(
+                    thinking_level, 2048
+                )
+                cfg_kwargs["max_output_tokens"] = min(8192, cur_toks + headroom)
 
         supports_json_schema = hasattr(types, "GenerateContentConfig") and (
             "response_json_schema" in getattr(types.GenerateContentConfig, "model_fields", {})
@@ -486,19 +493,29 @@ class GeminiAdapter:
                 if hasattr(parsed, "model_dump_json"):
                     return str(parsed.model_dump_json())
                 return json.dumps(parsed, ensure_ascii=True)
-            finish_reason = None
-            cands = getattr(response, "candidates", None)
-            if isinstance(cands, (list, tuple)) and cands:
-                finish_reason = getattr(cands[0], "finish_reason", None)
+
+        finish_reason = None
+        cands = getattr(response, "candidates", None)
+        if isinstance(cands, (list, tuple)) and cands:
+            finish_reason = getattr(cands[0], "finish_reason", None)
+
+        is_max_tokens = finish_reason is not None and "MAX_TOKENS" in str(finish_reason).upper()
+        is_truncated_json = False
+        if text and response_schema is not None and is_max_tokens:
+            try:
+                json.loads(text)
+            except ValueError:
+                is_truncated_json = True
+
+        if not text or is_truncated_json:
             rem_timeout = timeout_sec - (time.monotonic() - t_start)
             if (
-                finish_reason is not None
-                and "MAX_TOKENS" in str(finish_reason).upper()
-                and int(cfg_kwargs["max_output_tokens"]) < 4096
+                is_max_tokens
+                and int(cfg_kwargs["max_output_tokens"]) < 8192
                 and rem_timeout >= 2.5
             ):
                 cfg_kwargs["max_output_tokens"] = min(
-                    4096, max(2048, int(cfg_kwargs["max_output_tokens"]) * 2)
+                    8192, max(2048, int(cfg_kwargs["max_output_tokens"]) * 2)
                 )
                 retry_http = _build_gemini_http_options(types, timeout_sec=rem_timeout)
                 if retry_http is not None:
@@ -531,10 +548,11 @@ class GeminiAdapter:
                 cands = getattr(response, "candidates", None)
                 if isinstance(cands, (list, tuple)) and cands:
                     finish_reason = getattr(cands[0], "finish_reason", None)
-            detail = f" (finish_reason={finish_reason})" if finish_reason is not None else ""
-            raise ProviderError(
-                f"Gemini model '{model_config.model_name}' returned empty text{detail}."
-            )
+            if not text:
+                detail = f" (finish_reason={finish_reason})" if finish_reason is not None else ""
+                raise ProviderError(
+                    f"Gemini model '{model_config.model_name}' returned empty text{detail}."
+                )
         return text
 
 
