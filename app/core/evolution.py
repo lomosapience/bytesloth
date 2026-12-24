@@ -923,9 +923,9 @@ class EvolutionEngine:
         if self.soul is None:
             return {"available": False, "core_memories": [], "recent_memory_notes": []}
         ident = self.soul.identity
-        mem_cap = min(max(1, int(memory_limit)), 24)
+        mem_cap = min(max(1, int(memory_limit)), 14)
         memories = [
-            {"category": m.category, "text": m.text[:180], "source": m.source}
+            {"category": m.category, "text": m.text[:150], "source": m.source}
             for m in self.soul.memories[:mem_cap]
         ]
         seen_notes: set[str] = set()
@@ -934,10 +934,20 @@ class EvolutionEngine:
             note = (entry.memory_note or "").strip()
             if note and note.lower() not in seen_notes:
                 seen_notes.add(note.lower())
-                recent_notes.append(f"[{entry.plugin_id}/{entry.emotion}] {note[:120]}")
-            if len(recent_notes) >= 12:
+                recent_notes.append(f"[{entry.plugin_id}/{entry.emotion}] {note[:100]}")
+            if len(recent_notes) >= 8:
                 break
-        timeline_ctx = self.soul.timeline.build_pyramid_context(detail="compact")
+        raw_tl = self.soul.timeline.build_pyramid_context(detail="compact")
+        timeline_ctx: dict[str, Any] = {}
+        if isinstance(raw_tl, dict):
+            tl_caps = {"hour": 2, "day": 2, "week": 1, "recalled_past": 2}
+            for tk, tval in raw_tl.items():
+                if isinstance(tval, list):
+                    sliced = tval[: tl_caps.get(tk, 2)]
+                    if sliced:
+                        timeline_ctx[tk] = sliced
+                elif tval:
+                    timeline_ctx[tk] = tval
         return {
             "available": True,
             "days_alive": ident.days_alive,
@@ -1095,7 +1105,7 @@ class EvolutionEngine:
         metrics = compute_daily_metrics(entries, day_key, installed_plugins=installed_plugins)
         sheet_png, snap_count = self.sampler.build_contact_sheet_png(day_key)
         recent_log = self.behavior_log.format_recent_for_llm(
-            limit=min(int(evo_budget.recent_log_limit), 15)
+            limit=min(int(evo_budget.recent_log_limit), 10)
         )
         soul_snapshot = self._build_soul_experience_snapshot(
             day_key=day_key, memory_limit=evo_budget.memory_limit
@@ -1104,9 +1114,7 @@ class EvolutionEngine:
         plugin_summary = [
             {
                 "id": p["id"],
-                "source": p.get("source", "builtin"),
                 "priority": p["priority"],
-                "enabled": p["enabled"],
                 "emotions": list(p.get("sprites", {}).keys()),
                 **(
                     {
@@ -1120,7 +1128,7 @@ class EvolutionEngine:
                             }
                             for ev in (p.get("settings") or {}).get("events", [])
                             if isinstance(ev, dict)
-                        ][:10]
+                        ][:4]
                     }
                     if any(
                         f.get("type") in {"date_events", "calendar_events"}
@@ -1131,10 +1139,11 @@ class EvolutionEngine:
                 ),
             }
             for p in installed_plugins
+            if p.get("enabled", True)
         ]
         past_proposals_brief = [
             {"title": p.title, "category": p.category, "tier": p.tier, "status": p.status}
-            for p in self._proposals[:8]
+            for p in self._proposals[:6]
         ]
         rejected_or_rolled_back = [
             {
@@ -1145,15 +1154,15 @@ class EvolutionEngine:
             }
             for p in self._proposals
             if p.status in {"dismissed", "rolled_back"}
-        ][:6]
+        ][:4]
         past_impacts = [
             {"title": p.title, "category": p.category, "tier": p.tier, **p.impact_report}
             for p in self._proposals
             if p.impact_report is not None
-        ][:5]
+        ][:3]
         active_wishes = self.list_wishes(status="active")
         wish_ids = [w.id for w in active_wishes]
-        plugin_signals = self._collect_plugin_signals(limit=10)
+        plugin_signals = self._collect_plugin_signals(limit=6)
         signals_block = (
             f"Interactive Plugin & User Feedback Signals (HIGH PRIORITY — honor owner requests):\n"
             f"{json.dumps(plugin_signals, ensure_ascii=True, separators=(',', ':'))}\n\n"
@@ -1205,6 +1214,12 @@ class EvolutionEngine:
         parsed: EvolutionProposalOutput | None = None
 
         if self.model_router is not None and self.model_router.has_enabled_providers():
+            logger.info(
+                "Evolution prompt prepared: %d chars (~%d est tokens, %d signals)",
+                len(prompt_text),
+                (len(prompt_text) + len(EVOLUTION_SYSTEM_PROMPT)) // 4,
+                len(plugin_signals),
+            )
             res = await self.model_router.generate_structured(
                 EvolutionProposalOutput,
                 system_instruction=EVOLUTION_SYSTEM_PROMPT,

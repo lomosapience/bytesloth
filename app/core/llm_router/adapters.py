@@ -40,8 +40,8 @@ def _strip_schema_keys(
 
 
 def compact_json_schema(schema: Mapping[str, Any]) -> str:
-    """Serialize a JSON schema compactly without redundant Pydantic `title` metadata."""
-    cleaned = _strip_schema_keys(dict(schema), strip_keys={"title"})
+    """Serialize a JSON schema compactly without redundant Pydantic `title` or `description` metadata."""
+    cleaned = _strip_schema_keys(dict(schema), strip_keys={"title", "description"})
     return json.dumps(cleaned, ensure_ascii=True, separators=(",", ":"))
 
 

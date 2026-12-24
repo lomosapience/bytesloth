@@ -1602,7 +1602,8 @@ def test_evolution_schema_cleanup_gemini_json_fallback_structured_failover_and_v
     compacted_obj = json.loads(compacted_str)
     assert "title" in compacted_obj["properties"]
     assert "default" in compacted_obj["$defs"]["AutoPatchCustomStat"]["properties"]
-    assert len(compacted_str) < len(json.dumps(raw_evo_schema))
+    assert "description" in compacted_obj["$defs"]["AutoPatchCustomStat"]["properties"]
+    assert len(compacted_str) < 3500
     assert is_complex_json_schema(BrainOutput.model_json_schema()) is False
     assert is_complex_json_schema(raw_evo_schema) is True
 
@@ -1837,3 +1838,110 @@ def test_evolution_schema_cleanup_gemini_json_fallback_structured_failover_and_v
     assert "\n" not in formatted_log
     parsed_log = json.loads(formatted_log)
     assert len(parsed_log[0]["reason"]) == 120
+
+
+def test_evolution_signal_compaction_and_total_prompt_budget_under_5200_tokens(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+    from app.core.brain import BehaviorLogStore
+    from app.core.evolution import (
+        EVOLUTION_SYSTEM_PROMPT,
+        EvolutionEngine,
+        EvolutionProposalOutput,
+    )
+    from app.core.llm_router import DEFAULT_POOL_BUDGETS, compact_json_schema
+    from app.core.service import _compact_evolution_signal
+    from app.core.soul import SoulEngine
+    from app.models import BehaviorSnapshot, BehaviorTransition, HistoryEntry
+
+    raw_sig = {
+        "id": "chat_123",
+        "timestamp": "2026-12-24T18:23:53+00:00",
+        "source": "telegram",
+        "user_message": "I am good, going to a pub with my wife",
+        "reply": "Solid plan. Save me a seat if they have decent black coffee.",
+        "feedback_signal": "User liked casual tone",
+        "memory_note": "Prefers informal Stockholm pub banter",
+        "state_before": {"huge": "x" * 1200},
+        "state_after": {"huge": "y" * 400},
+        "context_snapshot": {"huge": "z" * 400},
+    }
+    cleaned_sig = _compact_evolution_signal(raw_sig)
+    assert "state_before" not in cleaned_sig
+    assert "state_after" not in cleaned_sig
+    assert "context_snapshot" not in cleaned_sig
+    assert cleaned_sig["user_message"] == raw_sig["user_message"]
+    assert cleaned_sig["feedback_signal"] == raw_sig["feedback_signal"]
+    assert len(json.dumps(cleaned_sig, separators=(",", ":"))) < 400
+
+    soul = SoulEngine(tmp_path / "soul", tz_name="Europe/Stockholm")
+    for idx in range(24):
+        soul.add_memory(f"Memory #{idx}: loves black filter coffee in Stockholm winter #{idx}", category="custom")
+
+    blog = BehaviorLogStore(tmp_path / "behavior_log.jsonl")
+    for idx in range(15):
+        blog.record(
+            HistoryEntry(
+                timestamp=f"2026-12-24T12:{idx:02d}:00+00:00",
+                created_at=f"2026-12-24T12:{idx:02d}:00+00:00",
+                trigger="tick",
+                source="tick",
+                transition=BehaviorTransition(
+                    to_state=BehaviorSnapshot(
+                        plugin_id="core_hoodie",
+                        emotion="idle",
+                        caption=f"Caption {idx}",
+                    )
+                ),
+                plugin_id="core_hoodie",
+                emotion="idle",
+                caption=f"Caption {idx}",
+                reason="Routine check " + ("a" * 150),
+            )
+        )
+
+    captured: dict[str, str] = {}
+
+    async def fake_generate_structured(schema_cls: Any, **kwargs: Any) -> Any:
+        captured["system_instruction"] = str(kwargs.get("system_instruction", ""))
+        captured["user_prompt"] = str(kwargs.get("user_prompt", ""))
+        return None
+
+    fake_router = MagicMock()
+    fake_router.has_enabled_providers.return_value = True
+    fake_router.get_pool_budget.return_value = DEFAULT_POOL_BUDGETS["evolution"]
+    fake_router.generate_structured = AsyncMock(side_effect=fake_generate_structured)
+
+    settings = Settings(display_backend="mock", gemini_api_key="", data_dir=str(tmp_path / "data"))
+    evo_engine = EvolutionEngine(
+        settings=settings,
+        behavior_log=blog,
+        soul=soul,
+        model_router=fake_router,
+        signal_provider=lambda lim: [_compact_evolution_signal(raw_sig) for _ in range(lim)],
+    )
+    plugins = [
+        {
+            "id": f"plugin_{i}",
+            "enabled": True,
+            "priority": i,
+            "sprites": {f"em_{j}": f"desc {j}" for j in range(6)},
+        }
+        for i in range(10)
+    ]
+    asyncio.run(
+        evo_engine.generate_proposal(
+            installed_plugins=plugins,
+            now_local=datetime(2026, 12, 24, 18, 0, tzinfo=timezone.utc),
+        )
+    )
+
+    schema_str = compact_json_schema(EvolutionProposalOutput.model_json_schema())
+    total_chars = (
+        len(captured["system_instruction"])
+        + len(captured["user_prompt"])
+        + len(schema_str)
+    )
+    est_tokens = (total_chars + 3) // 4
+    assert est_tokens < 5200, f"Expected <5200 tokens for Groq 6K headroom, got {est_tokens}"
