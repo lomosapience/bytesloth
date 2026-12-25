@@ -27,6 +27,7 @@ from app.core.evolution import (
     EvolutionProposalOutput,
     SnapshotSampler,
     compute_daily_metrics,
+    sanitize_auto_patch_against_plugins,
 )
 from app.core.plugin_manager import PluginManager
 from app.core.service import ByteSlothService
@@ -458,3 +459,213 @@ def test_evolution_v3_web_ui_smoke(tmp_path: Path) -> None:
         assert "/rollback" in js
         assert "/api/evolution/wishes" in js
         assert "/api/evolution/rules/" in js
+
+
+def test_sanitize_auto_patch_drops_invalid_settings_and_downgrades_empty() -> None:
+    installed_plugins = [
+        {
+            "id": "lan_gossip",
+            "settings_schema": [
+                {"key": "snapshot_path", "type": "string"},
+                {"key": "enable_idle_banter", "type": "boolean"},
+                {"key": "hook_window_minutes", "type": "number"},
+            ],
+        }
+    ]
+    mixed_patch = AutoPatchSpec(
+        summary="Ghost Pub Protocol",
+        custom_stats=[
+            AutoPatchCustomStat(
+                key="ghost_crowd",
+                label="Ghost Crowd",
+                kind="pressure",
+                default=0,
+                decay_per_day=-10,
+                description="Crowdedness of LAN ghost MACs.",
+            )
+        ],
+        vital_mappings={"lan_gossip": {"device_detected": {"ghost_crowd": 5}}},
+        dialogue_rules=[
+            AutoPatchDialogueRule(
+                id="ghost_pub_logic",
+                plugin_id="lan_gossip",
+                directive="Treat ghost MACs as quiet bar regulars.",
+                offline_quips=["Six ghost MACs at the bar."],
+            )
+        ],
+        settings_tweaks=[
+            AutoPatchSettingTweak(
+                target="plugin_setting",
+                plugin_id="lan_gossip",
+                key="enable_idle_banter",
+                value=True,
+            ),
+            AutoPatchSettingTweak(
+                target="plugin_setting",
+                plugin_id="lan_gossip",
+                key="pub_mode_enabled",
+                value=True,
+            ),
+        ],
+    )
+    sanitized, dropped = sanitize_auto_patch_against_plugins(mixed_patch, installed_plugins)
+    assert sanitized is not None
+    assert sanitized.has_changes()
+    assert len(sanitized.custom_stats) == 1
+    assert len(sanitized.dialogue_rules) == 1
+    assert len(sanitized.settings_tweaks) == 1
+    assert sanitized.settings_tweaks[0].key == "enable_idle_banter"
+    assert dropped == ["Unknown setting 'pub_mode_enabled' on plugin 'lan_gossip'."]
+
+    only_bad_patch = AutoPatchSpec(
+        settings_tweaks=[
+            AutoPatchSettingTweak(
+                target="plugin_setting",
+                plugin_id="lan_gossip",
+                key="pub_mode_enabled",
+                value=True,
+            )
+        ]
+    )
+    empty_sanitized, bad_dropped = sanitize_auto_patch_against_plugins(only_bad_patch, installed_plugins)
+    assert empty_sanitized is not None
+    assert not empty_sanitized.has_changes()
+    assert bad_dropped == ["Unknown setting 'pub_mode_enabled' on plugin 'lan_gossip'."]
+
+
+def test_partial_apply_skips_hallucinated_setting_tweak_and_rolls_back(tmp_path: Path) -> None:
+    plugins_dir = _isolated_plugins(tmp_path)
+    data_dir = tmp_path / "data"
+    cfg = Settings(
+        display_backend="mock",
+        gemini_api_key="",
+        llm_base_url="",
+        llm_model="",
+        plugins_dir=str(plugins_dir),
+        data_dir=str(data_dir),
+        hub_registry_dir=str(tmp_path / "hub"),
+        evolution_enabled=False,
+    )
+    pm = PluginManager(cfg)
+    pm.update_plugin("swedish_fika", new_settings={"enable_winter_blues": False})
+    svc = ByteSlothService(cfg, plugin_manager=pm)
+
+    prop = svc.evolution.register_custom_proposal(
+        EvolutionProposalOutput(
+            tier="micro",
+            category="new_behavior",
+            target_scope="local",
+            title="The Ghost Pub Protocol",
+            observations=["Six ghost MACs on LAN", "High boredom score"],
+            expected_impact="Applies valid LAN bartender rules while skipping hallucinated settings.",
+            auto_patch=AutoPatchSpec(
+                summary="Initialize Ghost Pub logic.",
+                custom_stats=[
+                    AutoPatchCustomStat(
+                        key="ghost_crowd",
+                        label="Ghost Crowd",
+                        kind="pressure",
+                        default=0,
+                        decay_per_day=-10,
+                        description="LAN ghost MAC pressure.",
+                    )
+                ],
+                vital_mappings={
+                    "core_hoodie": {"chill": {"ghost_crowd": 5}},
+                },
+                dialogue_rules=[
+                    AutoPatchDialogueRule(
+                        id="ghost_pub_logic",
+                        plugin_id="core_hoodie",
+                        directive="Treat ghost MACs as quiet pub regulars.",
+                        offline_quips=["Six ghost MACs at the bar. No one is ordering."],
+                    )
+                ],
+                settings_tweaks=[
+                    AutoPatchSettingTweak(
+                        target="plugin_setting",
+                        plugin_id="celebrations",
+                        key="pub_mode_enabled",
+                        value=True,
+                    )
+                ],
+            ),
+            agy_prompt="Ghost Pub partial apply test.",
+        ),
+        now_local=datetime(2026, 12, 25, 10, 0, tzinfo=TZ),
+        used_llm=True,
+        model="gemini_free [gemini-3-flash-preview]",
+    )
+
+    app = create_app(cfg, service=svc, run_scheduler=False)
+    with TestClient(app) as client:
+        r_apply = client.post(f"/api/evolution/proposals/{prop.id}/apply-patch")
+        assert r_apply.status_code == 200
+        body = r_apply.json()
+        assert body["ok"] is True
+        assert body["skipped_tweaks"] == ["Unknown setting 'pub_mode_enabled' on plugin 'celebrations'."]
+        assert body["proposal"]["status"] == "applied"
+        assert body["proposal"]["patch_applied"] is True
+        assert "ghost_crowd" in svc.soul.identity.custom_stats
+        assert (data_dir / "local_plugins" / "vital_mappings.json").is_file()
+        assert any(r.id == "ghost_pub_logic" for r in svc.soul.list_evolved_rules())
+
+        r_rb = client.post(f"/api/evolution/proposals/{prop.id}/rollback")
+        assert r_rb.status_code == 200
+        assert r_rb.json()["proposal"]["status"] == "rolled_back"
+        assert "ghost_crowd" not in svc.soul.identity.custom_stats
+        assert not (data_dir / "local_plugins" / "vital_mappings.json").exists()
+        assert svc.soul.list_evolved_rules() == []
+
+
+def test_evolution_prompt_includes_only_tweakable_setting_keys(tmp_path: Path) -> None:
+    cfg = Settings(
+        display_backend="mock",
+        gemini_api_key="",
+        data_dir=str(tmp_path / "data"),
+        evolution_enabled=False,
+    )
+    history = BehaviorLogStore(tmp_path / "data" / "behavior_log.jsonl")
+    captured: dict[str, str] = {}
+
+    class _FakeRouter:
+        def has_enabled_providers(self) -> bool:
+            return True
+
+        def get_pool_budget(self, pool: str):
+            from app.core.llm_router.config import DEFAULT_POOL_BUDGETS
+
+            return DEFAULT_POOL_BUDGETS[pool]
+
+        async def generate_structured(self, schema_cls, *, user_prompt: str, **kwargs):
+            captured["user_prompt"] = user_prompt
+            return None
+
+    evo = EvolutionEngine(cfg, history, model_router=_FakeRouter())
+    plugins = [
+        {
+            "id": "lan_gossip",
+            "priority": 75,
+            "enabled": True,
+            "sprites": {"gossip_whisper": []},
+            "settings_schema": [
+                {"key": "snapshot_path", "type": "string"},
+                {"key": "api_key", "type": "string"},
+                {"key": "security_keywords", "type": "list"},
+                {"key": "enable_idle_banter", "type": "boolean"},
+                {"key": "hook_window_minutes", "type": "number"},
+            ],
+            "settings": {},
+        }
+    ]
+    asyncio.run(
+        evo.generate_proposal(
+            installed_plugins=plugins,
+            now_local=datetime(2026, 12, 25, 10, 0, tzinfo=TZ),
+        )
+    )
+    prompt = captured["user_prompt"]
+    assert "lan_gossip(p=75):gossip_whisper|keys=enable_idle_banter,hook_window_minutes" in prompt
+    assert "snapshot_path" not in prompt
+    assert "api_key" not in prompt
+    assert "security_keywords" not in prompt

@@ -11,7 +11,13 @@ from typing import Any, AsyncIterator, Literal
 
 from app.config import Settings
 from app.core.brain import BehaviorLogStore, BrainResult, SlothBrain, make_history_entry
-from app.core.evolution import AutoPatchSpec, EvolutionEngine, EvolutionProposalOutput, compute_daily_metrics
+from app.core.evolution import (
+    AutoPatchSettingTweak,
+    AutoPatchSpec,
+    EvolutionEngine,
+    EvolutionProposalOutput,
+    compute_daily_metrics,
+)
 from app.core.model_router import ModelRouter
 from app.core.persistence import RuntimeStateStore, atomic_write_json, atomic_write_text, format_sloth_age
 from app.core.plugin_base import PluginContext, PluginRuntime
@@ -144,6 +150,7 @@ class ByteSlothService:
         self._last_provider_name: str = ""
         self._last_used_llm: bool = False
         self._next_refresh_at: datetime | None = None
+        self._last_apply_skipped_tweaks: list[str] = []
 
         # Animation Ticker state (restored from ./data/runtime_state.json if previously saved)
         self._frame_index: int = 0
@@ -598,38 +605,63 @@ class ByteSlothService:
         )
         return updated.model_dump()
 
-    def _validate_auto_patch_targets(self, patch: AutoPatchSpec) -> set[str]:
-        """Validate every Tier-1 patch target before mutating any state or files."""
-        touched_plugins: set[str] = set()
+    def _partition_auto_patch_targets(
+        self, patch: AutoPatchSpec
+    ) -> tuple[list[AutoPatchSettingTweak], list[str], set[str]]:
+        """Separate valid Tier-1 patch targets from hallucinated/mismatched `settings_tweaks`."""
         for cs in patch.custom_stats:
             clean_key = self.soul._canonical_stat_key(cs.key)
             if not clean_key or clean_key in BUILTIN_STAT_KEYS:
                 raise ValueError(f"Custom stat key '{cs.key}' conflicts with a built-in stat.")
+
+        valid_tweaks: list[AutoPatchSettingTweak] = []
+        skipped_reasons: list[str] = []
+        touched_plugins: set[str] = set()
+
         for tweak in patch.settings_tweaks:
             if tweak.target == "spotlight_every_n_cycles":
                 if isinstance(tweak.value, bool) or not isinstance(tweak.value, (int, float)):
-                    raise ValueError("spotlight_every_n_cycles tweak requires an integer value.")
+                    skipped_reasons.append("spotlight_every_n_cycles tweak requires an integer value.")
+                    continue
                 iv = int(tweak.value)
                 if iv < 1 or iv > 20:
-                    raise ValueError("spotlight_every_n_cycles must be between 1 and 20.")
+                    skipped_reasons.append("spotlight_every_n_cycles must be between 1 and 20.")
+                    continue
+                valid_tweaks.append(tweak)
             elif tweak.target == "plugin_setting":
                 pid = tweak.plugin_id.strip()
-                lp = self.plugin_manager.get_plugin(pid)
+                try:
+                    lp = self.plugin_manager.get_plugin(pid)
+                except KeyError:
+                    skipped_reasons.append(f"Unknown plugin '{pid}'.")
+                    continue
                 field_map = {f.key: f for f in lp.manifest.settings}
                 field = field_map.get(tweak.key)
                 if field is None:
-                    raise ValueError(f"Unknown setting '{tweak.key}' on plugin '{pid}'.")
+                    skipped_reasons.append(f"Unknown setting '{tweak.key}' on plugin '{pid}'.")
+                    continue
                 if field.type not in {"number", "boolean"}:
-                    raise ValueError(
+                    skipped_reasons.append(
                         f"Setting '{pid}.{tweak.key}' (type={field.type}) is not eligible for Tier-1 auto_patch."
                     )
+                    continue
                 if field.type == "boolean" and not isinstance(tweak.value, bool):
-                    raise ValueError(f"Setting '{pid}.{tweak.key}' requires a boolean value.")
+                    skipped_reasons.append(f"Setting '{pid}.{tweak.key}' requires a boolean value.")
+                    continue
                 if field.type == "number" and (
                     isinstance(tweak.value, bool) or not isinstance(tweak.value, (int, float))
                 ):
-                    raise ValueError(f"Setting '{pid}.{tweak.key}' requires a numeric value.")
+                    skipped_reasons.append(f"Setting '{pid}.{tweak.key}' requires a numeric value.")
+                    continue
+                valid_tweaks.append(tweak)
                 touched_plugins.add(pid)
+        return valid_tweaks, skipped_reasons, touched_plugins
+
+    def _validate_auto_patch_targets(self, patch: AutoPatchSpec) -> set[str]:
+        """Validate every Tier-1 patch target strictly before mutating any state or files."""
+        _, skipped_reasons, touched_plugins = self._partition_auto_patch_targets(patch)
+        if skipped_reasons:
+            raise ValueError(skipped_reasons[0])
         return touched_plugins
 
     def apply_evolution_patch(self, proposal_id: str) -> dict[str, Any]:
@@ -641,7 +673,19 @@ class ByteSlothService:
             raise ValueError(f"Patch for proposal '{proposal_id}' is already applied.")
 
         patch = proposal.auto_patch
-        touched_plugins = self._validate_auto_patch_targets(patch)
+        valid_tweaks, skipped_reasons, touched_plugins = self._partition_auto_patch_targets(patch)
+        effective_patch = (
+            patch.model_copy(update={"settings_tweaks": valid_tweaks})
+            if skipped_reasons
+            else patch
+        )
+        if skipped_reasons and not effective_patch.has_changes():
+            raise ValueError(skipped_reasons[0])
+
+        self._last_apply_skipped_tweaks = list(skipped_reasons)
+        for reason in skipped_reasons:
+            logger.warning("Evolution apply (%s) skipped invalid setting tweak: %s", proposal_id, reason)
+        patch = effective_patch
 
         # Save complete pre-apply rollback snapshot cleanly before mutating
         vm_path = self.soul.local_mappings_path

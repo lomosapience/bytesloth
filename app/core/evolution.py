@@ -32,7 +32,7 @@ from app.core.brain import BehaviorLogStore
 from app.core.llm_router.config import DEFAULT_POOL_BUDGETS
 from app.core.model_router import ModelRouter
 from app.core.persistence import atomic_write_json, atomic_write_text
-from app.core.soul import EVOLVED_RULE_ID_RE, SoulEngine
+from app.core.soul import BUILTIN_STAT_KEYS, EVOLVED_RULE_ID_RE, STAT_ALIASES, SoulEngine
 from app.models import HistoryEntry, sanitize_caption
 
 logger = logging.getLogger(__name__)
@@ -47,7 +47,7 @@ Rules:
 3. Tune **Living Vitals** (`vitals_telemetry`, unmapped plugins, flat stats) via `vitals_evolution` or **Autonomous Soul** (`autonomous_soul_health`, offline fallback variety) via `autonomous_soul`.
 4. List 1-3 concrete lived triggers in `inspired_by`.
 5. Choose `tier` and `target_scope` cleanly:
-   - `tier="micro"` (`auto_patch` structured data, 1-click apply, ZERO code edits): custom stats (`default` 0..100, `decay_per_day` -20..+20), `vital_mappings` deltas (strictly `-15..+15`), conditional `dialogue_rules`, `offline_quips`, or `settings_tweaks`. Brief human summary in `agy_prompt`.
+   - `tier="micro"` (`auto_patch` structured data, 1-click apply, ZERO code edits): custom stats (`default` 0..100, `decay_per_day` -20..+20), `vital_mappings` deltas (strictly `-15..+15`), conditional `dialogue_rules`, `offline_quips`, or `settings_tweaks` (ONLY `spotlight_every_n_cycles` or exact existing boolean/number keys listed under `Installed Plugins`; NEVER invent new setting keys). Brief human summary in `agy_prompt`.
    - `tier="code"` (`auto_patch=null`): new plugins, 1-bit animated sprites, or Python logic.
    - `target_scope="local"`: personal home/owner/inside-joke evolutions -> `./data/local_plugins/<id>/`, `./data/local_sprites/<pack>/`, or `SoulEngine.register_custom_stat(...)` (NEVER edit git-tracked `./plugins/`, `app/`, or `./data/plugins/`).
    - `target_scope="registry"`: reusable upgrades via PR to `./plugins/<id>/` or `app/core/soul.py`/`brain.py` (reference `.agent/skills/slice-character-sprites/SKILL.md` and `.agent/skills/create-bytesloth-plugin/SKILL.md`).
@@ -153,6 +153,82 @@ class AutoPatchSpec(BaseModel):
             or self.offline_quips
             or self.settings_tweaks
         )
+
+
+def _canonical_custom_stat_key(key: str) -> str:
+    raw = str(key or "").strip().lower().replace(" ", "_")
+    return STAT_ALIASES.get(raw, raw)
+
+
+def sanitize_auto_patch_against_plugins(
+    patch: AutoPatchSpec | None,
+    installed_plugins: list[dict[str, Any]],
+) -> tuple[AutoPatchSpec | None, list[str]]:
+    """Drop invalid `custom_stats` or nonexistent/mismatched `settings_tweaks` against installed plugins."""
+    if patch is None:
+        return None, []
+
+    plugin_schemas: dict[str, dict[str, str]] = {}
+    for p in installed_plugins:
+        if not isinstance(p, dict):
+            continue
+        pid = str(p.get("id") or "").strip()
+        if not pid:
+            continue
+        plugin_schemas[pid] = {
+            str(f.get("key") or "").strip(): str(f.get("type") or "")
+            for f in (p.get("settings_schema") or [])
+            if isinstance(f, dict) and f.get("key")
+        }
+
+    dropped: list[str] = []
+    valid_stats: list[AutoPatchCustomStat] = []
+    for cs in patch.custom_stats:
+        clean_key = _canonical_custom_stat_key(cs.key)
+        if not clean_key or clean_key in BUILTIN_STAT_KEYS:
+            dropped.append(f"Custom stat key '{cs.key}' is empty or conflicts with a built-in stat.")
+            continue
+        valid_stats.append(cs)
+
+    valid_tweaks: list[AutoPatchSettingTweak] = []
+    for tweak in patch.settings_tweaks:
+        if tweak.target == "spotlight_every_n_cycles":
+            if isinstance(tweak.value, bool) or not isinstance(tweak.value, (int, float)):
+                dropped.append("spotlight_every_n_cycles tweak requires an integer value.")
+                continue
+            iv = int(tweak.value)
+            if iv < 1 or iv > 20:
+                dropped.append("spotlight_every_n_cycles must be between 1 and 20.")
+                continue
+            valid_tweaks.append(tweak)
+        elif tweak.target == "plugin_setting":
+            pid = tweak.plugin_id.strip()
+            schema = plugin_schemas.get(pid)
+            if schema is None:
+                dropped.append(f"Unknown plugin '{pid}'.")
+                continue
+            ftype = schema.get(tweak.key)
+            if ftype is None:
+                dropped.append(f"Unknown setting '{tweak.key}' on plugin '{pid}'.")
+                continue
+            if ftype not in {"number", "boolean"}:
+                dropped.append(
+                    f"Setting '{pid}.{tweak.key}' (type={ftype}) is not eligible for Tier-1 auto_patch."
+                )
+                continue
+            if ftype == "boolean" and not isinstance(tweak.value, bool):
+                dropped.append(f"Setting '{pid}.{tweak.key}' requires a boolean value.")
+                continue
+            if ftype == "number" and (
+                isinstance(tweak.value, bool) or not isinstance(tweak.value, (int, float))
+            ):
+                dropped.append(f"Setting '{pid}.{tweak.key}' requires a numeric value.")
+                continue
+            valid_tweaks.append(tweak)
+
+    if not dropped:
+        return patch, []
+    return patch.model_copy(update={"custom_stats": valid_stats, "settings_tweaks": valid_tweaks}), dropped
 
 
 class EvolutionWish(BaseModel):
@@ -1151,7 +1227,14 @@ class EvolutionEngine:
             if not p.get("enabled", True):
                 continue
             em_str = ",".join(p.get("sprites", {}).keys())
+            tweak_keys = [
+                str(f["key"])
+                for f in (p.get("settings_schema") or [])
+                if isinstance(f, dict) and f.get("type") in {"number", "boolean"} and f.get("key")
+            ]
             entry_str = f"{p['id']}(p={p['priority']}):{em_str}"
+            if tweak_keys:
+                entry_str += f"|keys={','.join(tweak_keys)}"
             has_sched = any(
                 f.get("type") in {"date_events", "calendar_events"}
                 for f in (p.get("settings_schema") or [])
@@ -1315,6 +1398,12 @@ class EvolutionEngine:
 
         tier = parsed.tier
         auto_patch = parsed.auto_patch if tier == "micro" else None
+        if tier == "micro" and auto_patch is not None:
+            auto_patch, dropped_items = sanitize_auto_patch_against_plugins(
+                auto_patch, installed_plugins
+            )
+            for note in dropped_items:
+                logger.warning("Evolution auto_patch sanitized (%s): %s", parsed.title, note)
         if tier == "micro" and (auto_patch is None or not auto_patch.has_changes()):
             tier = "code"
             auto_patch = None

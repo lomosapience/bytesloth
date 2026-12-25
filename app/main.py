@@ -540,7 +540,11 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"ok": True, "proposal": updated}
+        return {
+            "ok": True,
+            "proposal": updated,
+            "skipped_tweaks": list(getattr(app.state.service, "_last_apply_skipped_tweaks", [])),
+        }
 
     @app.post("/api/evolution/proposals/{proposal_id}/rollback")
     async def rollback_evolution_proposal_patch(proposal_id: str) -> dict[str, Any]:
