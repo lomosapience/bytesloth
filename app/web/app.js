@@ -3956,7 +3956,12 @@
         const id = btn.dataset.id;
         runAction(
           () => apiJson(`/api/evolution/proposals/${encodeURIComponent(id)}/apply-patch`, { method: "POST" }),
-          "Applied Tier-1 micro-evolution live!",
+          (res) => {
+            const n = Array.isArray(res?.skipped_tweaks) ? res.skipped_tweaks.length : 0;
+            return n > 0
+              ? `Applied Tier-1 patch (skipped ${n} invalid setting tweak${n === 1 ? "" : "s"})`
+              : "Applied Tier-1 micro-evolution live!";
+          },
           { button: btn, busyLabel: "Applying..." }
         );
       });
@@ -4585,9 +4590,10 @@
       async () => {
         setBusy(true);
         try {
-          await actionFn();
+          const result = await actionFn();
           await syncAll({ forceDomRefresh: true });
-          if (successMsg) showToast(successMsg);
+          const msg = typeof successMsg === "function" ? successMsg(result) : successMsg;
+          if (msg) showToast(msg);
         } catch (err) {
           showToast(`Error: ${err.message}`);
         } finally {
