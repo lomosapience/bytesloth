@@ -3746,6 +3746,9 @@
     }
 
     if (evolutionMetrics) {
+      const lastErrHtml = evo.last_error
+        ? `<span class="tag tag-warn" title="${escapeHtml(evo.last_error)}${evo.last_error_at_iso ? ` (${escapeHtml(evo.last_error_at_iso)})` : ""}"><strong>Last Failed Evolution:</strong> ${escapeHtml(String(evo.last_error).slice(0, 180))}</span>`
+        : "";
       evolutionMetrics.innerHTML = `
         <span><strong>Schedule:</strong> Daily at ${String(evo.scheduled_hour ?? 23).padStart(2, "0")}:00</span>
         <span><strong>Transitions:</strong> ${escapeHtml(m.total_transitions ?? 0)}</span>
@@ -3756,6 +3759,7 @@
         <span><strong>Snapshots:</strong> ${escapeHtml(evo.snapshots_today ?? 0)} / ${escapeHtml(evo.max_snapshots_per_day ?? 4)}</span>
         <span><strong>Top Loop:</strong> ${escapeHtml(topTransStr)}</span>
         <span><strong>Top Plugins:</strong> ${escapeHtml(topPlugins)}</span>
+        ${lastErrHtml}
       `;
     }
 
@@ -4739,7 +4743,14 @@
   if (btnGenerateProposal) {
     btnGenerateProposal.addEventListener("click", () => {
       runAction(
-        () => apiJson("/api/evolution/propose", { method: "POST" }),
+        async () => {
+          try {
+            return await apiJson("/api/evolution/propose", { method: "POST" });
+          } catch (err) {
+            await syncAll({ forceDomRefresh: true });
+            throw err;
+          }
+        },
         "Generated new daily evolution proposal!",
         { button: btnGenerateProposal, busyLabel: "Generating..." }
       );

@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 
 from app.config import Settings, get_settings
+from app.core.evolution import EvolutionUnavailableError
 from app.core.service import ByteSlothService
 from app.models import (
     AddMemoryRequest,
@@ -517,7 +518,10 @@ def create_app(
 
     @app.post("/api/evolution/propose")
     async def trigger_evolution_proposal() -> dict[str, Any]:
-        proposal = await app.state.service.generate_evolution_proposal()
+        try:
+            proposal = await app.state.service.generate_evolution_proposal()
+        except EvolutionUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         return {"proposal": proposal}
 
     @app.patch("/api/evolution/proposals/{proposal_id}")

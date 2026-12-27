@@ -326,8 +326,17 @@ class LLMRouter:
         return ring
 
     def _ordered_pool_candidates(self, pool_name: str) -> list[tuple[str, int]]:
-        """Return deduplicated `(model_id, next_cursor)` pairs in round-robin order for `pool_name`."""
+        """Return deduplicated `(model_id, next_cursor)` pairs ordered by pool strategy."""
         pool_spec = self.config.pools[pool_name]
+        strategy = self.config.effective_pool_strategy(pool_name)
+        if strategy == "priority":
+            ordered_prio: list[tuple[str, int]] = []
+            seen_prio: set[str] = set()
+            for mid in pool_spec.models:
+                if mid not in seen_prio:
+                    seen_prio.add(mid)
+                    ordered_prio.append((mid, 0))
+            return ordered_prio
         ring = self._build_weighted_ring(pool_spec)
         n = len(ring)
         if n == 0:
@@ -415,7 +424,7 @@ class LLMRouter:
         if total_timeout_sec is not None:
             eff_total_timeout = float(total_timeout_sec)
         elif pool == "evolution":
-            eff_total_timeout = 150.0
+            eff_total_timeout = 240.0
         elif timeout_sec is not None:
             eff_total_timeout = max(float(timeout_sec) * 2.0, 22.0)
         else:
@@ -481,7 +490,8 @@ class LLMRouter:
 
                 attempted_models.add(model_id)
                 # Advance round-robin cursor immediately so consecutive calls rotate evenly
-                self.state.set_pool_cursor(current_pool, next_cursor)
+                if self.config.effective_pool_strategy(current_pool) == "round_robin":
+                    self.state.set_pool_cursor(current_pool, next_cursor)
 
                 adapter = self._adapters[mspec.provider]
                 if timeout_sec is not None:
@@ -1091,6 +1101,7 @@ class LLMRouter:
             pools_status[pname] = {
                 "models": list(pspec.models),
                 "weights": dict(pspec.weights),
+                "strategy": self.config.effective_pool_strategy(pname),
                 "fallback_pool": pspec.fallback_pool,
                 "description": pspec.description,
                 "budget": self.get_pool_budget(pname).model_dump(),

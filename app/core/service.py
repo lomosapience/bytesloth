@@ -6,6 +6,7 @@ import asyncio
 import copy
 import json
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncIterator, Literal
 
@@ -16,6 +17,7 @@ from app.core.evolution import (
     AutoPatchSpec,
     EvolutionEngine,
     EvolutionProposalOutput,
+    EvolutionUnavailableError,
     compute_daily_metrics,
 )
 from app.core.model_router import ModelRouter
@@ -138,6 +140,9 @@ class ByteSlothService:
 
         self._brain_task: asyncio.Task[None] | None = None
         self._live_watcher_task: asyncio.Task[None] | None = None
+        self._last_evolution_error: str | None = None
+        self._last_evolution_error_at_iso: str | None = None
+        self._next_evolution_retry_mono: float = 0.0
         self._animation_task: asyncio.Task[None] | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._bg_maintenance_enabled: bool = True
@@ -518,6 +523,8 @@ class ByteSlothService:
         """Run daily at `scheduler.evolution_window` (or `EVOLUTION_HOUR`), or every N hours when configured."""
         if not self.settings.evolution_enabled:
             return
+        if time.monotonic() < self._next_evolution_retry_mono:
+            return
         now_local = datetime.now(self.plugin_manager._tz)
         day_key = now_local.date().isoformat()
         evo_interval_h = self.model_router.get_evolution_interval_hours()
@@ -552,7 +559,10 @@ class ByteSlothService:
         try:
             await self.generate_evolution_proposal(now_local=now_local)
         except Exception as exc:
-            logger.warning("Daily evolution proposal skipped: %s", exc)
+            self._next_evolution_retry_mono = time.monotonic() + 1800.0
+            logger.warning(
+                "Daily evolution proposal failed (no local fallback; retrying in 30m): %s", exc
+            )
 
     async def generate_evolution_proposal(self, now_local: datetime | None = None) -> dict[str, Any]:
         """Generate an experience-driven `agy` CLI change proposal from behavior logs + screenshots."""
@@ -562,10 +572,18 @@ class ByteSlothService:
             self.plugin_manager.serialize_plugin(lp, active_plugin_id=active_pid)
             for lp in self.plugin_manager.list_plugins()
         ]
-        proposal = await self.evolution.generate_proposal(
-            installed_plugins=plugins_info,
-            now_local=now_dt,
-        )
+        try:
+            proposal = await self.evolution.generate_proposal(
+                installed_plugins=plugins_info,
+                now_local=now_dt,
+            )
+        except EvolutionUnavailableError as exc:
+            self._last_evolution_error = str(exc)
+            self._last_evolution_error_at_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            raise
+        self._last_evolution_error = None
+        self._last_evolution_error_at_iso = None
+        self._next_evolution_retry_mono = 0.0
         self.runtime_store.state.last_evolution_date = now_dt.date().isoformat()
         self.runtime_store.state.last_evolution_at_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
         self.runtime_store.save()
@@ -873,6 +891,8 @@ class ByteSlothService:
             "scheduled_hour": self.settings.evolution_hour,
             "last_evolution_date": self.runtime_store.state.last_evolution_date,
             "last_evolution_at_iso": self.runtime_store.state.last_evolution_at_iso,
+            "last_error": self._last_evolution_error,
+            "last_error_at_iso": self._last_evolution_error_at_iso,
             "evolution_interval_hours": self.model_router.get_evolution_interval_hours(),
             "evolution_budget": self.model_router.get_pool_budget("evolution").model_dump(),
             "today_metrics": metrics,

@@ -245,6 +245,7 @@ class ModelRouter:
         self._active_provider_name: str = ""
         self._active_model: str = ""
         self._using_fallback: bool = True
+        self._last_pool_errors: dict[str, str] = {}
 
         self.pool_router: LLMRouter | None = pool_router or self._init_pool_router()
         self._load_or_seed()
@@ -557,6 +558,7 @@ class ModelRouter:
         pname = self._validate_router_slug(pool_name, "pool name")
         cfg = self._clone_pool_router_config()
         existing_budget = cfg.pools[pname].budget if pname in cfg.pools else None
+        existing_strategy = cfg.pools[pname].strategy if pname in cfg.pools else None
         dedup_models = list(dict.fromkeys(m.strip() for m in req.models if m and m.strip()))
         fb = req.fallback_pool.strip() if req.fallback_pool else None
         if fb == "":
@@ -565,6 +567,7 @@ class ModelRouter:
             models=dedup_models,
             weights=dict(req.weights),
             fallback_pool=fb,
+            strategy=existing_strategy,
             budget=existing_budget,
             description=req.description.strip(),
         )
@@ -1464,6 +1467,9 @@ class ModelRouter:
             logger.warning("Pool router exhausted for plain generate (pool='%s'): %s", pool, exc)
             return None
 
+    def get_last_pool_error(self, pool: str) -> str | None:
+        return self._last_pool_errors.get(pool)
+
     async def _try_pool_router_structured(
         self,
         schema_cls: type[TModel],
@@ -1500,6 +1506,8 @@ class ModelRouter:
                 image_bytes=image_bytes,
                 image_mime=image_mime,
             )
+            self._last_pool_errors.pop(eff_pool, None)
+            self._last_pool_errors.pop(pool, None)
             self._active_provider_id = f"pool:{resp.provider_id}"
             self._active_provider_name = f"{resp.provider_id} ({resp.resolved_pool})"
             self._active_model = resp.model_id
@@ -1513,6 +1521,8 @@ class ModelRouter:
                 latency_ms=resp.latency_ms,
             )
         except RouterExhaustedError as exc:
+            self._last_pool_errors[eff_pool] = str(exc)
+            self._last_pool_errors[pool] = str(exc)
             logger.warning("Config-driven LLMRouter exhausted for pool '%s': %s", eff_pool, exc)
             return None
 
@@ -1530,6 +1540,8 @@ class ModelRouter:
         pool: str | None = None,
     ) -> LLMCompletionResult | None:
         """Route across local/priority providers and the config-driven pool router with circuit-breaker failover."""
+        target_pool = pool or "pulse"
+        legacy_errors: list[str] = []
         ordered = sorted(
             (p for p in self._providers if p.enabled),
             key=lambda p: (p.priority, p.id),
@@ -1558,6 +1570,7 @@ class ModelRouter:
                     timeout_sec=eff_timeout,
                 )
                 latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+                self._last_pool_errors.pop(target_pool, None)
                 self._mark_success(provider, latency_ms)
                 return LLMCompletionResult(
                     parsed=parsed,
@@ -1569,6 +1582,7 @@ class ModelRouter:
                 )
             except Exception as exc:
                 err_msg = f"{type(exc).__name__}: {exc}"
+                legacy_errors.append(f"{provider.name} [{provider.model}]: {err_msg}")
                 logger.warning(
                     "Provider '%s' (%s, priority %d) failed; entering cooldown: %s",
                     provider.name,
@@ -1581,7 +1595,7 @@ class ModelRouter:
         # 2. Route through the config-driven pool router (round-robin, TPM guard, 429 RPD/RPM breaker, fallback_pool)
         pool_result = await self._try_pool_router_structured(
             schema_cls,
-            pool=pool or "pulse",
+            pool=target_pool,
             system_instruction=system_instruction,
             user_prompt=user_prompt,
             temperature=temperature,
@@ -1623,6 +1637,7 @@ class ModelRouter:
                     image_mime=image_mime,
                 )
                 latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+                self._last_pool_errors.pop(target_pool, None)
                 self._mark_success(provider, latency_ms)
                 return LLMCompletionResult(
                     parsed=parsed,
@@ -1634,6 +1649,7 @@ class ModelRouter:
                 )
             except Exception as exc:
                 err_msg = f"{type(exc).__name__}: {exc}"
+                legacy_errors.append(f"{provider.name} [{provider.model}]: {err_msg}")
                 logger.warning(
                     "Provider '%s' (%s, priority %d) failed; entering %ds cooldown: %s",
                     provider.name,
@@ -1644,5 +1660,8 @@ class ModelRouter:
                 )
                 self._mark_failure(provider, err_msg, cooldown=True)
 
-        self.mark_fallback_active()
+        if target_pool not in self._last_pool_errors and legacy_errors:
+            self._last_pool_errors[target_pool] = "; ".join(legacy_errors[-4:])
+        if pool != "evolution":
+            self.mark_fallback_active()
         return None

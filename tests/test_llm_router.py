@@ -178,6 +178,7 @@ def test_default_and_example_yaml_configs_and_validation() -> None:
 
 def test_round_robin_rotation_and_persistence(tmp_path: Path) -> None:
     cfg = load_router_config(PROJECT_ROOT / "config" / "llm_router.yaml")
+    cfg.pools["evolution"].strategy = "round_robin"
     adapter = _ScriptedAdapter("mock")
     clock = _MutableClock(datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc))
     state_path = tmp_path / "router_state.json"
@@ -220,6 +221,7 @@ def test_round_robin_rotation_and_persistence(tmp_path: Path) -> None:
 
 def test_rpm_429_cooldown_skips_without_retry_spam_and_recovers(tmp_path: Path) -> None:
     cfg = load_router_config(PROJECT_ROOT / "config" / "llm_router.yaml")
+    cfg.pools["evolution"].strategy = "round_robin"
     adapter = _ScriptedAdapter("mock")
     clock = _MutableClock(datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc))
     router = LLMRouter(
@@ -1929,9 +1931,26 @@ def test_evolution_signal_compaction_and_total_prompt_budget_under_5200_tokens(
     captured: dict[str, str] = {}
 
     async def fake_generate_structured(schema_cls: Any, **kwargs: Any) -> Any:
+        from app.core.model_router import LLMCompletionResult
+
         captured["system_instruction"] = str(kwargs.get("system_instruction", ""))
         captured["user_prompt"] = str(kwargs.get("user_prompt", ""))
-        return None
+        return LLMCompletionResult(
+            parsed=EvolutionProposalOutput(
+                tier="code",
+                category="new_behavior",
+                target_scope="local",
+                title="Budget Check",
+                observations=["Prompt stays within Groq 6K budget."],
+                expected_impact="Prevents pre-flight skip.",
+                agy_prompt="No changes needed.",
+            ),
+            provider_id="pool:mock",
+            provider_name="mock (evolution)",
+            provider_type="openai_compatible",
+            model="mock-evo",
+            latency_ms=10,
+        )
 
     fake_router = MagicMock()
     fake_router.has_enabled_providers.return_value = True
@@ -1970,3 +1989,72 @@ def test_evolution_signal_compaction_and_total_prompt_budget_under_5200_tokens(
     )
     est_tokens = (total_chars + 3) // 4
     assert est_tokens < 4200, f"Expected <4200 tokens for Groq 6K live headroom, got {est_tokens}"
+
+
+def test_evolution_pool_defaults_to_priority_order_and_240s_deadline(tmp_path: Path) -> None:
+    cfg = LLMRouterConfig(
+        providers={"p": ProviderSpec(type="openai_compatible", base_url="https://x.test/v1")},
+        models={
+            "m_top": ModelSpec(provider="p", model_name="top-model", default_cooldown_sec=30.0),
+            "m_second": ModelSpec(provider="p", model_name="second-model", default_cooldown_sec=30.0),
+            "m_third": ModelSpec(provider="p", model_name="third-model", default_cooldown_sec=30.0),
+        },
+        pools={
+            # strategy intentionally omitted (simulating an existing Pi YAML override)
+            "evolution": PoolSpec(models=["m_top", "m_second", "m_third"]),
+            "smart": PoolSpec(models=["m_top", "m_second"]),
+            "pulse": PoolSpec(models=["m_top", "m_second"]),
+        },
+    )
+    assert cfg.effective_pool_strategy("evolution") == "priority"
+    assert cfg.effective_pool_strategy("smart") == "round_robin"
+    assert cfg.effective_pool_strategy("pulse") == "round_robin"
+
+    adapter = _ScriptedAdapter("mock")
+    clock = _MutableClock(datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc))
+    router = LLMRouter(
+        cfg,
+        state_path=tmp_path / "evo_prio_state.json",
+        adapters={"p": adapter},
+        clock=clock,
+    )
+    assert router.get_status_payload()["pools"]["evolution"]["strategy"] == "priority"
+
+    # Repeated successes on `evolution` ALWAYS pick index 0 without advancing cursor
+    r1 = asyncio.run(router.generate("run 1", pool="evolution"))
+    r2 = asyncio.run(router.generate("run 2", pool="evolution"))
+    r3 = asyncio.run(router.generate("run 3", pool="evolution"))
+    assert [r1.model_id, r2.model_id, r3.model_id] == ["m_top", "m_top", "m_top"]
+    assert router.state.get_pool_cursor("evolution") == 0
+
+    # When index 0 fails temporarily, it fails over to index 1, then returns to index 0 after cooldown
+    adapter.queue_error("top-model", RuntimeError("503 UNAVAILABLE"))
+    r4 = asyncio.run(router.generate("run 4", pool="evolution"))
+    assert r4.model_id == "m_second"
+    clock.advance(seconds=31)
+    r5 = asyncio.run(router.generate("run 5", pool="evolution"))
+    assert r5.model_id == "m_top"
+
+    # Verify default evolution wall-clock deadline is 240s (captured via remaining timeout headroom)
+    seen_deadlines: list[float] = []
+
+    class _RecordingTimeoutAdapter:
+        async def generate(self, prompt, system_prompt, model_config, **kwargs):
+            seen_deadlines.append(float(kwargs.get("timeout_sec", 0.0)))
+            return "ok"
+
+    evo_cfg = LLMRouterConfig(
+        providers={"p": ProviderSpec(type="openai_compatible", base_url="https://x.test/v1", timeout_sec=15.0)},
+        models={"m_top": ModelSpec(provider="p", model_name="top-model")},
+        pools={"evolution": PoolSpec(models=["m_top"])},
+    )
+    evo_router = LLMRouter(evo_cfg, adapters={"p": _RecordingTimeoutAdapter()}, clock=clock)
+    asyncio.run(evo_router.generate("check timeout", pool="evolution"))
+    assert seen_deadlines and 45.0 <= seen_deadlines[0] <= 60.0
+
+    # Confirm the 240s wall-clock deadline is actually higher than 150s by checking source via monkeypatch
+    import inspect
+    from app.core.llm_router import router as router_mod
+
+    src = inspect.getsource(router_mod.LLMRouter._generate_impl)
+    assert "eff_total_timeout = 240.0" in src

@@ -10,8 +10,11 @@ from zoneinfo import ZoneInfo
 
 from fastapi.testclient import TestClient
 from PIL import Image
+import pytest
 
 from app.config import Settings
+from app.core.evolution import EvolutionProposalOutput, EvolutionUnavailableError
+from app.core.model_router import LLMCompletionResult
 from app.core.persistence import RuntimeStateStore, format_sloth_age
 from app.core.plugin_manager import PluginManager
 from app.core.service import ByteSlothService
@@ -85,10 +88,38 @@ def test_snapshot_contact_sheet_and_evolution_endpoints(tmp_path: Path) -> None:
         sheet_img = Image.open(io.BytesIO(r_sheet.content))
         assert sheet_img.size == (512, 256)
 
-        # Generate an evolution proposal (offline fallback in unit test)
+        # No LLM configured -> 503 with NO local fallback proposal written
+        r_fail = client.post("/api/evolution/propose")
+        assert r_fail.status_code == 503
+        assert not (data_dir / "proposals" / "proposals.jsonl").exists()
+
+        # With an LLM completion -> persists proposal markdown + JSONL and allows status updates
+        async def _fake_generate(schema_cls, **kwargs):
+            return LLMCompletionResult(
+                parsed=EvolutionProposalOutput(
+                    tier="code",
+                    category="new_behavior",
+                    target_scope="registry",
+                    title="Break repetitive fika streak",
+                    inspired_by=["Repeated fika state"],
+                    observations=["Observed 2 distinct moods today."],
+                    expected_impact="Adds fresh follow-up variability.",
+                    agy_prompt="Add a contrasting post-fika mood rule and verify with pytest.",
+                ),
+                provider_id="pool:mock",
+                provider_name="mock (evolution)",
+                provider_type="openai_compatible",
+                model="mock-evo",
+                latency_ms=42,
+            )
+
+        app.state.service.model_router.has_enabled_providers = lambda: True
+        app.state.service.model_router.generate_structured = _fake_generate
+
         r_prop = client.post("/api/evolution/propose")
         assert r_prop.status_code == 200
         prop = r_prop.json()["proposal"]
+        assert prop["used_llm"] is True
         assert prop["agy_prompt"]
         assert (data_dir / "proposals" / f"{prop['id']}.md").exists()
         assert (data_dir / "proposals" / "proposals.jsonl").exists()
@@ -214,8 +245,52 @@ def test_experience_driven_evolution_metrics_streaks_transitions_and_soul(tmp_pa
     assert "core_hoodie/coding" in metrics["unused_sprites"]
     assert "swedish_fika/candle_hygge" in metrics["unused_sprites"]
 
-    # Offline fallback proposal incorporates soul memory + dominance + streak in inspired_by
-    evo = EvolutionEngine(settings, log, soul=soul)
+    # No local fallback: without an LLM provider, Evolution raises EvolutionUnavailableError
+    from app.core.evolution import EvolutionUnavailableError
+
+    evo_offline = EvolutionEngine(settings, log, soul=soul)
+    with pytest.raises(EvolutionUnavailableError):
+        asyncio.run(
+            evo_offline.generate_proposal(
+                installed_plugins=plugins_info,
+                now_local=datetime(2026, 12, 16, 23, 0, tzinfo=TZ),
+            )
+        )
+    assert not (settings.data_path / "proposals" / "proposals.jsonl").exists()
+
+    # With an LLM router, soul memory + dominance + streak telemetry are fed into the prompt
+    captured: dict[str, str] = {}
+
+    class _FakeRouter:
+        def has_enabled_providers(self) -> bool:
+            return True
+
+        def get_pool_budget(self, pool: str):
+            from app.core.llm_router.config import DEFAULT_POOL_BUDGETS
+
+            return DEFAULT_POOL_BUDGETS[pool]
+
+        async def generate_structured(self, schema_cls, *, user_prompt: str, **kwargs):
+            captured["user_prompt"] = user_prompt
+            return LLMCompletionResult(
+                parsed=EvolutionProposalOutput(
+                    tier="code",
+                    category="new_behavior",
+                    target_scope="registry",
+                    title="Barca Victory Cooldown Shuffle",
+                    inspired_by=["Barca 3-0 victory memory", "swedish_fika/low_battery 3x streak"],
+                    observations=["swedish_fika took 100% share.", "low_battery repeated 3x."],
+                    expected_impact="Introduces celebratory contrast after repeated low-battery frames.",
+                    agy_prompt="Add post-streak shuffle behavior.",
+                ),
+                provider_id="pool:mock",
+                provider_name="mock (evolution)",
+                provider_type="openai_compatible",
+                model="mock-evo",
+                latency_ms=35,
+            )
+
+    evo = EvolutionEngine(settings, log, model_router=_FakeRouter(), soul=soul)
     prop = asyncio.run(
         evo.generate_proposal(
             installed_plugins=plugins_info,
@@ -224,8 +299,9 @@ def test_experience_driven_evolution_metrics_streaks_transitions_and_soul(tmp_pa
     )
     assert prop.category == "new_behavior"
     assert prop.target_scope == "registry"
-    assert len(prop.inspired_by) >= 2
-    assert any("Barca" in s for s in prop.inspired_by)
+    assert prop.used_llm is True
+    assert "Barca 3-0 victory" in captured["user_prompt"]
+    assert '"longest_same_emotion_streak":3' in captured["user_prompt"]
     assert (settings.data_path / "proposals" / f"{prop.id}.md").exists()
 
 
