@@ -32,6 +32,6 @@ Before slicing raw sprite sheets or creating/editing ByteSloth plugins, ALWAYS r
 - Runtime RAM target: `<150 MB` on Raspberry Pi Zero 2 W (512 MB RAM).
 
 ## Saved Progress & Guides
-- [`docs/ROADMAP_AND_PROGRESS.md`](docs/ROADMAP_AND_PROGRESS.md): Full snapshot of `v2.1` completed features, all 10 built-in + 16 remote registry plugins, and planned next iterations (Security Hardening, agent-agnostic Evolution Sync, Prebuilt ARM64 CI, `lan_radar` presence, Pi RAM Optimization).
+- [`docs/ROADMAP_AND_PROGRESS.md`](docs/ROADMAP_AND_PROGRESS.md): Full snapshot of `v2.2` completed features through PR #46 (`102` core tests, Evolution v3 + Tier-1 apply/rollback, Memory Pyramid, provider-agnostic LLM router, `22` active Pi plugins) and planned next iterations (Image-Only ARM64 Supervisor, Security Hardening, agent-agnostic Evolution Sync, `lan_radar` presence, Pi RAM Optimization).
 - [`docs/PI_DEPLOYMENT_GUIDE.md`](docs/PI_DEPLOYMENT_GUIDE.md): Step-by-step Raspberry Pi Zero 2 W (64-bit OS Lite) + Waveshare 2.13" V4 + on-Pi Git & SSH Docker push setup guide.
 
