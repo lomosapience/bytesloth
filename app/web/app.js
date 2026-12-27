@@ -2270,9 +2270,10 @@
             </form>`;
         }
 
+        const relTier = getReliabilityTier(m);
         const testBtnLabel = m.verified_ok === false ? "Re-test" : "Test";
         return `
-          <article class="plugin-card ${m.enabled === false || m.verified_ok === false ? "disabled-plugin" : ""}">
+          <article class="plugin-card card-rel-${escapeHtml(relTier)} ${m.enabled === false || m.verified_ok === false ? "disabled-plugin" : ""}">
             <div class="plugin-card-top">
               <div>
                 <div class="plugin-title-row">
@@ -2724,20 +2725,27 @@
     return parts.join(" | ");
   }
 
+  function getReliabilityTier(m) {
+    const tier = m?.reliability?.tier;
+    if (tier === "high" || tier === "medium" || tier === "low") return tier;
+    return "untested";
+  }
+
   function formatReliabilityBadge(m, { compact = false } = {}) {
     const rel = m?.reliability || {};
     const attempts = Number(rel.attempts ?? 0);
     const tip = escapeHtml(formatReliabilityTooltip(m));
+    const tier = getReliabilityTier(m);
+    const dotHtml = `<span class="rel-dot rel-dot-${escapeHtml(tier)}" aria-hidden="true"></span>`;
     if (!attempts) {
-      return compact ? "" : `<span class="rel-pill rel-untested" title="${tip}">no runs</span>`;
+      return compact ? "" : `<span class="rel-pill rel-untested" title="${tip}">${dotHtml}no runs</span>`;
     }
     const rate = rel.recent_success_rate_pct ?? rel.success_rate_pct ?? 0;
-    const tier = rel.tier || "untested";
     if (compact) {
-      return `<span class="rel-pill rel-${escapeHtml(tier)}" title="${tip}">${Math.round(rate)}%</span>`;
+      return `<span class="rel-pill rel-${escapeHtml(tier)}" title="${tip}">${dotHtml}${Math.round(rate)}%</span>`;
     }
     const lat = formatLatencyShort(rel.avg_latency_ms);
-    return `<span class="rel-pill rel-${escapeHtml(tier)}" title="${tip}">${Math.round(rate)}% ok (${escapeHtml(rel.successes ?? 0)}/${escapeHtml(attempts)}${lat ? ` &middot; ${escapeHtml(lat)}` : ""})</span>`;
+    return `<span class="rel-pill rel-${escapeHtml(tier)}" title="${tip}">${dotHtml}${Math.round(rate)}% ok (${escapeHtml(rel.successes ?? 0)}/${escapeHtml(attempts)}${lat ? ` &middot; ${escapeHtml(lat)}` : ""})</span>`;
   }
 
   function renderPoolModelsSelector() {
@@ -2759,9 +2767,10 @@
         const selIdx = poolDraftModels.indexOf(mid);
         const gripHtml = checked ? '<span class="drag-grip" aria-hidden="true">&#8942;&#8942;</span>' : "";
         const rankHtml = checked ? `<span class="pool-rank-num">#${selIdx + 1}</span>` : "";
+        const relTier = getReliabilityTier(m);
         const relHtml = formatReliabilityBadge(m);
         return `
-          <div class="pool-model-pick-row" ${checked ? `draggable="true" data-mid="${escapeHtml(mid)}"` : ""}>
+          <div class="pool-model-pick-row row-rel-${escapeHtml(relTier)}" ${checked ? `draggable="true" data-mid="${escapeHtml(mid)}"` : ""}>
             <label class="toggle-label">
               ${gripHtml}
               <input type="checkbox" class="rp-model-toggle" value="${escapeHtml(mid)}" ${checked ? "checked" : ""} />
@@ -2955,14 +2964,14 @@
               }
               visibleRank += 1;
               const st = m.enabled === false ? "disabled" : m.credentials_ready === false ? "no-key" : m.status || "ready";
-              const statusCls =
-                st === "ready"
-                  ? "status-online"
+              const rel = m.reliability || {};
+              const relTier = getReliabilityTier(m);
+              const chipCls =
+                st === "disabled" || st === "no-key" || st === "exhausted"
+                  ? "chip-disabled"
                   : st === "cooldown"
-                    ? "status-cooldown"
-                    : st === "exhausted" || st === "no-key" || st === "disabled"
-                      ? "status-disabled"
-                      : "";
+                    ? `chip-rel-${relTier} chip-cooldown`
+                    : `chip-rel-${relTier}`;
               const lim = m.limits || {};
               const tpmTag = lim.tpm && lim.tpm <= 32000 ? ` &middot; ${Math.round(lim.tpm / 1000)}K TPM` : "";
               const rpdStr =
@@ -2987,8 +2996,12 @@
               if (st === "exhausted" && m.exhausted_until_utc) {
                 tipParts.push(`Resets: ${m.exhausted_until_utc}`);
               }
-              const relCompact = formatReliabilityBadge(m, { compact: true });
-              return `<button type="button" draggable="true" class="tag router-pool-chip-btn ${statusCls}" data-pool="${escapeHtml(name)}" data-provider="${escapeHtml(m.provider || "")}" data-model="${escapeHtml(mid)}" title="${escapeHtml(tipParts.join(" | "))}"><span class="drag-grip" aria-hidden="true">&#8942;&#8942;</span><span class="pool-rank-num">#${visibleRank}</span>${escapeHtml(mid)} &middot; ${escapeHtml(rpdStr)}${tpmTag} ${relCompact}[${escapeHtml(note)}]</button>`;
+              const relInline =
+                Number(rel.attempts ?? 0) > 0
+                  ? ` &middot; ${Math.round(rel.recent_success_rate_pct ?? rel.success_rate_pct ?? 0)}% (${escapeHtml(rel.successes ?? 0)}/${escapeHtml(rel.attempts)})`
+                  : " &middot; new";
+              const stateBadge = st !== "ready" ? ` [${escapeHtml(note)}]` : "";
+              return `<button type="button" draggable="true" class="tag router-pool-chip-btn ${escapeHtml(chipCls)}" data-pool="${escapeHtml(name)}" data-provider="${escapeHtml(m.provider || "")}" data-model="${escapeHtml(mid)}" title="${escapeHtml(tipParts.join(" | "))}"><span class="drag-grip" aria-hidden="true">&#8942;&#8942;</span><span class="pool-rank-num">#${visibleRank}</span><span class="rel-dot rel-dot-${escapeHtml(relTier)}" aria-hidden="true"></span>${escapeHtml(mid)} &middot; ${escapeHtml(rpdStr)}${tpmTag}${relInline}${stateBadge}</button>`;
             })
             .filter(Boolean)
             .join("") +

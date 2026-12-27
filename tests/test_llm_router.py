@@ -2233,8 +2233,15 @@ def test_pool_strategy_customization_and_reorder_api(tmp_path: Path) -> None:
         # UI smoke check
         html = client.get("/").text
         js = client.get("/static/app.js").text
+        css = client.get("/static/style.css").text
         assert 'id="rp-strategy"' in html
         assert 'id="btn-reset-llm-stats"' in html
+        assert 'id="llm-reliability-legend"' in html
         assert "/reorder" in js
         assert "/api/llm-router/stats/reset" in js
         assert 'draggable="true"' in js
+        assert "chip-rel-" in js
+        assert "rel-dot-" in js
+        assert ".chip-rel-high" in css
+        assert ".chip-rel-medium" in css
+        assert ".chip-rel-low" in css

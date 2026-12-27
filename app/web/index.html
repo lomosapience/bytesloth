@@ -161,6 +161,13 @@
           Note: Legacy overrides in <code>./data/models_chain.json</code> are active and run before Pool Router tiers. Manage unified configs below or remove legacy entries via <code>/api/models</code>.
         </div>
         <div class="context-strip" id="llm-router-meta">Loading LLM router pools...</div>
+        <div class="reliability-legend" id="llm-reliability-legend">
+          <span class="reliability-legend-item"><span class="rel-dot rel-dot-high"></span>Best (&ge;85%)</span>
+          <span class="reliability-legend-item"><span class="rel-dot rel-dot-medium"></span>So-so (60&ndash;84%)</span>
+          <span class="reliability-legend-item"><span class="rel-dot rel-dot-low"></span>Oof (&lt;60%)</span>
+          <span class="reliability-legend-item"><span class="rel-dot rel-dot-untested"></span>Untested</span>
+          <span class="muted">&middot; Drag chips to reorder priority</span>
+        </div>
 
         <div id="llm-router-yaml-box" class="yaml-editor-box" style="display:none;">
           <div class="plugin-card-top" style="margin-bottom:8px;">
