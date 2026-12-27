@@ -2742,10 +2742,11 @@
     return parts.join(" | ");
   }
 
+  const RELIABILITY_TIERS = new Set(["excellent", "good", "fair", "poor", "bad", "critical"]);
+
   function getReliabilityTier(m) {
     const tier = m?.reliability?.tier;
-    if (tier === "high" || tier === "medium" || tier === "low") return tier;
-    return "untested";
+    return RELIABILITY_TIERS.has(tier) ? tier : "untested";
   }
 
   function formatReliabilityBadge(m, { compact = false } = {}) {
