@@ -1241,10 +1241,11 @@ textarea:focus {
 }
 
 .router-model-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 8px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+  width: 100%;
 }
 
 .memory-add-row {
@@ -2028,14 +2029,71 @@ textarea:focus {
 }
 
 .router-pool-chip-btn {
-  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  min-height: 58px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  text-align: left;
+  cursor: grab;
   font: inherit;
-  transition: border-color 0.15s ease, filter 0.15s ease;
+  font-size: 0.78rem;
+  line-height: 1.25;
+  transition: border-color 0.15s ease, filter 0.15s ease, transform 0.08s ease;
 }
 
 .router-pool-chip-btn:hover {
   border-color: #58a6ff;
   filter: brightness(1.1);
+}
+
+.pool-chip-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+  font-weight: 600;
+}
+
+.pool-chip-head .drag-grip,
+.pool-chip-head .pool-rank-num,
+.pool-chip-head .rel-dot {
+  margin-right: 0;
+}
+
+.pool-chip-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pool-chip-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  font-size: 0.73rem;
+  opacity: 0.88;
+}
+
+.pool-chip-score {
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.router-pool-failed-btn {
+  justify-content: center;
+  align-items: center;
+  font-weight: 600;
+  cursor: pointer;
 }
 
 /* Collapsible Memory Pyramid Tree */
