@@ -188,6 +188,7 @@
   let poolRouterCache = null;
   let poolDraftModels = [];
   let isDraggingPoolModel = false;
+  let openPoolChipMenuKey = null;
   let lastHubSignature = "";
   let lastModelsSignature = "";
   let lastEvolutionSignature = "";
@@ -667,7 +668,7 @@
 
     if (state.models_chain) {
       const modelsSig = JSON.stringify(state.models_chain);
-      if (!isDraggingPoolModel && (forceDomRefresh || modelsSig !== lastModelsSignature)) {
+      if (!isDraggingPoolModel && !openPoolChipMenuKey && (forceDomRefresh || modelsSig !== lastModelsSignature)) {
         lastModelsSignature = modelsSig;
         renderModelsChain(state.models_chain);
       }
@@ -1673,6 +1674,7 @@
   let confirmDeleteModelId = null;
   const providerPingResults = {};
   const providerDiscoveredModels = {};
+  const providerDiscoveredMeta = {};
   const showFailedModelsByProvider = new Set();
   let showFailedDiscovered = false;
   let lastVisibleDiscoveredNames = [];
@@ -2067,12 +2069,23 @@
         }
         const probeBtnLabel = probe || existing?.verified_ok != null ? "Re-test" : "Test";
         const probeBtn = `<button type="button" class="btn btn-secondary btn-sm btn-probe-single-discovered" data-name="${escapeHtml(name)}">${probeBtnLabel}</button>`;
+        const discMeta = providerDiscoveredMeta[providerId]?.[name];
+        const discScore = existing?.intelligence ?? discMeta?.score;
+        const discLabel = existing?.intelligence_label ?? discMeta?.label ?? "";
+        const discSource = existing?.intelligence_source ?? "auto";
+        const brainHtml =
+          discScore != null
+            ? renderBrainMeter(discScore, { label: discLabel, source: discSource, compact: true })
+            : "";
         const addBtnHtml = existing
           ? '<span class="tag status-online">Added</span>'
           : `<button type="button" class="btn btn-secondary btn-sm btn-pick-discovered-model" data-name="${escapeHtml(name)}">+ Add</button>`;
         return `
           <div class="discovered-model-row">
-            <code>${escapeHtml(name)}</code>
+            <span style="display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;">
+              <code>${escapeHtml(name)}</code>
+              ${brainHtml}
+            </span>
             <div class="btn-row">${statusTag}${probeBtn}${addBtnHtml}</div>
           </div>`;
       })
@@ -2256,6 +2269,18 @@
                   <label>429 Cooldown (seconds)</label>
                   <input type="number" class="im-cooldown" min="1" max="3600" step="1" value="${escapeHtml(m.default_cooldown_sec ?? 60)}" required />
                 </div>
+                <div class="form-row">
+                  <label>Smartness <span class="muted">(brains, 0.5&ndash;5.0)</span></label>
+                  <select class="im-intelligence">
+                    <option value="" ${m.intelligence_override == null ? "selected" : ""}>Auto (${escapeHtml((m.intelligence ?? 3.0).toFixed ? Number(m.intelligence ?? 3.0).toFixed(1) : m.intelligence)} &middot; ${escapeHtml(m.intelligence_label || "est.")})</option>
+                    ${[0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0]
+                      .map((v) => {
+                        const sel = m.intelligence_override != null && Math.abs(Number(m.intelligence_override) - v) < 0.01 ? "selected" : "";
+                        return `<option value="${v.toFixed(1)}" ${sel}>${v.toFixed(1)} brains</option>`;
+                      })
+                      .join("")}
+                  </select>
+                </div>
                 <div class="form-row" style="justify-content:flex-end;">
                   <label class="toggle-label" style="margin-top:6px;">
                     <input type="checkbox" class="im-vision" ${m.supports_vision !== false ? "checked" : ""} />
@@ -2286,6 +2311,7 @@
                   <span class="tag tag-frame">${escapeHtml(m.model_name || mid)}</span>
                   <span class="tag ${statusCls}">${escapeHtml(statusLabel)}</span>
                   ${verifyTag}
+                  ${renderBrainMeter(m.intelligence ?? 3.0, { label: m.intelligence_label, source: m.intelligence_source })}
                   ${relBadgeHtml}
                   ${m.supports_vision !== false ? '<span class="tag">vision</span>' : ""}
                 </div>
@@ -2375,6 +2401,7 @@
                 enabled: chk.checked,
                 pools: null,
                 extra_body: m.extra_body || {},
+                intelligence: m.intelligence_override ?? null,
               }),
             }),
           `Model '${mid}' ${chk.checked ? "enabled" : "disabled"}`
@@ -2453,6 +2480,7 @@
         const rpdRaw = form.querySelector(".im-rpd").value.trim();
         const maxInRaw = form.querySelector(".im-max-input").value.trim();
         const cdRaw = form.querySelector(".im-cooldown").value.trim();
+        const intelRaw = form.querySelector(".im-intelligence")?.value.trim() || "";
         runAction(
           async () => {
             await apiJson(`/api/llm-router/models/${encodeURIComponent(mid)}`, {
@@ -2469,6 +2497,7 @@
                 enabled: m.model_enabled !== false,
                 pools,
                 extra_body: m.extra_body || {},
+                intelligence: intelRaw ? Number(intelRaw) : null,
               }),
             });
             expandedModelId = null;
@@ -2701,6 +2730,31 @@
     selectRouterProvider(providerId, "models", modelId);
   }
 
+  function closeAllPoolChipMenus() {
+    document.querySelectorAll(".pool-chip-menu").forEach((menu) => {
+      menu.hidden = true;
+    });
+    document.querySelectorAll('.pool-chip-menu-btn[aria-expanded="true"]').forEach((btn) => {
+      btn.setAttribute("aria-expanded", "false");
+    });
+    document.querySelectorAll(".pool-chip-menu-open").forEach((card) => {
+      card.classList.remove("pool-chip-menu-open");
+    });
+    openPoolChipMenuKey = null;
+  }
+
+  document.addEventListener("click", (e) => {
+    if (!openPoolChipMenuKey) return;
+    if (!e.target.closest?.(".pool-chip-menu, .pool-chip-menu-btn")) {
+      closeAllPoolChipMenus();
+    }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && openPoolChipMenuKey) {
+      closeAllPoolChipMenus();
+    }
+  });
+
   function formatLatencyShort(ms) {
     if (ms == null || Number.isNaN(Number(ms))) return "";
     const n = Number(ms);
@@ -2713,6 +2767,33 @@
     if (val >= 1000000) return `${(val / 1000000).toFixed(1)}M`;
     if (val >= 1000) return `${(val / 1000).toFixed(1)}K`;
     return String(Math.round(val));
+  }
+
+  const BRAIN_SVG_PATH =
+    "M9.5 2C7.4 2 5.7 3.4 5.2 5.3 3.4 5.8 2 7.5 2 9.5c0 1.3.6 2.5 1.5 3.3C3.2 13.4 3 14.2 3 15c0 2.2 1.6 4 3.7 4.4.5 1.5 1.9 2.6 3.5 2.6.7 0 1.3-.2 1.8-.6V2.6c-.6-.4-1.5-.6-2.5-.6zm5 0c-1 0-1.9.2-2.5.6v18.8c.5.4 1.1.6 1.8.6 1.6 0 3-1.1 3.5-2.6 2.1-.4 3.7-2.2 3.7-4.4 0-.8-.2-1.6-.5-2.2.9-.8 1.5-2 1.5-3.3 0-2-1.4-3.7-3.2-4.2-.5-1.9-2.2-3.3-4.3-3.3z";
+
+  function renderBrainMeter(score, { label = "", source = "auto", compact = false, showNumber = true } = {}) {
+    const raw = Number(score);
+    const clamped = Number.isFinite(raw) ? Math.max(0.5, Math.min(5.0, Math.round(raw * 2) / 2)) : 3.0;
+    const slots = [];
+    for (let i = 1; i <= 5; i += 1) {
+      if (clamped >= i) {
+        slots.push(
+          `<span class="brain-slot"><svg class="brain-svg brain-svg-full" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="${BRAIN_SVG_PATH}"/></svg></span>`
+        );
+      } else if (clamped >= i - 0.5) {
+        slots.push(
+          `<span class="brain-slot"><svg class="brain-svg brain-svg-empty" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="${BRAIN_SVG_PATH}"/></svg><span class="brain-half-clip"><svg class="brain-svg brain-svg-full" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="${BRAIN_SVG_PATH}"/></svg></span></span>`
+        );
+      } else {
+        slots.push(
+          `<span class="brain-slot"><svg class="brain-svg brain-svg-empty" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="${BRAIN_SVG_PATH}"/></svg></span>`
+        );
+      }
+    }
+    const tip = `Smartness: ${clamped.toFixed(1)} / 5 brains (${label || "Estimated"} · ${source})`;
+    const numHtml = showNumber ? `<span class="brain-score-num">${clamped.toFixed(1)}</span>` : "";
+    return `<span class="brain-meter${compact ? " brain-meter-sm" : ""}" title="${escapeHtml(tip)}" aria-label="${escapeHtml(tip)}">${slots.join("")}${numHtml}</span>`;
   }
 
   function formatReliabilityTooltip(m) {
@@ -2794,6 +2875,7 @@
               <input type="checkbox" class="rp-model-toggle" value="${escapeHtml(mid)}" ${checked ? "checked" : ""} />
               ${rankHtml}
               <span><code>${escapeHtml(mid)}</code> <span class="muted">(${escapeHtml(m.provider || "")} / ${escapeHtml(m.model_name || mid)})</span></span>
+              ${renderBrainMeter(m.intelligence ?? 3.0, { label: m.intelligence_label, source: m.intelligence_source, compact: true })}
               ${relHtml}
             </label>
             <div class="btn-row">
@@ -3006,6 +3088,7 @@
                     : st;
               const tipParts = [
                 `Drag to reorder | Click to configure ${mid} under ${m.provider || "provider"}`,
+                `Smartness: ${Number(m.intelligence ?? 3.0).toFixed(1)}/5 (${m.intelligence_label || "Estimated"})`,
                 formatReliabilityTooltip(m),
               ];
               if (m.last_error) {
@@ -3019,7 +3102,12 @@
                   ? `${Math.round(rel.recent_success_rate_pct ?? rel.success_rate_pct ?? 0)}% (${escapeHtml(rel.successes ?? 0)}/${escapeHtml(rel.attempts)})`
                   : "new";
               const stateBadge = st !== "ready" ? ` [${escapeHtml(note)}]` : "";
-              return `<button type="button" draggable="true" class="router-pool-chip-btn ${escapeHtml(chipCls)}" data-pool="${escapeHtml(name)}" data-provider="${escapeHtml(m.provider || "")}" data-model="${escapeHtml(mid)}" title="${escapeHtml(tipParts.join(" | "))}"><span class="pool-chip-head"><span class="drag-grip" aria-hidden="true">&#8942;&#8942;</span><span class="pool-rank-num">#${visibleRank}</span><span class="rel-dot rel-dot-${escapeHtml(relTier)}" aria-hidden="true"></span><span class="pool-chip-name">${escapeHtml(mid)}</span></span><span class="pool-chip-meta"><span>${escapeHtml(rpdStr)}${tpmTag}</span><span class="pool-chip-score">${relText}${stateBadge}</span></span></button>`;
+              const brainsHtml = renderBrainMeter(m.intelligence ?? 3.0, {
+                label: m.intelligence_label,
+                source: m.intelligence_source,
+                compact: true,
+              });
+              return `<div role="button" tabindex="0" draggable="true" class="router-pool-chip-btn ${escapeHtml(chipCls)}" data-pool="${escapeHtml(name)}" data-provider="${escapeHtml(m.provider || "")}" data-model="${escapeHtml(mid)}" title="${escapeHtml(tipParts.join(" | "))}"><span class="pool-chip-head"><span class="drag-grip" aria-hidden="true">&#8942;&#8942;</span><span class="pool-rank-num">#${visibleRank}</span><span class="rel-dot rel-dot-${escapeHtml(relTier)}" aria-hidden="true"></span><span class="pool-chip-name">${escapeHtml(mid)}</span><button type="button" class="pool-chip-menu-btn" draggable="false" aria-label="Actions for ${escapeHtml(mid)}" aria-haspopup="menu" aria-expanded="false" title="Model actions">&#8943;</button></span><span class="pool-chip-brains">${brainsHtml}</span><span class="pool-chip-meta"><span>${escapeHtml(rpdStr)}${tpmTag}</span><span class="pool-chip-score">${relText}${stateBadge}</span></span><div class="pool-chip-menu" role="menu" hidden><button type="button" class="pool-chip-menu-item" role="menuitem" data-action="test">Test model</button><button type="button" class="pool-chip-menu-item" role="menuitem" data-action="settings">Model settings</button><button type="button" class="pool-chip-menu-item" role="menuitem" data-action="reset-stats">Reset model stats</button><button type="button" class="pool-chip-menu-item pool-chip-menu-danger" role="menuitem" data-action="remove">Remove from pool</button></div></div>`;
             })
             .filter(Boolean)
             .join("") +
@@ -3079,11 +3167,114 @@
         let draggedModelId = null;
         let wasDragged = false;
         container.querySelectorAll('.router-pool-chip-btn[draggable="true"]').forEach((chip) => {
-          chip.addEventListener("click", () => {
+          const mid = chip.dataset.model;
+          const provId = chip.dataset.provider;
+          const menuBtn = chip.querySelector(".pool-chip-menu-btn");
+          const menuEl = chip.querySelector(".pool-chip-menu");
+
+          chip.addEventListener("click", (e) => {
             if (wasDragged) return;
-            openModelFromPoolChip(chip.dataset.provider, chip.dataset.model);
+            if (e.target.closest?.(".pool-chip-menu-btn, .pool-chip-menu")) return;
+            closeAllPoolChipMenus();
+            openModelFromPoolChip(provId, mid);
+          });
+          chip.addEventListener("keydown", (e) => {
+            if (e.target !== chip) return;
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              closeAllPoolChipMenus();
+              openModelFromPoolChip(provId, mid);
+            }
+          });
+          menuBtn?.addEventListener("click", (e) => {
+            e.stopPropagation();
+            if (!menuEl) return;
+            const isOpening = menuEl.hidden;
+            closeAllPoolChipMenus();
+            if (isOpening) {
+              menuEl.hidden = false;
+              menuBtn.setAttribute("aria-expanded", "true");
+              chip.classList.add("pool-chip-menu-open");
+              openPoolChipMenuKey = `${poolName}::${mid}`;
+            }
+          });
+          menuEl?.querySelectorAll(".pool-chip-menu-item").forEach((itemBtn) => {
+            itemBtn.addEventListener("click", async (e) => {
+              e.stopPropagation();
+              const action = itemBtn.dataset.action;
+              closeAllPoolChipMenus();
+              if (action === "settings") {
+                openModelFromPoolChip(provId, mid);
+                return;
+              }
+              if (action === "test") {
+                const scoreEl = chip.querySelector(".pool-chip-score");
+                const prevScoreText = scoreEl ? scoreEl.textContent : "";
+                chip.classList.add("pool-chip-testing");
+                if (scoreEl) scoreEl.textContent = "Testing...";
+                setBusy(true);
+                try {
+                  const res = await apiJson(
+                    `/api/llm-router/models/${encodeURIComponent(mid)}/verify?force=true`,
+                    { method: "POST" }
+                  );
+                  await syncAll({ forceDomRefresh: true });
+                  const r = res.result || {};
+                  showToast(
+                    r.ok
+                      ? `Smoke test OK '${mid}': ${r.latency_ms}ms ("${r.sample || "A"}")`
+                      : `Smoke test FAILED '${mid}': ${r.error || "failed"}`
+                  );
+                } catch (err) {
+                  chip.classList.remove("pool-chip-testing");
+                  if (scoreEl) scoreEl.textContent = prevScoreText;
+                  showToast(`Verify failed: ${err.message}`);
+                } finally {
+                  setBusy(false);
+                }
+                return;
+              }
+              if (action === "reset-stats") {
+                runAction(
+                  () =>
+                    apiJson(`/api/llm-router/stats/reset?model_id=${encodeURIComponent(mid)}`, {
+                      method: "POST",
+                    }),
+                  `Cleared reliability stats for '${mid}'`
+                );
+                return;
+              }
+              if (action === "remove") {
+                const poolObj = poolRouterCache?.pools?.[poolName];
+                if (!poolObj) return;
+                const nextModels = (poolObj.models || []).filter((x) => x !== mid);
+                const nextWeights = {};
+                Object.entries(poolObj.weights || {}).forEach(([k, v]) => {
+                  if (k !== mid) nextWeights[k] = v;
+                });
+                runAction(
+                  () =>
+                    apiJson(`/api/llm-router/pools/${encodeURIComponent(poolName)}`, {
+                      method: "PUT",
+                      body: JSON.stringify({
+                        models: nextModels,
+                        weights: nextWeights,
+                        strategy: poolObj.strategy || null,
+                        fallback_pool: poolObj.fallback_pool || null,
+                        description: poolObj.description || "",
+                      }),
+                    }),
+                  `Removed '${mid}' from '${poolName}'`
+                );
+              }
+            });
           });
           chip.addEventListener("dragstart", (e) => {
+            if (e.target.closest?.(".pool-chip-menu-btn, .pool-chip-menu")) {
+              e.preventDefault();
+              return;
+            }
+            closeAllPoolChipMenus();
             draggedPool = chip.dataset.pool || null;
             draggedModelId = chip.dataset.model || null;
             wasDragged = true;
@@ -5341,6 +5532,7 @@
               return;
             }
             providerDiscoveredModels[pid] = models;
+            providerDiscoveredMeta[pid] = res.intelligence_map || {};
             discoveredFilterText = "";
             renderDiscoveredModelsBox(pid);
             showToast(`Fetched ${models.length} model(s) from '${pid}'!`);

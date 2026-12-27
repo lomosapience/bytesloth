@@ -14,6 +14,88 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+_PARAM_SIZE_RE = re.compile(r"(?<![a-z0-9])(\d+(?:\.\d+)?)\s*([bm])(?![a-z0-9])", re.I)
+
+
+def round_half_brain(value: float) -> float:
+    """Clamp a brain smartness score into [0.5, 5.0] rounded to the nearest 0.5 step."""
+    clamped = max(0.5, min(5.0, float(value)))
+    return max(0.5, min(5.0, round(clamped * 2.0) / 2.0))
+
+
+def estimate_model_intelligence(model_name: str, model_id: str = "") -> tuple[float, str]:
+    """Heuristically estimate a model's smartness on a 0.5..5.0 brain scale (0.5 steps)."""
+    text = f"{model_name or ''} {model_id or ''}".lower()
+
+    # 1. Prefer explicit total parameter size (ignoring MoE active counts like `a4b`, `a3b`, `a55b`)
+    sizes: list[tuple[float, str]] = []
+    for m in _PARAM_SIZE_RE.finditer(text):
+        num = float(m.group(1))
+        unit = m.group(2).lower()
+        size_b = num / 1000.0 if unit == "m" else num
+        raw_lbl = f"{m.group(1)}{unit.upper()}"
+        sizes.append((size_b, raw_lbl))
+
+    if sizes:
+        size_b, lbl = max(sizes, key=lambda pair: pair[0])
+        if size_b >= 300:
+            score, tier = 5.0, f"Ultra ({lbl})"
+        elif size_b >= 100:
+            score, tier = 4.5, f"Heavy ({lbl})"
+        elif size_b >= 60:
+            score, tier = 4.0, f"Large ({lbl})"
+        elif size_b >= 24:
+            score, tier = 3.5, f"Mid-Large ({lbl})"
+        elif size_b >= 12:
+            score, tier = 3.0, f"Medium ({lbl})"
+        elif size_b >= 6.5:
+            score, tier = 2.5, f"Compact ({lbl})"
+        elif size_b >= 3.0:
+            score, tier = 2.0, f"Small ({lbl})"
+        elif size_b >= 1.3:
+            score, tier = 1.5, f"Tiny ({lbl})"
+        elif size_b >= 0.5:
+            score, tier = 1.0, f"Micro ({lbl})"
+        else:
+            score, tier = 0.5, f"Nano ({lbl})"
+
+        if any(tok in text for tok in ("reasoning", "deepseek-r1", "-r1", "think")):
+            score += 0.5
+        if "nano" in text and size_b < 40 and ("a3b" in text or size_b < 15):
+            score -= 0.5
+        return round_half_brain(score), tier
+
+    # 2. Fallback to well-known model family names when no explicit param size is present
+    if any(
+        tok in text
+        for tok in ("hydrogen", "helium", "neon", "carbon", "opus", "gpt-5", "gpt-4.5", "ultra", "deepseek-r1")
+    ) or re.search(r"\b(?:o3|o1)\b(?!-mini)", text):
+        return 5.0, "Frontier"
+    if any(tok in text for tok in ("gemini-3.8", "gemini-3.9", "gemini-3-flash", "sonnet")) or re.search(
+        r"gpt-4o(?!-mini)|gpt-4\.1(?!-mini|-nano)|\b(?:pro|super)\b", text
+    ):
+        return 4.5, "Pro / Flagship Flash"
+    if any(
+        tok in text
+        for tok in ("gemini-3.7", "gemini-3.6", "deepseek-v3", "deepseek-chat")
+    ) or re.search(r"gemini-(?:3\.5|2\.5)-flash(?!-lite)|\blarge\b", text):
+        return 4.0, "Strong Flash"
+    if any(
+        tok in text
+        for tok in ("haiku", "o3-mini", "o4-mini", "o1-mini", "gpt-4o-mini", "gpt-4.1-mini", "lightning", "flint")
+    ) or re.search(r"\bmedium\b", text):
+        return 3.5, "Fast Smart"
+    if "openrouter/free" in text or re.search(r"\b(?:auto|router)\b", text):
+        return 3.0, "Auto / General"
+    if any(tok in text for tok in ("flash-lite", "flash_lite", "gpt-4.1-nano")) or re.search(
+        r"\b(?:lite|small|mini)\b", text
+    ):
+        return 2.5, "Flash-Lite"
+    if re.search(r"\b(?:tiny|micro)\b", text):
+        return 1.5, "Tiny"
+    if re.search(r"\bnano\b", text):
+        return 1.0, "Nano"
+    return 3.0, "Estimated"
 
 
 class ResetPolicy(BaseModel):
@@ -143,6 +225,26 @@ class ModelSpec(BaseModel):
         default_factory=dict,
         description="Optional model-specific extra JSON request fields merged over provider extra_body.",
     )
+    intelligence: float | None = Field(
+        default=None,
+        ge=0.5,
+        le=5.0,
+        description="Optional manual smartness rating from 0.5 to 5.0 brains (0.5 steps). Auto-estimated when omitted.",
+    )
+
+    @field_validator("intelligence")
+    @classmethod
+    def _validate_intelligence(cls, value: float | None) -> float | None:
+        if value is None:
+            return None
+        return round_half_brain(value)
+
+    def effective_intelligence(self, model_id: str = "") -> tuple[float, bool, str]:
+        """Return `(score_0_5_to_5_0, is_manual, label)`."""
+        if self.intelligence is not None:
+            return round_half_brain(self.intelligence), True, "Custom"
+        score, label = estimate_model_intelligence(self.model_name, model_id)
+        return score, False, label
 
     def effective_max_input_tokens(self) -> int | None:
         """Compute strict input-token guard (leaves headroom under TPM for response tokens)."""

@@ -2329,3 +2329,109 @@ def test_probe_model_updates_unified_reliability_calls_and_token_stats(tmp_path:
     assert st_after_reset["tokens_today"] == st_before_reset["tokens_today"]
     assert st_after_reset["reliability"]["total_tokens_est"] == 0
     assert st_after_reset["reliability"]["attempts"] == 0
+
+
+def test_model_intelligence_brain_estimation_and_manual_override(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.config import Settings
+    from app.core.llm_router.config import estimate_model_intelligence
+    from app.core.service import ByteSlothService
+    from app.main import create_app
+
+    # 1. Pure-Python auto-estimator checks across param-size (ignoring MoE a*b) and family names
+    cases = [
+        ("gemini-4-hydrogen", 5.0),
+        ("gemini-helium", 5.0),
+        ("nvidia/nemotron-3-ultra-550b-a55b:free", 5.0),
+        ("gemini-3-flash-preview", 4.5),
+        ("openai/gpt-oss-120b", 4.5),
+        ("gemma-4-26b-a4b-it", 3.5),
+        ("qwen/qwen3.8-27b", 3.5),
+        ("openai/gpt-oss-20b", 3.0),
+        ("gemini-3.5-flash-lite", 2.5),
+        ("liquid/lfm-3-1.7b:free", 1.5),
+        ("smollm-360m", 0.5),
+    ]
+    for model_name, expected_score in cases:
+        score, label = estimate_model_intelligence(model_name)
+        assert score == expected_score, f"{model_name}: expected {expected_score}, got {score} ({label})"
+        assert label
+
+    # 2. Manual intelligence override rounds to nearest 0.5 step and persists via ModelSpec
+    ms = ModelSpec(provider="p", model_name="smollm-360m", intelligence=4.3)
+    assert ms.intelligence == 4.5
+    assert ms.effective_intelligence("m_custom") == (4.5, True, "Custom")
+
+    # 3. API integration: GET /api/llm-router, PUT /api/llm-router/models/{mid}, fetch-models intelligence_map
+    cfg_path = tmp_path / "llm_router.yaml"
+    cfg_path.write_text(
+        (PROJECT_ROOT / "config" / "llm_router.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    settings = Settings(
+        display_backend="mock",
+        gemini_api_key="",
+        llm_base_url="",
+        llm_model="",
+        llm_router_config=str(cfg_path),
+        data_dir=str(tmp_path / "data"),
+        evolution_enabled=False,
+    )
+    svc = ByteSlothService(settings)
+    app = create_app(settings, service=svc, run_scheduler=False)
+
+    with TestClient(app) as client:
+        st_init = client.get("/api/llm-router").json()
+        m_lite = st_init["models"]["gemini-3.5-flash-lite"]
+        assert m_lite["intelligence"] == 2.5
+        assert m_lite["intelligence_source"] == "auto"
+        assert m_lite["intelligence_override"] is None
+
+        # Set manual override to 4.0 brains
+        r_upd = client.put(
+            "/api/llm-router/models/gemini-3.5-flash-lite",
+            json={
+                "provider": m_lite["provider"],
+                "model_name": m_lite["model_name"],
+                "rpm": m_lite["limits"]["rpm"],
+                "tpm": m_lite["limits"]["tpm"],
+                "rpd": m_lite["limits"]["rpd"],
+                "supports_vision": m_lite["supports_vision"],
+                "default_cooldown_sec": m_lite["default_cooldown_sec"],
+                "enabled": True,
+                "intelligence": 4.0,
+            },
+        )
+        assert r_upd.status_code == 200
+        m_after = r_upd.json()["pool_router"]["models"]["gemini-3.5-flash-lite"]
+        assert m_after["intelligence"] == 4.0
+        assert m_after["intelligence_override"] == 4.0
+        assert m_after["intelligence_source"] == "manual"
+        assert m_after["intelligence_label"] == "Custom"
+
+        # fetch-models includes intelligence_map from Python estimator
+        async def _fake_fetch(req):
+            return ["gemini-4-hydrogen", "gemma-4-26b-a4b-it"]
+
+        svc.model_router.fetch_router_provider_models = _fake_fetch
+        r_fetch = client.post(
+            "/api/llm-router/providers/fetch-models",
+            json={"provider_type": "gemini", "provider_id": "gemini_free"},
+        )
+        assert r_fetch.status_code == 200
+        imap = r_fetch.json()["intelligence_map"]
+        assert imap["gemini-4-hydrogen"]["score"] == 5.0
+        assert imap["gemma-4-26b-a4b-it"]["score"] == 3.5
+
+        # UI smoke checks
+        js = client.get("/static/app.js").text
+        css = client.get("/static/style.css").text
+        assert "renderBrainMeter" in js
+        assert "im-intelligence" in js
+        assert "brain-half-clip" in css
+        assert "pool-chip-menu-btn" in js
+        assert 'data-action="test"' in js
+        assert 'data-action="reset-stats"' in js
+        assert 'data-action="remove"' in js
+        assert ".pool-chip-menu" in css

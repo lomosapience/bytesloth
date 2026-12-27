@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.config import Settings, get_settings
 from app.core.evolution import EvolutionUnavailableError
+from app.core.llm_router.config import estimate_model_intelligence
 from app.core.service import ByteSlothService
 from app.models import (
     AddMemoryRequest,
@@ -667,7 +668,12 @@ def create_app(
                 status_code=502,
                 detail=f"Could not fetch models from provider: {type(exc).__name__}: {exc}",
             ) from exc
-        return {"ok": True, "models": models}
+        intel_map = {
+            name: {"score": s, "label": lbl}
+            for name in models
+            for s, lbl in [estimate_model_intelligence(name)]
+        }
+        return {"ok": True, "models": models, "intelligence_map": intel_map}
 
     @app.put("/api/llm-router/providers/{provider_id}")
     async def upsert_llm_router_provider(

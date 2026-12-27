@@ -2029,12 +2029,13 @@ textarea:focus {
 }
 
 .router-pool-chip-btn {
+  position: relative;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: 6px;
+  gap: 5px;
   width: 100%;
-  min-height: 58px;
+  min-height: 76px;
   padding: 8px 10px;
   border-radius: 9px;
   border: 1px solid var(--border);
@@ -2044,6 +2045,91 @@ textarea:focus {
   font-size: 0.78rem;
   line-height: 1.25;
   transition: border-color 0.15s ease, filter 0.15s ease, transform 0.08s ease;
+}
+
+.router-pool-chip-btn.pool-chip-menu-open {
+  z-index: 20;
+}
+
+.pool-chip-menu-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 22px;
+  height: 20px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: currentColor;
+  opacity: 0.72;
+  cursor: pointer;
+  font-size: 0.95rem;
+  line-height: 1;
+  padding: 0 3px;
+}
+
+.pool-chip-menu-btn:hover,
+.pool-chip-menu-btn:focus-visible,
+.pool-chip-menu-btn[aria-expanded="true"] {
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.1);
+  border-color: rgba(255, 255, 255, 0.18);
+  outline: none;
+}
+
+.pool-chip-menu {
+  position: absolute;
+  top: 30px;
+  right: 6px;
+  z-index: 30;
+  min-width: 158px;
+  padding: 4px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pool-chip-menu[hidden] {
+  display: none;
+}
+
+.pool-chip-menu-item {
+  appearance: none;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  font: inherit;
+  font-size: 0.78rem;
+  padding: 6px 9px;
+  cursor: pointer;
+  width: 100%;
+}
+
+.pool-chip-menu-item:hover,
+.pool-chip-menu-item:focus-visible {
+  background: var(--surface-2);
+  outline: none;
+}
+
+.pool-chip-menu-danger {
+  color: #ff7b72;
+}
+
+.pool-chip-menu-danger:hover,
+.pool-chip-menu-danger:focus-visible {
+  background: rgba(248, 81, 73, 0.16);
+}
+
+.pool-chip-testing {
+  opacity: 0.78;
+  pointer-events: none;
 }
 
 .router-pool-chip-btn:hover {
@@ -2619,4 +2705,70 @@ textarea:focus {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+}
+
+/* Inline SVG 5-Brain Smartness Meter (supports full, half, and empty brains) */
+.brain-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  vertical-align: middle;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.brain-slot {
+  position: relative;
+  display: inline-block;
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+}
+
+.brain-meter-sm .brain-slot {
+  width: 11px;
+  height: 11px;
+}
+
+.brain-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.brain-svg-empty {
+  color: rgba(139, 148, 158, 0.28);
+}
+
+.brain-svg-full {
+  color: #c084fc;
+  filter: drop-shadow(0 0 2px rgba(192, 132, 252, 0.35));
+}
+
+.brain-half-clip {
+  position: absolute;
+  inset: 0;
+  width: 50%;
+  overflow: hidden;
+}
+
+.brain-half-clip .brain-svg-full {
+  width: 200%;
+  max-width: none;
+}
+
+.brain-score-num {
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: #d8b4fe;
+  margin-left: 3px;
+  opacity: 0.92;
+}
+
+.pool-chip-brains {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
 }

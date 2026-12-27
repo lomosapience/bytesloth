@@ -23,6 +23,7 @@ from app.core.llm_router.config import (
     ProviderSpec,
     ResetPolicy,
     SchedulerHints,
+    estimate_model_intelligence,
     load_router_config,
     save_router_config,
 )
@@ -61,6 +62,7 @@ __all__ = [
     "compact_json_schema",
     "compute_reset_window",
     "estimate_input_tokens",
+    "estimate_model_intelligence",
     "is_complex_json_schema",
     "is_transient_provider_error",
     "load_router_config",
