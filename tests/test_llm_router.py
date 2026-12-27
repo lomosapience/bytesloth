@@ -2058,3 +2058,183 @@ def test_evolution_pool_defaults_to_priority_order_and_240s_deadline(tmp_path: P
 
     src = inspect.getsource(router_mod.LLMRouter._generate_impl)
     assert "eff_total_timeout = 240.0" in src
+
+
+def test_model_reliability_telemetry_persistence_and_reset(tmp_path: Path) -> None:
+    cfg = LLMRouterConfig(
+        providers={"p": ProviderSpec(type="openai_compatible", base_url="https://x.test/v1")},
+        models={
+            "m_flaky": ModelSpec(provider="p", model_name="flaky-model", default_cooldown_sec=30.0),
+            "m_backup": ModelSpec(provider="p", model_name="backup-model", default_cooldown_sec=30.0),
+        },
+        pools={"evolution": PoolSpec(models=["m_flaky", "m_backup"], strategy="priority")},
+    )
+    adapter = _ScriptedAdapter("mock")
+    clock = _MutableClock(datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc))
+    state_path = tmp_path / "rel_state.json"
+    router = LLMRouter(cfg, state_path=state_path, adapters={"p": adapter}, clock=clock)
+
+    # 1. Two successes
+    asyncio.run(router.generate("ok 1", pool="evolution"))
+    asyncio.run(router.generate("ok 2", pool="evolution"))
+
+    # 2. Timeout failure
+    adapter.queue_error("flaky-model", TimeoutError("timed out"))
+    r_fb1 = asyncio.run(router.generate("fail timeout", pool="evolution"))
+    assert r_fb1.model_id == "m_backup"
+    clock.advance(seconds=31)
+
+    # 3. Server error (503)
+    adapter.queue_error("flaky-model", RuntimeError("503 UNAVAILABLE"))
+    asyncio.run(router.generate("fail 503", pool="evolution"))
+    clock.advance(seconds=31)
+
+    # 4. Rate limit (429 RPM)
+    adapter.queue_error("flaky-model", RateLimitError("429 rpm", kind="rpm", retry_after_sec=30.0))
+    asyncio.run(router.generate("fail 429", pool="evolution"))
+    clock.advance(seconds=31)
+
+    # 5. Structured validation error (m_flaky returns non-JSON, m_backup returns valid JSON)
+    class _BadJsonOnceAdapter:
+        def __init__(self) -> None:
+            self.returned_bad = False
+
+        async def generate(self, prompt, system_prompt, model_config, **kwargs):
+            if model_config.model_name == "flaky-model" and not self.returned_bad:
+                self.returned_bad = True
+                return "not json"
+            return json.dumps({"reply": "ok"})
+
+    router._adapters["p"] = _BadJsonOnceAdapter()
+    asyncio.run(
+        router.generate_structured(_SimpleOutput, pool="evolution", user_prompt="fail schema")
+    )
+    # After cooldown expires, last_error is cleared (existing contract) while reliability keeps full history!
+    clock.advance(seconds=61)
+
+    reloaded = LLMRouter(cfg, state_path=state_path, adapters={"p": adapter}, clock=clock)
+    st = reloaded.get_status_payload()["models"]["m_flaky"]
+    assert st["last_error"] is None
+    rel = st["reliability"]
+    assert rel["attempts"] == 6
+    assert rel["successes"] == 2
+    assert rel["failures"] == 4
+    assert rel["consecutive_failures"] == 4
+    assert rel["success_rate_pct"] == 33.3
+    assert rel["recent_success_rate_pct"] == 33.3
+    assert rel["failure_rate_pct"] == 66.7
+    assert rel["tier"] == "low"
+    assert rel["avg_latency_ms"] is not None
+    assert rel["failure_counts"] == {
+        "timeout": 1,
+        "server_error": 1,
+        "rate_limit": 1,
+        "validation": 1,
+    }
+    assert rel["last_failure_utc"] is not None
+    assert rel["last_failure_error"] and "ValidationError" in rel["last_failure_error"]
+
+    # Resetting reliability clears telemetry without wiping RPD counters
+    reqs_before = st["requests_today"]
+    reloaded.state.reset_reliability_stats("m_flaky")
+    st_after = reloaded.get_status_payload()["models"]["m_flaky"]
+    assert st_after["requests_today"] == reqs_before
+    assert st_after["reliability"]["attempts"] == 0
+    assert st_after["reliability"]["tier"] == "untested"
+    assert st_after["reliability"]["failure_counts"] == {}
+
+
+def test_pool_strategy_customization_and_reorder_api(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.config import Settings
+    from app.core.service import ByteSlothService
+    from app.main import create_app
+
+    cfg_path = tmp_path / "llm_router.yaml"
+    data_dir = tmp_path / "data"
+    cfg_path.write_text(
+        (PROJECT_ROOT / "config" / "llm_router.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    settings = Settings(
+        display_backend="mock",
+        gemini_api_key="",
+        llm_base_url="",
+        llm_model="",
+        llm_router_config=str(cfg_path),
+        data_dir=str(data_dir),
+        evolution_enabled=False,
+    )
+    svc = ByteSlothService(settings)
+    app = create_app(settings, service=svc, run_scheduler=False)
+
+    with TestClient(app) as client:
+        r_init = client.get("/api/llm-router")
+        assert r_init.status_code == 200
+        evo_pool = r_init.json()["pools"]["evolution"]
+        assert evo_pool["strategy"] == "priority"
+        orig_models = list(evo_pool["models"])
+        assert len(orig_models) >= 3
+
+        # Toggle strategy to round_robin and back to priority
+        r_rr = client.put(
+            f"/api/llm-router/pools/evolution",
+            json={
+                "models": orig_models,
+                "weights": {},
+                "strategy": "round_robin",
+                "fallback_pool": evo_pool["fallback_pool"],
+                "description": evo_pool["description"],
+            },
+        )
+        assert r_rr.status_code == 200
+        assert r_rr.json()["pool_router"]["pools"]["evolution"]["strategy"] == "round_robin"
+
+        r_prio = client.put(
+            "/api/llm-router/pools/evolution",
+            json={
+                "models": orig_models,
+                "weights": {},
+                "strategy": "priority",
+                "fallback_pool": evo_pool["fallback_pool"],
+                "description": evo_pool["description"],
+            },
+        )
+        assert r_prio.status_code == 200
+        assert r_prio.json()["pool_router"]["pools"]["evolution"]["strategy"] == "priority"
+
+        # Mark last model failed/hidden, advance cursor, then reorder only visible models
+        hidden_mid = orig_models[-1]
+        visible_models = orig_models[:-1]
+        svc.model_router.pool_router.state.record_verification(
+            hidden_mid, ok=False, error="404 not found", now_utc=datetime.now(timezone.utc)
+        )
+        svc.model_router.pool_router.state.set_pool_cursor("evolution", 2)
+
+        swapped_visible = [visible_models[2], visible_models[0], *visible_models[1:2], *visible_models[3:]]
+        r_re = client.post(
+            "/api/llm-router/pools/evolution/reorder",
+            json={"models": swapped_visible},
+        )
+        assert r_re.status_code == 200
+        updated_evo = r_re.json()["pool_router"]["pools"]["evolution"]
+        assert updated_evo["models"][0] == visible_models[2]
+        # Hidden failed model must be preserved at the end rather than dropped!
+        assert updated_evo["models"][-1] == hidden_mid
+        assert len(updated_evo["models"]) == len(orig_models)
+        assert updated_evo["cursor"] == 0
+
+        # Reliability stats reset endpoint works cleanly
+        r_reset = client.post("/api/llm-router/stats/reset")
+        assert r_reset.status_code == 200
+        assert r_reset.json()["ok"] is True
+
+        # UI smoke check
+        html = client.get("/").text
+        js = client.get("/static/app.js").text
+        assert 'id="rp-strategy"' in html
+        assert 'id="btn-reset-llm-stats"' in html
+        assert "/reorder" in js
+        assert "/api/llm-router/stats/reset" in js
+        assert 'draggable="true"' in js

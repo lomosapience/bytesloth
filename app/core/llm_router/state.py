@@ -66,8 +66,47 @@ def compute_reset_window(now_utc: datetime, policy: ResetPolicy) -> tuple[str, d
     return window_id, next_reset_utc
 
 
+RECENT_OUTCOMES_LIMIT = 20
+
+
+def classify_failure_category(error: str) -> str:
+    """Bucket provider errors into compact reliability categories."""
+    low = (error or "").lower()
+    if any(tok in low for tok in ("timeout", "timed out", "deadline_exceeded", "504")):
+        return "timeout"
+    if any(
+        tok in low
+        for tok in (
+            "429",
+            "rate limit",
+            "rate_limit",
+            "quota",
+            "resource_exhausted",
+            "too many requests",
+        )
+    ):
+        return "rate_limit"
+    if any(
+        tok in low
+        for tok in (
+            "validationerror",
+            "json",
+            "schema",
+            "empty model response",
+            "malformed json",
+        )
+    ):
+        return "validation"
+    if any(
+        tok in low
+        for tok in ("500", "502", "503", "unavailable", "overloaded", "high demand", "internal")
+    ):
+        return "server_error"
+    return "other"
+
+
 class ModelRuntimeState(BaseModel):
-    """Persisted per-model circuit-breaker and local RPD counter."""
+    """Persisted per-model circuit-breaker, local RPD counter, and reliability telemetry."""
 
     cooldown_until_iso: str | None = None
     exhausted_until_iso: str | None = None
@@ -78,6 +117,15 @@ class ModelRuntimeState(BaseModel):
     verified_ok: bool | None = None
     verified_at_iso: str | None = None
     verified_error: str | None = None
+    total_successes: int = 0
+    total_failures: int = 0
+    consecutive_failures: int = 0
+    failure_counts: dict[str, int] = Field(default_factory=dict)
+    recent_outcomes: list[int] = Field(default_factory=list)
+    avg_latency_ms: float | None = None
+    last_latency_ms: int | None = None
+    last_failure_iso: str | None = None
+    last_failure_error: str | None = None
 
 
 class RouterPersistedState(BaseModel):
@@ -225,6 +273,7 @@ class RouterStateStore:
         estimated_tokens: int,
         now_utc: datetime,
         policy: ResetPolicy,
+        latency_ms: int | None = None,
     ) -> int:
         utc_now = _ensure_utc(now_utc)
         st = self._sync_window(model_id, utc_now, policy)
@@ -236,9 +285,56 @@ class RouterStateStore:
         st.verified_ok = True
         st.verified_at_iso = now_iso
         st.verified_error = None
+        st.total_successes += 1
+        st.consecutive_failures = 0
+        st.recent_outcomes = [*st.recent_outcomes, 1][-RECENT_OUTCOMES_LIMIT:]
+        if latency_ms is not None and latency_ms >= 0:
+            lat = int(latency_ms)
+            st.last_latency_ms = lat
+            st.avg_latency_ms = (
+                float(lat)
+                if st.avg_latency_ms is None
+                else round(st.avg_latency_ms * 0.75 + float(lat) * 0.25, 1)
+            )
         self._minute_hits.setdefault(model_id, []).append((utc_now.timestamp(), max(1, int(estimated_tokens))))
         self.save()
         return st.requests_today
+
+    def _record_failure_stats(
+        self,
+        st: ModelRuntimeState,
+        *,
+        error: str,
+        category: str | None,
+        utc_now: datetime,
+    ) -> None:
+        st.total_failures += 1
+        st.consecutive_failures += 1
+        st.recent_outcomes = [*st.recent_outcomes, 0][-RECENT_OUTCOMES_LIMIT:]
+        cat = (category or "").strip() or classify_failure_category(error)
+        st.failure_counts[cat] = int(st.failure_counts.get(cat, 0)) + 1
+        st.last_failure_iso = utc_now.isoformat(timespec="seconds")
+        st.last_failure_error = str(error)[:220]
+
+    def reset_reliability_stats(self, model_id: str | None = None) -> None:
+        """Clear historical success/failure telemetry without wiping RPD counters or verification state."""
+        targets = (
+            [self._state.models[model_id]]
+            if model_id is not None and model_id in self._state.models
+            else ([] if model_id is not None else list(self._state.models.values()))
+        )
+        for st in targets:
+            st.total_successes = 0
+            st.total_failures = 0
+            st.consecutive_failures = 0
+            st.failure_counts = {}
+            st.recent_outcomes = []
+            st.avg_latency_ms = None
+            st.last_latency_ms = None
+            st.last_failure_iso = None
+            st.last_failure_error = None
+        if targets:
+            self.save()
 
     def effective_verified_ok(self, model_id: str) -> bool | None:
         st = self._state.models.get(model_id)
@@ -332,12 +428,14 @@ class RouterStateStore:
         error: str,
         now_utc: datetime,
         policy: ResetPolicy,
+        failure_category: str | None = None,
     ) -> datetime:
         utc_now = _ensure_utc(now_utc)
         st = self._sync_window(model_id, utc_now, policy)
         until = utc_now + timedelta(seconds=max(1.0, float(cooldown_sec)))
         st.cooldown_until_iso = until.isoformat(timespec="seconds")
         st.last_error = str(error)[:220]
+        self._record_failure_stats(st, error=error, category=failure_category, utc_now=utc_now)
         self.save()
         return until
 
@@ -348,6 +446,7 @@ class RouterStateStore:
         error: str,
         now_utc: datetime,
         policy: ResetPolicy,
+        failure_category: str | None = None,
     ) -> datetime:
         utc_now = _ensure_utc(now_utc)
         st = self._sync_window(model_id, utc_now, policy)
@@ -355,6 +454,7 @@ class RouterStateStore:
         st.exhausted_until_iso = next_reset_utc.isoformat(timespec="seconds")
         st.cooldown_until_iso = None
         st.last_error = str(error)[:220]
+        self._record_failure_stats(st, error=error, category=failure_category, utc_now=utc_now)
         self.save()
         return next_reset_utc
 
@@ -385,6 +485,37 @@ class RouterStateStore:
             status = "cooldown"
         else:
             status = "ready"
+        attempts = int(st.total_successes) + int(st.total_failures)
+        recent_n = len(st.recent_outcomes)
+        recent_ok = sum(1 for x in st.recent_outcomes if x)
+        success_rate = round((st.total_successes / attempts) * 100.0, 1) if attempts > 0 else None
+        recent_rate = round((recent_ok / recent_n) * 100.0, 1) if recent_n > 0 else None
+        failure_rate = round((st.total_failures / attempts) * 100.0, 1) if attempts > 0 else None
+        basis = recent_rate if recent_rate is not None else success_rate
+        if attempts == 0 or basis is None:
+            tier = "untested"
+        elif basis >= 85.0:
+            tier = "high"
+        elif basis >= 60.0:
+            tier = "medium"
+        else:
+            tier = "low"
+        reliability = {
+            "attempts": attempts,
+            "successes": int(st.total_successes),
+            "failures": int(st.total_failures),
+            "consecutive_failures": int(st.consecutive_failures),
+            "success_rate_pct": success_rate,
+            "failure_rate_pct": failure_rate,
+            "recent_attempts": recent_n,
+            "recent_success_rate_pct": recent_rate,
+            "tier": tier,
+            "avg_latency_ms": int(round(st.avg_latency_ms)) if st.avg_latency_ms is not None else None,
+            "last_latency_ms": st.last_latency_ms,
+            "failure_counts": dict(st.failure_counts),
+            "last_failure_utc": st.last_failure_iso,
+            "last_failure_error": st.last_failure_error,
+        }
         return {
             "status": status,
             "requests_today": st.requests_today,
@@ -402,4 +533,5 @@ class RouterStateStore:
             "verified_ok": eff_verified,
             "verified_at_utc": st.verified_at_iso,
             "verified_error": st.verified_error,
+            "reliability": reliability,
         }

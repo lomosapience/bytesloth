@@ -557,8 +557,10 @@ class ModelRouter:
     ) -> dict[str, Any]:
         pname = self._validate_router_slug(pool_name, "pool name")
         cfg = self._clone_pool_router_config()
+        existing_models = list(cfg.pools[pname].models) if pname in cfg.pools else []
         existing_budget = cfg.pools[pname].budget if pname in cfg.pools else None
         existing_strategy = cfg.pools[pname].strategy if pname in cfg.pools else None
+        eff_strategy = req.strategy if req.strategy is not None else existing_strategy
         dedup_models = list(dict.fromkeys(m.strip() for m in req.models if m and m.strip()))
         fb = req.fallback_pool.strip() if req.fallback_pool else None
         if fb == "":
@@ -567,11 +569,51 @@ class ModelRouter:
             models=dedup_models,
             weights=dict(req.weights),
             fallback_pool=fb,
-            strategy=existing_strategy,
+            strategy=eff_strategy,
             budget=existing_budget,
             description=req.description.strip(),
         )
-        return self._save_and_reload_pool_router(cfg)
+        status = self._save_and_reload_pool_router(cfg)
+        if dedup_models != existing_models and self.pool_router is not None:
+            self.pool_router.state.set_pool_cursor(pname, 0)
+            status = self.get_pool_router_status() or status
+        return status
+
+    def reorder_router_pool(
+        self, pool_name: str, ordered_models: list[str]
+    ) -> dict[str, Any]:
+        """Reorder models inside `pool_name`, preserving any hidden/omitted members at the end."""
+        cfg = self._clone_pool_router_config()
+        if pool_name not in cfg.pools:
+            raise KeyError(f"Unknown router pool: {pool_name!r}")
+        current = list(cfg.pools[pool_name].models)
+        current_set = set(current)
+        reordered: list[str] = []
+        seen: set[str] = set()
+        for raw_mid in ordered_models:
+            mid = str(raw_mid or "").strip()
+            if mid and mid in current_set and mid not in seen:
+                reordered.append(mid)
+                seen.add(mid)
+        for mid in current:
+            if mid not in seen:
+                reordered.append(mid)
+                seen.add(mid)
+        cfg.pools[pool_name].models = reordered
+        status = self._save_and_reload_pool_router(cfg)
+        if self.pool_router is not None:
+            self.pool_router.state.set_pool_cursor(pool_name, 0)
+            status = self.get_pool_router_status() or status
+        return status
+
+    def reset_router_reliability_stats(self, model_id: str | None = None) -> dict[str, Any]:
+        """Clear historical per-model reliability stats without resetting RPD or verification flags."""
+        if self.pool_router is None:
+            raise ValueError("Pool router is disabled.")
+        if model_id is not None and model_id not in self.pool_router.config.models:
+            raise KeyError(f"Unknown router model: {model_id!r}")
+        self.pool_router.state.reset_reliability_stats(model_id)
+        return self.get_pool_router_status() or {}
 
     def delete_router_pool(self, pool_name: str) -> dict[str, Any]:
         cfg = self._clone_pool_router_config()

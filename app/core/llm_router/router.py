@@ -534,7 +534,11 @@ class LLMRouter:
 
                         if kind == "rpd":
                             until_dt = self.state.mark_exhausted_until_reset(
-                                model_id, error=err_str, now_utc=now_fail, policy=policy
+                                model_id,
+                                error=err_str,
+                                now_utc=now_fail,
+                                policy=policy,
+                                failure_category="rate_limit",
                             )
                             logger.warning(
                                 "LLMRouter 429 RPD exhausted: pool='%s' provider='%s' model='%s' -> disabled until %s",
@@ -555,6 +559,7 @@ class LLMRouter:
                                 error=err_str,
                                 now_utc=now_fail,
                                 policy=policy,
+                                failure_category="rate_limit",
                             )
                             logger.warning(
                                 "LLMRouter 429 %s cooldown (%ds): pool='%s' provider='%s' model='%s'",
@@ -602,6 +607,7 @@ class LLMRouter:
                             error=err_str,
                             now_utc=self._now_utc(),
                             policy=policy,
+                            failure_category="validation",
                         )
                         logger.warning(
                             "LLMRouter structured validation error (%ds cooldown): pool='%s' provider='%s' model='%s': %s",
@@ -622,6 +628,7 @@ class LLMRouter:
                     estimated_tokens=total_est,
                     now_utc=now_ok,
                     policy=policy,
+                    latency_ms=latency_ms,
                 )
                 rem_rpd = self.state.remaining_rpd(
                     model_id, rpd_limit=mspec.rpd, now_utc=now_ok, policy=policy
