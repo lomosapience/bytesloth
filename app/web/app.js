@@ -42,6 +42,8 @@
   const rpOrigNameInput = document.getElementById("rp-orig-name");
   const rpNameInput = document.getElementById("rp-name");
   const rpFallbackSelect = document.getElementById("rp-fallback");
+  const rpStrategySelect = document.getElementById("rp-strategy");
+  const btnResetLlmStats = document.getElementById("btn-reset-llm-stats");
   const rpDescriptionInput = document.getElementById("rp-description");
   const rpModelsSelector = document.getElementById("rp-models-selector");
   const btnSaveRouterPool = document.getElementById("btn-save-router-pool");
@@ -185,6 +187,7 @@
   let selectedPluginId = null;
   let poolRouterCache = null;
   let poolDraftModels = [];
+  let isDraggingPoolModel = false;
   let lastHubSignature = "";
   let lastModelsSignature = "";
   let lastEvolutionSignature = "";
@@ -664,7 +667,7 @@
 
     if (state.models_chain) {
       const modelsSig = JSON.stringify(state.models_chain);
-      if (forceDomRefresh || modelsSig !== lastModelsSignature) {
+      if (!isDraggingPoolModel && (forceDomRefresh || modelsSig !== lastModelsSignature)) {
         lastModelsSignature = modelsSig;
         renderModelsChain(state.models_chain);
       }
@@ -2173,9 +2176,21 @@
           .map((pname) => `<span class="tag">${escapeHtml(pname)}</span>`)
           .join("");
         const errText = m.verified_ok === false ? m.verified_error || m.last_error : m.last_error;
+        const rel = m.reliability || {};
+        const relFailures = Number(rel.failures ?? 0);
+        const failBreakdown = Object.entries(rel.failure_counts || {})
+          .map(([k, v]) => `${k}: ${v}`)
+          .join(", ");
+        const relHistErr =
+          !errText && relFailures > 0 && rel.last_failure_error
+            ? `Last failure (${rel.last_failure_utc || "recent"}): ${rel.last_failure_error}`
+            : "";
         const errLine = errText
-          ? `<div class="date-event-reason vitals-warn">Last error: ${escapeHtml(errText)}</div>`
-          : "";
+          ? `<div class="date-event-reason vitals-warn">Last error: ${escapeHtml(errText)}${failBreakdown ? ` (${escapeHtml(failBreakdown)})` : ""}</div>`
+          : relHistErr
+            ? `<div class="date-event-reason muted">${escapeHtml(relHistErr)}${failBreakdown ? ` [${escapeHtml(failBreakdown)}]` : ""}</div>`
+            : "";
+        const relBadgeHtml = formatReliabilityBadge(m);
         const isExpanded = expandedModelId === mid;
 
         let editorHtml = "";
@@ -2265,6 +2280,7 @@
                   <span class="tag tag-frame">${escapeHtml(m.model_name || mid)}</span>
                   <span class="tag ${statusCls}">${escapeHtml(statusLabel)}</span>
                   ${verifyTag}
+                  ${relBadgeHtml}
                   ${m.supports_vision !== false ? '<span class="tag">vision</span>' : ""}
                 </div>
                 <p class="plugin-desc">
@@ -2679,6 +2695,51 @@
     selectRouterProvider(providerId, "models", modelId);
   }
 
+  function formatLatencyShort(ms) {
+    if (ms == null || Number.isNaN(Number(ms))) return "";
+    const n = Number(ms);
+    return n >= 1000 ? `${(n / 1000).toFixed(1)}s` : `${Math.round(n)}ms`;
+  }
+
+  function formatReliabilityTooltip(m) {
+    const rel = m?.reliability || {};
+    const attempts = Number(rel.attempts ?? 0);
+    if (!attempts) return "Reliability: no runs yet";
+    const parts = [
+      `Reliability: ${rel.successes ?? 0}/${attempts} succeeded (${rel.success_rate_pct ?? 0}% total, ${rel.failure_rate_pct ?? 0}% fail)`,
+    ];
+    if (rel.recent_attempts > 0 && rel.recent_success_rate_pct != null) {
+      parts.push(`Recent (${rel.recent_attempts}): ${rel.recent_success_rate_pct}%`);
+    }
+    if (rel.avg_latency_ms != null) {
+      parts.push(`Avg latency: ${formatLatencyShort(rel.avg_latency_ms)}`);
+    }
+    const counts = Object.entries(rel.failure_counts || {});
+    if (counts.length) {
+      parts.push(`Failures: ${counts.map(([k, v]) => `${k}=${v}`).join(", ")}`);
+    }
+    if (rel.last_failure_error) {
+      parts.push(`Last failure: ${String(rel.last_failure_error).slice(0, 140)}`);
+    }
+    return parts.join(" | ");
+  }
+
+  function formatReliabilityBadge(m, { compact = false } = {}) {
+    const rel = m?.reliability || {};
+    const attempts = Number(rel.attempts ?? 0);
+    const tip = escapeHtml(formatReliabilityTooltip(m));
+    if (!attempts) {
+      return compact ? "" : `<span class="rel-pill rel-untested" title="${tip}">no runs</span>`;
+    }
+    const rate = rel.recent_success_rate_pct ?? rel.success_rate_pct ?? 0;
+    const tier = rel.tier || "untested";
+    if (compact) {
+      return `<span class="rel-pill rel-${escapeHtml(tier)}" title="${tip}">${Math.round(rate)}%</span>`;
+    }
+    const lat = formatLatencyShort(rel.avg_latency_ms);
+    return `<span class="rel-pill rel-${escapeHtml(tier)}" title="${tip}">${Math.round(rate)}% ok (${escapeHtml(rel.successes ?? 0)}/${escapeHtml(attempts)}${lat ? ` &middot; ${escapeHtml(lat)}` : ""})</span>`;
+  }
+
   function renderPoolModelsSelector() {
     if (!rpModelsSelector) return;
     const allModelIds = Object.keys(poolRouterCache?.models || {});
@@ -2696,11 +2757,17 @@
         const m = poolRouterCache.models[mid] || {};
         const checked = selectedSet.has(mid);
         const selIdx = poolDraftModels.indexOf(mid);
+        const gripHtml = checked ? '<span class="drag-grip" aria-hidden="true">&#8942;&#8942;</span>' : "";
+        const rankHtml = checked ? `<span class="pool-rank-num">#${selIdx + 1}</span>` : "";
+        const relHtml = formatReliabilityBadge(m);
         return `
-          <div class="pool-model-pick-row">
+          <div class="pool-model-pick-row" ${checked ? `draggable="true" data-mid="${escapeHtml(mid)}"` : ""}>
             <label class="toggle-label">
+              ${gripHtml}
               <input type="checkbox" class="rp-model-toggle" value="${escapeHtml(mid)}" ${checked ? "checked" : ""} />
+              ${rankHtml}
               <span><code>${escapeHtml(mid)}</code> <span class="muted">(${escapeHtml(m.provider || "")} / ${escapeHtml(m.model_name || mid)})</span></span>
+              ${relHtml}
             </label>
             <div class="btn-row">
               <button type="button" class="btn btn-secondary btn-icon rp-move-model" data-mid="${escapeHtml(mid)}" data-dir="up" ${!checked || selIdx <= 0 ? "disabled" : ""} title="Move Up">&#9650;</button>
@@ -2709,6 +2776,47 @@
           </div>`;
       })
       .join("");
+
+    let draggedDraftMid = null;
+    rpModelsSelector.querySelectorAll('.pool-model-pick-row[draggable="true"]').forEach((row) => {
+      row.addEventListener("dragstart", (e) => {
+        draggedDraftMid = row.dataset.mid || null;
+        isDraggingPoolModel = true;
+        row.classList.add("dragging");
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = "move";
+          e.dataTransfer.setData("text/plain", draggedDraftMid || "");
+        }
+      });
+      row.addEventListener("dragover", (e) => {
+        if (!draggedDraftMid || row.dataset.mid === draggedDraftMid) return;
+        e.preventDefault();
+        row.classList.add("drag-over");
+      });
+      row.addEventListener("dragleave", () => {
+        row.classList.remove("drag-over");
+      });
+      row.addEventListener("drop", (e) => {
+        e.preventDefault();
+        row.classList.remove("drag-over");
+        const targetMid = row.dataset.mid;
+        if (!draggedDraftMid || !targetMid || draggedDraftMid === targetMid) return;
+        const fromIdx = poolDraftModels.indexOf(draggedDraftMid);
+        const toIdx = poolDraftModels.indexOf(targetMid);
+        if (fromIdx < 0 || toIdx < 0) return;
+        const [moved] = poolDraftModels.splice(fromIdx, 1);
+        poolDraftModels.splice(toIdx, 0, moved);
+        draggedDraftMid = null;
+        isDraggingPoolModel = false;
+        renderPoolModelsSelector();
+      });
+      row.addEventListener("dragend", () => {
+        row.classList.remove("dragging");
+        rpModelsSelector.querySelectorAll(".drag-over").forEach((el) => el.classList.remove("drag-over"));
+        draggedDraftMid = null;
+        isDraggingPoolModel = false;
+      });
+    });
 
     rpModelsSelector.querySelectorAll(".rp-model-toggle").forEach((chk) => {
       chk.addEventListener("change", () => {
@@ -2745,6 +2853,7 @@
     rpNameInput.value = "";
     rpNameInput.readOnly = false;
     rpDescriptionInput.value = "";
+    if (rpStrategySelect) rpStrategySelect.value = "priority";
     poolDraftModels = [];
     if (routerPoolFormTitle) routerPoolFormTitle.textContent = "Create / Edit Routing Pool";
     if (btnCancelRouterPool) btnCancelRouterPool.style.display = "none";
@@ -2767,6 +2876,9 @@
         '<option value="">(None &mdash; terminal pool)</option>' +
         candidates.map((n) => `<option value="${escapeHtml(n)}">${escapeHtml(n)}</option>`).join("");
       rpFallbackSelect.value = pool?.fallback_pool || "";
+    }
+    if (rpStrategySelect) {
+      rpStrategySelect.value = pool?.strategy || (poolName === "evolution" ? "priority" : "round_robin");
     }
 
     renderPoolModelsSelector();
@@ -2826,6 +2938,11 @@
             : '<span class="tag">terminal pool</span>';
           let failedPoolModels = 0;
           const failedPoolProviders = [];
+          let visibleRank = 0;
+          const strategyBadge =
+            pool.strategy === "priority"
+              ? '<span class="tag tag-frame" title="Priority order: always tries #1 first and fails over down the list">PRIORITY</span>'
+              : '<span class="tag" title="Round-robin: rotates evenly across models">ROUND-ROBIN</span>';
           const chips = (pool.models || [])
             .map((mid) => {
               const m = modelsMap[mid] || {};
@@ -2836,6 +2953,7 @@
                 }
                 return "";
               }
+              visibleRank += 1;
               const st = m.enabled === false ? "disabled" : m.credentials_ready === false ? "no-key" : m.status || "ready";
               const statusCls =
                 st === "ready"
@@ -2859,14 +2977,18 @@
                   : st === "cooldown" && m.cooldown_remaining_sec > 0
                     ? `${m.cooldown_remaining_sec}s cd`
                     : st;
-              const tipParts = [`Click to configure ${mid} under ${m.provider || "provider"}`];
+              const tipParts = [
+                `Drag to reorder | Click to configure ${mid} under ${m.provider || "provider"}`,
+                formatReliabilityTooltip(m),
+              ];
               if (m.last_error) {
                 tipParts.push(`Last error: ${String(m.last_error).slice(0, 140)}`);
               }
               if (st === "exhausted" && m.exhausted_until_utc) {
                 tipParts.push(`Resets: ${m.exhausted_until_utc}`);
               }
-              return `<button type="button" class="tag router-pool-chip-btn ${statusCls}" data-provider="${escapeHtml(m.provider || "")}" data-model="${escapeHtml(mid)}" title="${escapeHtml(tipParts.join(" | "))}">${escapeHtml(mid)} &middot; ${escapeHtml(rpdStr)}${tpmTag} [${escapeHtml(note)}]</button>`;
+              const relCompact = formatReliabilityBadge(m, { compact: true });
+              return `<button type="button" draggable="true" class="tag router-pool-chip-btn ${statusCls}" data-pool="${escapeHtml(name)}" data-provider="${escapeHtml(m.provider || "")}" data-model="${escapeHtml(mid)}" title="${escapeHtml(tipParts.join(" | "))}"><span class="drag-grip" aria-hidden="true">&#8942;&#8942;</span><span class="pool-rank-num">#${visibleRank}</span>${escapeHtml(mid)} &middot; ${escapeHtml(rpdStr)}${tpmTag} ${relCompact}[${escapeHtml(note)}]</button>`;
             })
             .filter(Boolean)
             .join("") +
@@ -2903,11 +3025,12 @@
                   <div class="plugin-title-row">
                     <h3><code>${escapeHtml(name)}</code></h3>
                     <span class="tag ${readyBadgeCls}" title="${escapeHtml(readyBadgeTitle)}">${escapeHtml(readyCount)}/${escapeHtml(activeCount)} ready</span>
+                    ${strategyBadge}
                     ${fallbackBadge}
                     <span class="tag">${escapeHtml(budget.memory_limit ?? 10)} mem &middot; ${escapeHtml(budget.max_output_tokens ?? 320)} tok &middot; ${escapeHtml(budget.shared_sprite_limit ?? 24)} sprites${thinkTag}</span>
                   </div>
                   ${pool.description ? `<p class="plugin-desc">${escapeHtml(pool.description)}</p>` : ""}
-                  <div class="router-model-chips">${chips || '<span class="muted">No models assigned yet.</span>'}</div>
+                  <div class="router-model-chips" data-pool="${escapeHtml(name)}">${chips || '<span class="muted">No models assigned yet.</span>'}</div>
                 </div>
                 <div class="plugin-actions">
                   <button type="button" class="btn btn-secondary btn-sm btn-edit-router-pool" data-pool="${escapeHtml(name)}">Edit Pool</button>
@@ -2919,9 +3042,73 @@
         })
         .join("");
 
-      llmRouterPools.querySelectorAll(".router-pool-chip-btn").forEach((chip) => {
-        chip.addEventListener("click", () => {
-          openModelFromPoolChip(chip.dataset.provider, chip.dataset.model);
+      llmRouterPools.querySelectorAll(".router-model-chips[data-pool]").forEach((container) => {
+        const poolName = container.dataset.pool;
+        let draggedPool = null;
+        let draggedModelId = null;
+        let wasDragged = false;
+        container.querySelectorAll('.router-pool-chip-btn[draggable="true"]').forEach((chip) => {
+          chip.addEventListener("click", () => {
+            if (wasDragged) return;
+            openModelFromPoolChip(chip.dataset.provider, chip.dataset.model);
+          });
+          chip.addEventListener("dragstart", (e) => {
+            draggedPool = chip.dataset.pool || null;
+            draggedModelId = chip.dataset.model || null;
+            wasDragged = true;
+            isDraggingPoolModel = true;
+            chip.classList.add("dragging");
+            if (e.dataTransfer) {
+              e.dataTransfer.effectAllowed = "move";
+              e.dataTransfer.setData("text/plain", draggedModelId || "");
+            }
+          });
+          chip.addEventListener("dragover", (e) => {
+            if (!draggedModelId || draggedPool !== chip.dataset.pool || chip.dataset.model === draggedModelId) {
+              return;
+            }
+            e.preventDefault();
+            chip.classList.add("drag-over");
+          });
+          chip.addEventListener("dragleave", () => {
+            chip.classList.remove("drag-over");
+          });
+          chip.addEventListener("drop", (e) => {
+            e.preventDefault();
+            chip.classList.remove("drag-over");
+            const targetModelId = chip.dataset.model;
+            if (!draggedModelId || draggedPool !== poolName || !targetModelId || draggedModelId === targetModelId) {
+              return;
+            }
+            const visibleIds = Array.from(
+              container.querySelectorAll('.router-pool-chip-btn[draggable="true"]')
+            ).map((el) => el.dataset.model);
+            const fromIdx = visibleIds.indexOf(draggedModelId);
+            const toIdx = visibleIds.indexOf(targetModelId);
+            if (fromIdx < 0 || toIdx < 0) return;
+            const newOrder = [...visibleIds];
+            const [moved] = newOrder.splice(fromIdx, 1);
+            newOrder.splice(toIdx, 0, moved);
+            isDraggingPoolModel = false;
+            runAction(
+              () =>
+                apiJson(`/api/llm-router/pools/${encodeURIComponent(poolName)}/reorder`, {
+                  method: "POST",
+                  body: JSON.stringify({ models: newOrder }),
+                }),
+              `Reordered '${poolName}' pool (#1: ${newOrder[0]})`
+            );
+          });
+          chip.addEventListener("dragend", () => {
+            chip.classList.remove("dragging");
+            container.querySelectorAll(".drag-over").forEach((el) => el.classList.remove("drag-over"));
+            draggedPool = null;
+            draggedModelId = null;
+            isDraggingPoolModel = false;
+            setTimeout(() => {
+              wasDragged = false;
+            }, 0);
+          });
         });
       });
       llmRouterPools.querySelectorAll(".router-pool-failed-btn").forEach((btn) => {
@@ -3746,6 +3933,9 @@
     }
 
     if (evolutionMetrics) {
+      const lastErrHtml = evo.last_error
+        ? `<span class="tag tag-warn" title="${escapeHtml(evo.last_error)}${evo.last_error_at_iso ? ` (${escapeHtml(evo.last_error_at_iso)})` : ""}"><strong>Last Failed Evolution:</strong> ${escapeHtml(String(evo.last_error).slice(0, 180))}</span>`
+        : "";
       evolutionMetrics.innerHTML = `
         <span><strong>Schedule:</strong> Daily at ${String(evo.scheduled_hour ?? 23).padStart(2, "0")}:00</span>
         <span><strong>Transitions:</strong> ${escapeHtml(m.total_transitions ?? 0)}</span>
@@ -3756,6 +3946,7 @@
         <span><strong>Snapshots:</strong> ${escapeHtml(evo.snapshots_today ?? 0)} / ${escapeHtml(evo.max_snapshots_per_day ?? 4)}</span>
         <span><strong>Top Loop:</strong> ${escapeHtml(topTransStr)}</span>
         <span><strong>Top Plugins:</strong> ${escapeHtml(topPlugins)}</span>
+        ${lastErrHtml}
       `;
     }
 
@@ -4739,7 +4930,14 @@
   if (btnGenerateProposal) {
     btnGenerateProposal.addEventListener("click", () => {
       runAction(
-        () => apiJson("/api/evolution/propose", { method: "POST" }),
+        async () => {
+          try {
+            return await apiJson("/api/evolution/propose", { method: "POST" });
+          } catch (err) {
+            await syncAll({ forceDomRefresh: true });
+            throw err;
+          }
+        },
         "Generated new daily evolution proposal!",
         { button: btnGenerateProposal, busyLabel: "Generating..." }
       );
@@ -4915,6 +5113,16 @@
     });
   }
 
+  if (btnResetLlmStats) {
+    btnResetLlmStats.addEventListener("click", () => {
+      runAction(
+        () => apiJson("/api/llm-router/stats/reset", { method: "POST" }),
+        "Cleared historical model reliability stats",
+        { button: btnResetLlmStats, busyLabel: "Resetting..." }
+      );
+    });
+  }
+
   if (btnNewRouterPool) {
     btnNewRouterPool.addEventListener("click", () => openRouterPoolForm(null));
   }
@@ -4938,6 +5146,7 @@
             body: JSON.stringify({
               models: poolDraftModels,
               weights: keptWeights,
+              strategy: rpStrategySelect?.value || null,
               fallback_pool: rpFallbackSelect?.value || null,
               description: rpDescriptionInput?.value.trim() || "",
             }),

@@ -153,6 +153,7 @@
             <span class="tag tag-llm" id="models-active-pill">Active: --</span>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-reload-llm-router">Reload Config</button>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-toggle-yaml-editor">Edit YAML</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-reset-llm-stats" title="Clear historical per-model success/failure reliability stats">Reset Stats</button>
             <button type="button" class="btn btn-ghost btn-sm" id="btn-reset-llm-router" style="display:none">Reset to Default</button>
           </div>
         </div>
@@ -197,13 +198,20 @@
                 <option value="">(None &mdash; terminal pool)</option>
               </select>
             </div>
+            <div class="form-row">
+              <label for="rp-strategy">Routing Strategy</label>
+              <select id="rp-strategy">
+                <option value="priority">Priority Order (always try #1 first, failover down list)</option>
+                <option value="round_robin">Round-Robin (rotate evenly across models)</option>
+              </select>
+            </div>
             <div class="form-row" style="grid-column: 1 / -1;">
               <label for="rp-description">Description</label>
               <input type="text" id="rp-description" placeholder="What capability or cadence tier this pool serves" />
             </div>
           </div>
           <div class="form-row">
-            <label>Models in Pool <span class="muted">(order controls round-robin sequence)</span></label>
+            <label>Models in Pool <span class="muted">(drag rows or use arrows to reorder; #1 runs first in Priority mode)</span></label>
             <div id="rp-models-selector" class="pool-models-selector"></div>
           </div>
           <div class="btn-row" style="margin-top:10px;">

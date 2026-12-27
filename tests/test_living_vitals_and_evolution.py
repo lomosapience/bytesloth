@@ -7,9 +7,17 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pytest
+
 from app.config import Settings
 from app.core.brain import BehaviorLogStore
-from app.core.evolution import EvolutionEngine, compute_vitals_telemetry
+from app.core.evolution import (
+    EvolutionEngine,
+    EvolutionProposalOutput,
+    EvolutionUnavailableError,
+    compute_vitals_telemetry,
+)
+from app.core.model_router import LLMCompletionResult
 from app.core.soul import SoulEngine
 
 
@@ -177,9 +185,52 @@ def test_vitals_telemetry_and_vitals_evolution_proposal(tmp_path: Path) -> None:
     assert any("fitness flat" in s for s in vtel["saturated_or_flat_stats"])
     assert vtel["top_stat_movers"][0]["action"] == "tarantino_fan/pulp_fiction"
 
-    # EvolutionEngine local fallback should recognize the vital gap and emit a `vitals_evolution` proposal!
+    # EvolutionEngine must NOT generate a local fallback proposal when no LLM is available
     log_store = BehaviorLogStore(cfg.data_path / "behavior_log.jsonl")
-    evo = EvolutionEngine(cfg, log_store, soul=soul)
+    evo_offline = EvolutionEngine(cfg, log_store, soul=soul)
+    with pytest.raises(EvolutionUnavailableError):
+        asyncio.run(
+            evo_offline.generate_proposal(
+                installed_plugins=[
+                    {"id": "tarantino_fan", "priority": 40, "enabled": True, "sprites": {"pulp_fiction": "suit"}}
+                ],
+                now_local=datetime(2026, 12, 18, 21, 0),
+            )
+        )
+
+    # With an LLM router, vitals_telemetry is fed into the prompt and the LLM proposal is persisted
+    captured: dict[str, str] = {}
+
+    class _FakeRouter:
+        def has_enabled_providers(self) -> bool:
+            return True
+
+        def get_pool_budget(self, pool: str):
+            from app.core.llm_router.config import DEFAULT_POOL_BUDGETS
+
+            return DEFAULT_POOL_BUDGETS[pool]
+
+        async def generate_structured(self, schema_cls, *, user_prompt: str, **kwargs):
+            captured["user_prompt"] = user_prompt
+            return LLMCompletionResult(
+                parsed=EvolutionProposalOutput(
+                    tier="code",
+                    category="vitals_evolution",
+                    target_scope="registry",
+                    title="Rebalance vitals for tarantino_fan",
+                    inspired_by=["tarantino_fan unmapped", "fitness flat"],
+                    observations=["tarantino_fan had no explicit stat_deltas.", "fitness remained flat."],
+                    expected_impact="Keeps living vitals responsive.",
+                    agy_prompt="Add stat_deltas for tarantino_fan.",
+                ),
+                provider_id="pool:mock",
+                provider_name="mock (evolution)",
+                provider_type="openai_compatible",
+                model="mock-evo",
+                latency_ms=30,
+            )
+
+    evo = EvolutionEngine(cfg, log_store, model_router=_FakeRouter(), soul=soul)
     proposal = asyncio.run(
         evo.generate_proposal(
             installed_plugins=[
@@ -189,7 +240,9 @@ def test_vitals_telemetry_and_vitals_evolution_proposal(tmp_path: Path) -> None:
         )
     )
     assert proposal.category == "vitals_evolution"
-    assert "tarantino_fan" in " ".join(proposal.inspired_by) or "vitals" in proposal.title.lower()
+    assert proposal.used_llm is True
+    assert "tarantino_fan" in captured["user_prompt"]
+    assert "fitness flat" in captured["user_prompt"]
 
 
 def test_local_plugin_mappings_custom_stats_and_tapered_recovery_curves(tmp_path: Path) -> None:

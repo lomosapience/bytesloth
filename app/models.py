@@ -380,12 +380,19 @@ class RouterModelUpsertRequest(BaseModel):
 
 
 class RouterPoolUpsertRequest(BaseModel):
-    """Create or update a routing pool and its model list/weights/fallback."""
+    """Create or update a routing pool and its model list/weights/strategy/fallback."""
 
     models: list[str] = Field(default_factory=list)
     weights: dict[str, int] = Field(default_factory=dict)
+    strategy: Literal["round_robin", "priority"] | None = None
     fallback_pool: str | None = None
     description: str = Field(default="", max_length=240)
+
+
+class RouterPoolReorderRequest(BaseModel):
+    """Reorder the model list of an existing routing pool without altering other fields."""
+
+    models: list[str] = Field(min_length=1)
 
 
 class RouterYamlUpdateRequest(BaseModel):

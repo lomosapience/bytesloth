@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 
 from app.config import Settings, get_settings
+from app.core.evolution import EvolutionUnavailableError
 from app.core.service import ByteSlothService
 from app.models import (
     AddMemoryRequest,
@@ -33,6 +34,7 @@ from app.models import (
     RotationConfigRequest,
     RouterFetchModelsRequest,
     RouterModelUpsertRequest,
+    RouterPoolReorderRequest,
     RouterPoolUpsertRequest,
     RouterProbeDiscoveredRequest,
     RouterProviderUpsertRequest,
@@ -517,7 +519,10 @@ def create_app(
 
     @app.post("/api/evolution/propose")
     async def trigger_evolution_proposal() -> dict[str, Any]:
-        proposal = await app.state.service.generate_evolution_proposal()
+        try:
+            proposal = await app.state.service.generate_evolution_proposal()
+        except EvolutionUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         return {"proposal": proposal}
 
     @app.patch("/api/evolution/proposals/{proposal_id}")
@@ -814,6 +819,41 @@ def create_app(
         return {
             "ok": True,
             "pool_name": pool_name,
+            "pool_router": status,
+            "chain": router.get_chain_payload(),
+        }
+
+    @app.post("/api/llm-router/pools/{pool_name}/reorder")
+    async def reorder_llm_router_pool(
+        pool_name: str, req: RouterPoolReorderRequest
+    ) -> dict[str, Any]:
+        router = app.state.service.model_router
+        try:
+            status = router.reorder_router_pool(pool_name, req.models)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "ok": True,
+            "pool_name": pool_name,
+            "pool_router": status,
+            "chain": router.get_chain_payload(),
+        }
+
+    @app.post("/api/llm-router/stats/reset")
+    async def reset_llm_router_stats(
+        model_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        router = app.state.service.model_router
+        try:
+            status = router.reset_router_reliability_stats(model_id=model_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "ok": True,
             "pool_router": status,
             "chain": router.get_chain_payload(),
         }

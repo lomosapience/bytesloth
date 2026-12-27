@@ -2333,3 +2333,67 @@ textarea:focus {
   margin: 12px 0;
   font-size: 0.8rem;
 }
+
+/* Pool Drag-and-Drop Reordering & Reliability Pills */
+.drag-grip {
+  cursor: grab;
+  opacity: 0.55;
+  user-select: none;
+  margin-right: 4px;
+  font-weight: 700;
+  letter-spacing: -1px;
+}
+
+.pool-rank-num {
+  font-weight: 700;
+  opacity: 0.85;
+  margin-right: 4px;
+  font-size: 0.72rem;
+}
+
+.router-pool-chip-btn[draggable="true"],
+.pool-model-pick-row[draggable="true"] {
+  cursor: grab;
+}
+
+.router-pool-chip-btn.dragging,
+.pool-model-pick-row.dragging {
+  opacity: 0.4;
+}
+
+.router-pool-chip-btn.drag-over,
+.pool-model-pick-row.drag-over {
+  outline: 2px dashed #58a6ff;
+  outline-offset: 2px;
+}
+
+.rel-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 0.72rem;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.rel-high {
+  background: rgba(63, 185, 80, 0.16);
+  color: #3fb950;
+}
+
+.rel-medium {
+  background: rgba(210, 153, 34, 0.18);
+  color: #d29922;
+}
+
+.rel-low {
+  background: rgba(248, 81, 73, 0.16);
+  color: #f85149;
+}
+
+.rel-untested {
+  border: 1px solid var(--border);
+  color: var(--muted);
+}

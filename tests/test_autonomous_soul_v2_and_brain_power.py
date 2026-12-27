@@ -289,7 +289,53 @@ def test_rolling_offline_deck_reservoir_and_autonomous_soul_evolution_proposal(t
     assert metrics["fallback_ratio"] == 1.0
     assert metrics["offline_caption_diversity"] < 0.5
 
-    evo = EvolutionEngine(cfg, log_store, model_router=None, soul=soul)
+    from app.core.evolution import EvolutionProposalOutput, EvolutionUnavailableError
+    from app.core.model_router import LLMCompletionResult
+    import pytest
+
+    # Without any LLM provider, Evolution refuses to emit a local fallback proposal
+    evo_offline = EvolutionEngine(cfg, log_store, model_router=None, soul=soul)
+    with pytest.raises(EvolutionUnavailableError):
+        asyncio.run(
+            evo_offline.generate_proposal(
+                installed_plugins=[],
+                now_local=datetime(2026, 12, 17, 23, 0, tzinfo=timezone.utc),
+            )
+        )
+
+    # With an LLM router, offline_fallback_decisions & autonomous_soul_health reach the LLM prompt
+    captured: dict[str, str] = {}
+
+    class _FakeRouter:
+        def has_enabled_providers(self) -> bool:
+            return True
+
+        def get_pool_budget(self, pool: str):
+            from app.core.llm_router.config import DEFAULT_POOL_BUDGETS
+
+            return DEFAULT_POOL_BUDGETS[pool]
+
+        async def generate_structured(self, schema_cls, *, user_prompt: str, **kwargs):
+            captured["user_prompt"] = user_prompt
+            return LLMCompletionResult(
+                parsed=EvolutionProposalOutput(
+                    tier="code",
+                    category="autonomous_soul",
+                    target_scope="registry",
+                    title="Enrich Autonomous Soul offline variety",
+                    inspired_by=["6 repetitive offline fallback cycles"],
+                    observations=["Offline caption diversity fell below 0.5."],
+                    expected_impact="Improves offline rotation quality.",
+                    agy_prompt="Expand offline deck templates.",
+                ),
+                provider_id="pool:mock",
+                provider_name="mock (evolution)",
+                provider_type="openai_compatible",
+                model="mock-evo",
+                latency_ms=25,
+            )
+
+    evo = EvolutionEngine(cfg, log_store, model_router=_FakeRouter(), soul=soul)
     prop = asyncio.run(
         evo.generate_proposal(
             installed_plugins=[],
@@ -297,7 +343,9 @@ def test_rolling_offline_deck_reservoir_and_autonomous_soul_evolution_proposal(t
         )
     )
     assert prop.category == "autonomous_soul"
-    assert "Autonomous Soul" in prop.title
+    assert prop.used_llm is True
+    assert '"offline_fallback_decisions":6' in captured["user_prompt"]
+    assert "autonomous_soul_health" in captured["user_prompt"]
 
 
 def test_evolved_persona_black_coffee_late_night_and_holiday_anti_cliche(tmp_path: Path) -> None:

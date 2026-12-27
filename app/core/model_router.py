@@ -245,6 +245,7 @@ class ModelRouter:
         self._active_provider_name: str = ""
         self._active_model: str = ""
         self._using_fallback: bool = True
+        self._last_pool_errors: dict[str, str] = {}
 
         self.pool_router: LLMRouter | None = pool_router or self._init_pool_router()
         self._load_or_seed()
@@ -556,7 +557,10 @@ class ModelRouter:
     ) -> dict[str, Any]:
         pname = self._validate_router_slug(pool_name, "pool name")
         cfg = self._clone_pool_router_config()
+        existing_models = list(cfg.pools[pname].models) if pname in cfg.pools else []
         existing_budget = cfg.pools[pname].budget if pname in cfg.pools else None
+        existing_strategy = cfg.pools[pname].strategy if pname in cfg.pools else None
+        eff_strategy = req.strategy if req.strategy is not None else existing_strategy
         dedup_models = list(dict.fromkeys(m.strip() for m in req.models if m and m.strip()))
         fb = req.fallback_pool.strip() if req.fallback_pool else None
         if fb == "":
@@ -565,10 +569,51 @@ class ModelRouter:
             models=dedup_models,
             weights=dict(req.weights),
             fallback_pool=fb,
+            strategy=eff_strategy,
             budget=existing_budget,
             description=req.description.strip(),
         )
-        return self._save_and_reload_pool_router(cfg)
+        status = self._save_and_reload_pool_router(cfg)
+        if dedup_models != existing_models and self.pool_router is not None:
+            self.pool_router.state.set_pool_cursor(pname, 0)
+            status = self.get_pool_router_status() or status
+        return status
+
+    def reorder_router_pool(
+        self, pool_name: str, ordered_models: list[str]
+    ) -> dict[str, Any]:
+        """Reorder models inside `pool_name`, preserving any hidden/omitted members at the end."""
+        cfg = self._clone_pool_router_config()
+        if pool_name not in cfg.pools:
+            raise KeyError(f"Unknown router pool: {pool_name!r}")
+        current = list(cfg.pools[pool_name].models)
+        current_set = set(current)
+        reordered: list[str] = []
+        seen: set[str] = set()
+        for raw_mid in ordered_models:
+            mid = str(raw_mid or "").strip()
+            if mid and mid in current_set and mid not in seen:
+                reordered.append(mid)
+                seen.add(mid)
+        for mid in current:
+            if mid not in seen:
+                reordered.append(mid)
+                seen.add(mid)
+        cfg.pools[pool_name].models = reordered
+        status = self._save_and_reload_pool_router(cfg)
+        if self.pool_router is not None:
+            self.pool_router.state.set_pool_cursor(pool_name, 0)
+            status = self.get_pool_router_status() or status
+        return status
+
+    def reset_router_reliability_stats(self, model_id: str | None = None) -> dict[str, Any]:
+        """Clear historical per-model reliability stats without resetting RPD or verification flags."""
+        if self.pool_router is None:
+            raise ValueError("Pool router is disabled.")
+        if model_id is not None and model_id not in self.pool_router.config.models:
+            raise KeyError(f"Unknown router model: {model_id!r}")
+        self.pool_router.state.reset_reliability_stats(model_id)
+        return self.get_pool_router_status() or {}
 
     def delete_router_pool(self, pool_name: str) -> dict[str, Any]:
         cfg = self._clone_pool_router_config()
@@ -1464,6 +1509,9 @@ class ModelRouter:
             logger.warning("Pool router exhausted for plain generate (pool='%s'): %s", pool, exc)
             return None
 
+    def get_last_pool_error(self, pool: str) -> str | None:
+        return self._last_pool_errors.get(pool)
+
     async def _try_pool_router_structured(
         self,
         schema_cls: type[TModel],
@@ -1500,6 +1548,8 @@ class ModelRouter:
                 image_bytes=image_bytes,
                 image_mime=image_mime,
             )
+            self._last_pool_errors.pop(eff_pool, None)
+            self._last_pool_errors.pop(pool, None)
             self._active_provider_id = f"pool:{resp.provider_id}"
             self._active_provider_name = f"{resp.provider_id} ({resp.resolved_pool})"
             self._active_model = resp.model_id
@@ -1513,6 +1563,8 @@ class ModelRouter:
                 latency_ms=resp.latency_ms,
             )
         except RouterExhaustedError as exc:
+            self._last_pool_errors[eff_pool] = str(exc)
+            self._last_pool_errors[pool] = str(exc)
             logger.warning("Config-driven LLMRouter exhausted for pool '%s': %s", eff_pool, exc)
             return None
 
@@ -1530,6 +1582,8 @@ class ModelRouter:
         pool: str | None = None,
     ) -> LLMCompletionResult | None:
         """Route across local/priority providers and the config-driven pool router with circuit-breaker failover."""
+        target_pool = pool or "pulse"
+        legacy_errors: list[str] = []
         ordered = sorted(
             (p for p in self._providers if p.enabled),
             key=lambda p: (p.priority, p.id),
@@ -1558,6 +1612,7 @@ class ModelRouter:
                     timeout_sec=eff_timeout,
                 )
                 latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+                self._last_pool_errors.pop(target_pool, None)
                 self._mark_success(provider, latency_ms)
                 return LLMCompletionResult(
                     parsed=parsed,
@@ -1569,6 +1624,7 @@ class ModelRouter:
                 )
             except Exception as exc:
                 err_msg = f"{type(exc).__name__}: {exc}"
+                legacy_errors.append(f"{provider.name} [{provider.model}]: {err_msg}")
                 logger.warning(
                     "Provider '%s' (%s, priority %d) failed; entering cooldown: %s",
                     provider.name,
@@ -1581,7 +1637,7 @@ class ModelRouter:
         # 2. Route through the config-driven pool router (round-robin, TPM guard, 429 RPD/RPM breaker, fallback_pool)
         pool_result = await self._try_pool_router_structured(
             schema_cls,
-            pool=pool or "pulse",
+            pool=target_pool,
             system_instruction=system_instruction,
             user_prompt=user_prompt,
             temperature=temperature,
@@ -1623,6 +1679,7 @@ class ModelRouter:
                     image_mime=image_mime,
                 )
                 latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+                self._last_pool_errors.pop(target_pool, None)
                 self._mark_success(provider, latency_ms)
                 return LLMCompletionResult(
                     parsed=parsed,
@@ -1634,6 +1691,7 @@ class ModelRouter:
                 )
             except Exception as exc:
                 err_msg = f"{type(exc).__name__}: {exc}"
+                legacy_errors.append(f"{provider.name} [{provider.model}]: {err_msg}")
                 logger.warning(
                     "Provider '%s' (%s, priority %d) failed; entering %ds cooldown: %s",
                     provider.name,
@@ -1644,5 +1702,8 @@ class ModelRouter:
                 )
                 self._mark_failure(provider, err_msg, cooldown=True)
 
-        self.mark_fallback_active()
+        if target_pool not in self._last_pool_errors and legacy_errors:
+            self._last_pool_errors[target_pool] = "; ".join(legacy_errors[-4:])
+        if pool != "evolution":
+            self.mark_fallback_active()
         return None

@@ -7,7 +7,7 @@ import os
 import re
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
@@ -211,6 +211,14 @@ class PoolSpec(BaseModel):
         default=None,
         description="Optional next pool name if all models in this pool are unavailable/exhausted.",
     )
+    strategy: Literal["round_robin", "priority"] | None = Field(
+        default=None,
+        description=(
+            "Model selection strategy: 'priority' always starts from index 0; "
+            "'round_robin' rotates across calls. Defaults to 'priority' for 'evolution' "
+            "and 'round_robin' for other pools."
+        ),
+    )
     budget: PoolBudget | None = Field(
         default=None,
         description="Optional per-pool prompt depth & token budget overriding built-in tier defaults.",
@@ -333,6 +341,12 @@ class LLMRouterConfig(BaseModel):
         if pspec is not None and pspec.budget is not None:
             return pspec.budget
         return DEFAULT_POOL_BUDGETS.get(pool_name, PoolBudget())
+
+    def effective_pool_strategy(self, pool_name: str) -> Literal["round_robin", "priority"]:
+        pspec = self.pools.get(pool_name)
+        if pspec is not None and pspec.strategy is not None:
+            return pspec.strategy
+        return "priority" if pool_name == "evolution" else "round_robin"
 
 
 def load_router_config(path: Path) -> LLMRouterConfig:

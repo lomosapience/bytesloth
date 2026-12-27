@@ -37,6 +37,11 @@ from app.models import HistoryEntry, sanitize_caption
 
 logger = logging.getLogger(__name__)
 
+
+class EvolutionUnavailableError(RuntimeError):
+    """Raised when no LLM provider can generate an evolution proposal (local fallback disabled)."""
+
+
 EVOLUTION_SYSTEM_PROMPT = """You are ByteSloth's lead character & behavioral evolution architect (250x122 1-bit e-ink companion, Raspberry Pi Zero 2 W, Python/FastAPI).
 
 Goal: evolve ByteSloth's **behavioral variability** and **living parameters** from lived experience (Soul vitals/traits/custom_stats, core memories, episodic notes, transition loops, boredom streaks, underused sprites, daily snapshots).
@@ -1080,115 +1085,6 @@ class EvolutionEngine:
             "autonomous_soul_health": self.soul.get_autonomous_health_summary(),
         }
 
-    def _fallback_proposal(
-        self,
-        day_key: str,
-        metrics: dict[str, Any],
-        snap_count: int,
-        reason: str,
-        soul_snapshot: dict[str, Any] | None = None,
-    ) -> EvolutionProposalOutput:
-        top_plugin = metrics.get("dominant_plugin") or next(iter(metrics.get("top_plugins", {})), "core_hoodie")
-        dom_pct = metrics.get("dominant_plugin_pct", 0)
-        streak_em = metrics.get("longest_same_emotion") or f"{top_plugin}/idle"
-        streak_len = metrics.get("longest_same_emotion_streak", 0)
-        inspired: list[str] = []
-        if dom_pct >= 45:
-            inspired.append(f"Dominance: `{top_plugin}` took {dom_pct}% of transitions today")
-        if streak_len >= 2:
-            inspired.append(f"Streak: `{streak_em}` repeated {streak_len}x in a row")
-        memories = (soul_snapshot or {}).get("core_memories") or []
-        if memories:
-            inspired.append(f"Memory: {memories[0]['text']}")
-        plugin_signals = self._collect_plugin_signals(limit=4)
-        for sig in plugin_signals:
-            fb = sig.get("feedback_signal") or sig.get("user_message") or sig.get("summary")
-            if fb:
-                prefix = str(sig.get("signal_label") or "Direct Chat")
-                inspired.insert(0, f"{prefix}: {str(fb)[:110]}")
-                break
-        if not inspired:
-            inspired.append(f"Daily review on {day_key} ({metrics.get('total_transitions', 0)} transitions)")
-
-        fallback_ratio = float(metrics.get("fallback_ratio", 0.0) or 0.0)
-        offline_decisions = int(metrics.get("offline_fallback_decisions", 0) or 0)
-        offline_div = float(metrics.get("offline_caption_diversity", 1.0) or 1.0)
-        if offline_decisions >= 4 and fallback_ratio >= 0.5 and offline_div < 0.7:
-            inspired.insert(
-                0,
-                f"Autonomous Soul handled {int(round(fallback_ratio * 100))}% of cycles with {int(round(offline_div * 100))}% offline caption diversity",
-            )
-            return EvolutionProposalOutput(
-                category="autonomous_soul",
-                target_scope="registry",
-                title="Enrich On-Device Autonomous Soul offline variety & memory recall",
-                inspired_by=inspired[:3],
-                observations=[
-                    f"On-Device Autonomous Soul handled {offline_decisions}/{metrics.get('total_transitions', 0)} non-sleep cycles on {day_key}.",
-                    f"Offline caption diversity dropped to {offline_div:.2f} (boredom score {metrics.get('boredom_score', 0)}/100).",
-                    f"Generated locally ({reason}) without burning external tokens.",
-                ],
-                expected_impact="Makes ByteSloth feel far more alive and context-aware during LLM outages or local-only runs without extra RAM.",
-                agy_prompt=(
-                    "Upgrade ByteSloth's On-Device Autonomous Soul in `app/core/soul.py` and `app/core/brain.py`:\n"
-                    f"1. Add fresh local telemetry-aware caption templates around `{top_plugin}` and recent core memories.\n"
-                    "2. Expand `choose_offline_emotion()` and `compose_offline_caption()` so repeated offline cycles rotate naturally across moods.\n"
-                    "3. Keep all captions <= 70 plain ASCII chars (no emojis) and Pi Zero 2 W RAM under 150 MB.\n"
-                    "4. Verify with `pytest`."
-                ),
-            )
-
-        vtel = (soul_snapshot or {}).get("vitals_telemetry") or {}
-        flat_stats = list(vtel.get("saturated_or_flat_stats") or [])
-        unmapped = list(vtel.get("unmapped_active_plugins") or [])
-        if flat_stats or unmapped:
-            vital_trigger = (
-                f"Unmapped active plugins without stat_deltas: {', '.join(unmapped[:3])}"
-                if unmapped
-                else f"Vital imbalance detected: {', '.join(flat_stats[:2])}"
-            )
-            inspired.insert(0, vital_trigger)
-            return EvolutionProposalOutput(
-                category="vitals_evolution",
-                target_scope="registry",
-                title="Rebalance ByteSloth living vitals and action stat deltas",
-                inspired_by=inspired[:3],
-                observations=[
-                    vital_trigger,
-                    f"Analyzed {vtel.get('episodes_analyzed', 0)} recent soul episodes on {day_key}.",
-                    f"Generated locally ({reason}) without burning external tokens.",
-                ],
-                expected_impact="Keeps Sloth's restfulness, fitness, mood, stress, and custom vitals responsive to daily actions instead of stalling.",
-                agy_prompt=(
-                    "Evolve ByteSloth's living vital parameters in `app/core/soul.py` and active plugins:\n"
-                    f"1. Address observed vital telemetry: {vital_trigger}.\n"
-                    "2. Tune `apply_action_effects()` decay/recovery rates or add explicit `stat_deltas` to unmapped plugins.\n"
-                    "3. Optionally register a fitting new custom stat via `SoulEngine.register_custom_stat(...)` if memories support it.\n"
-                    "4. Keep Pi Zero 2 W RAM under 150 MB and verify with `pytest`."
-                ),
-            )
-
-        return EvolutionProposalOutput(
-            category="new_behavior",
-            target_scope="registry",
-            title=f"Add fresh mood variability around {top_plugin}",
-            inspired_by=inspired[:3],
-            observations=[
-                f"Recorded {metrics.get('total_transitions', 0)} transitions on {day_key} (boredom score {metrics.get('boredom_score', 0)}/100).",
-                f"Most frequent plugin was `{top_plugin}` ({dom_pct}% share; {snap_count} screen snapshot(s) captured).",
-                f"Generated locally ({reason}) without burning external tokens.",
-            ],
-            expected_impact="Breaks up repeated moods with fresh follow-up habits and visual poses so ByteSloth stays lively across long days.",
-            agy_prompt=(
-                f"Follow `.agent/skills/create-bytesloth-plugin/SKILL.md` and "
-                f"`.agent/skills/slice-character-sprites/SKILL.md` to add behavioral variability around `{top_plugin}`:\n"
-                f"1. Add 2 new contrasting follow-up moods or a cooldown/rotation rule in `plugins/{top_plugin}/provider.py`.\n"
-                f"2. Generate 4-frame `100x102` 1-bit animated sprites via `scripts/slice_sprites.py` + `scripts/generate_anim_frames.py`.\n"
-                f"3. Refine `persona_hint` so captions stay <= 70 plain ASCII chars with fresh variety.\n"
-                f"4. Verify with `pytest` and inspect `_preview_grid.png`."
-            ),
-        )
-
     def _collect_plugin_signals(self, limit: int = 10) -> list[dict[str, Any]]:
         if self._signal_provider is None:
             return []
@@ -1323,10 +1219,14 @@ class EvolutionEngine:
         )
 
         used_llm = False
-        model_used = "autonomous-soul"
+        model_used = ""
         parsed: EvolutionProposalOutput | None = None
 
-        if self.model_router is not None and self.model_router.has_enabled_providers():
+        if self.model_router is not None:
+            if not self.model_router.has_enabled_providers():
+                raise EvolutionUnavailableError(
+                    "No enabled LLM providers are configured for Evolution."
+                )
             logger.info(
                 "Evolution prompt prepared: %d chars (~%d est tokens, %d signals)",
                 len(prompt_text),
@@ -1348,53 +1248,57 @@ class EvolutionEngine:
                 used_llm = True
                 model_used = f"{res.provider_name} [{res.model}]"
             else:
-                parsed = self._fallback_proposal(
-                    day_key, metrics, snap_count, "all providers offline", soul_snapshot
+                detail = (
+                    self.model_router.get_last_pool_error("evolution")
+                    if hasattr(self.model_router, "get_last_pool_error")
+                    else None
                 )
-                model_used = "autonomous-soul"
+                msg = detail or "All configured LLM providers failed or timed out for pool 'evolution'."
+                logger.warning("Evolution proposal aborted (no local fallback): %s", msg)
+                raise EvolutionUnavailableError(msg)
         else:
             api_key = self.settings.gemini_api_key.strip()
-            if api_key:
-                try:
-                    from google import genai
-                    from google.genai import types
+            if not api_key:
+                raise EvolutionUnavailableError(
+                    "No LLM provider or Gemini API key configured for Evolution."
+                )
+            try:
+                from google import genai
+                from google.genai import types
 
-                    client = genai.Client(api_key=api_key)
-                    contents: list[Any] = [prompt_text]
-                    if sheet_png is not None:
-                        contents.append(
-                            types.Part.from_bytes(data=sheet_png, mime_type="image/png")
-                        )
+                client = genai.Client(api_key=api_key)
+                contents: list[Any] = [prompt_text]
+                if sheet_png is not None:
+                    contents.append(
+                        types.Part.from_bytes(data=sheet_png, mime_type="image/png")
+                    )
 
-                    response = await asyncio.to_thread(
-                        client.models.generate_content,
-                        model=self.settings.gemini_model,
-                        contents=contents,
-                        config=types.GenerateContentConfig(
-                            system_instruction=EVOLUTION_SYSTEM_PROMPT,
-                            response_mime_type="application/json",
-                            response_schema=EvolutionProposalOutput,
-                            temperature=0.88,
-                            max_output_tokens=800,
-                        ),
-                    )
-                    parsed = getattr(response, "parsed", None)
-                    if parsed is None and response.text:
-                        parsed = EvolutionProposalOutput.model_validate_json(response.text.strip())
-                    if parsed is not None:
-                        used_llm = True
-                        model_used = self.settings.gemini_model
-                except Exception as exc:
-                    logger.warning("Evolution proposal Gemini call failed: %s", exc)
-                    parsed = self._fallback_proposal(
-                        day_key, metrics, snap_count, type(exc).__name__, soul_snapshot
-                    )
-                    model_used = "fallback-on-error"
+                response = await asyncio.to_thread(
+                    client.models.generate_content,
+                    model=self.settings.gemini_model,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        system_instruction=EVOLUTION_SYSTEM_PROMPT,
+                        response_mime_type="application/json",
+                        response_schema=EvolutionProposalOutput,
+                        temperature=0.88,
+                        max_output_tokens=800,
+                    ),
+                )
+                parsed = getattr(response, "parsed", None)
+                if parsed is None and response.text:
+                    parsed = EvolutionProposalOutput.model_validate_json(response.text.strip())
+                if parsed is not None:
+                    used_llm = True
+                    model_used = self.settings.gemini_model
+            except Exception as exc:
+                logger.warning("Evolution proposal Gemini call failed (no local fallback): %s", exc)
+                raise EvolutionUnavailableError(
+                    f"Evolution LLM call failed ({type(exc).__name__}): {exc}"
+                ) from exc
 
         if parsed is None:
-            parsed = self._fallback_proposal(
-                day_key, metrics, snap_count, "no LLM provider", soul_snapshot
-            )
+            raise EvolutionUnavailableError("Evolution LLM returned an empty proposal.")
 
         tier = parsed.tier
         auto_patch = parsed.auto_patch if tier == "micro" else None

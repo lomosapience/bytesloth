@@ -225,6 +225,7 @@ models:
 pools:
   evolution:
     description: "Daily reflection & evolution right after quota reset"
+    strategy: priority
     models:
       - gemini-4-hydrogen
       - gemini-helium

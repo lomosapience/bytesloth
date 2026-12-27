@@ -25,10 +25,12 @@ from app.core.evolution import (
     AutoPatchSpec,
     EvolutionEngine,
     EvolutionProposalOutput,
+    EvolutionUnavailableError,
     SnapshotSampler,
     compute_daily_metrics,
     sanitize_auto_patch_against_plugins,
 )
+from app.core.model_router import LLMCompletionResult
 from app.core.plugin_manager import PluginManager
 from app.core.service import ByteSlothService
 from app.main import create_app
@@ -342,12 +344,46 @@ def test_wishes_crud_consumption_dismissal_reasons_and_impact_scoring(tmp_path: 
         w_keep = client.post("/api/evolution/wishes", json={"text": "More late-night Stockholm cinema humor"}).json()["wish"]
         assert w_keep["status"] == "active"
 
-        # 2. Generate proposal -> attaches wish_ids and marks wish consumed!
+        # 2. Failed evolution (no LLM -> 503) must NOT consume wishes and must expose last_error
+        r_fail = client.post("/api/evolution/propose")
+        assert r_fail.status_code == 503
+        wishes_after_fail = client.get("/api/evolution/wishes").json()["wishes"]
+        still_active = next(w for w in wishes_after_fail if w["id"] == w_keep["id"])
+        assert still_active["status"] == "active"
+        assert still_active["consumed_by_proposal_id"] is None
+        evo_after_fail = client.get("/api/evolution").json()
+        assert evo_after_fail["last_error"]
+        assert evo_after_fail["last_error_at_iso"]
+
+        # 3. Successful LLM evolution -> attaches wish_ids, marks wish consumed, and clears last_error
+        async def _fake_generate(schema_cls, **kwargs):
+            return LLMCompletionResult(
+                parsed=EvolutionProposalOutput(
+                    tier="code",
+                    category="new_behavior",
+                    target_scope="registry",
+                    title="Late-night Stockholm cinema quips",
+                    inspired_by=["Owner wish: Stockholm cinema humor"],
+                    observations=["Owner asked for late-night cinema vibes."],
+                    expected_impact="Diversifies late-night dialogue.",
+                    agy_prompt="Add late-night cinema mood prompts.",
+                ),
+                provider_id="pool:mock",
+                provider_name="mock (evolution)",
+                provider_type="openai_compatible",
+                model="mock-evo",
+                latency_ms=40,
+            )
+
+        svc.model_router.has_enabled_providers = lambda: True
+        svc.model_router.generate_structured = _fake_generate
+
         r_prop = client.post("/api/evolution/propose")
         assert r_prop.status_code == 200
         prop = r_prop.json()["proposal"]
         assert w_keep["id"] in prop["wish_ids"]
         assert prop["tier"] == "code"  # Never auto-applied
+        assert client.get("/api/evolution").json()["last_error"] is None
 
         wishes_after = client.get("/api/evolution/wishes").json()["wishes"]
         consumed = next(w for w in wishes_after if w["id"] == w_keep["id"])
@@ -639,7 +675,22 @@ def test_evolution_prompt_includes_only_tweakable_setting_keys(tmp_path: Path) -
 
         async def generate_structured(self, schema_cls, *, user_prompt: str, **kwargs):
             captured["user_prompt"] = user_prompt
-            return None
+            return LLMCompletionResult(
+                parsed=EvolutionProposalOutput(
+                    tier="code",
+                    category="new_behavior",
+                    target_scope="local",
+                    title="Gossip Check",
+                    observations=["Checked tweakable keys."],
+                    expected_impact="Validates prompt contract.",
+                    agy_prompt="No changes needed.",
+                ),
+                provider_id="pool:mock",
+                provider_name="mock (evolution)",
+                provider_type="openai_compatible",
+                model="mock-evo",
+                latency_ms=20,
+            )
 
     evo = EvolutionEngine(cfg, history, model_router=_FakeRouter())
     plugins = [
@@ -669,3 +720,65 @@ def test_evolution_prompt_includes_only_tweakable_setting_keys(tmp_path: Path) -
     assert "snapshot_path" not in prompt
     assert "api_key" not in prompt
     assert "security_keywords" not in prompt
+
+
+def test_daily_evolution_failure_sets_backoff_preserves_date_and_active_brain(
+    tmp_path: Path,
+) -> None:
+    from app.core.llm_router.config import LLMRouterConfig, ModelSpec, PoolSpec, ProviderSpec
+    from app.core.llm_router.router import LLMRouter
+    from app.core.llm_router.adapters import ProviderError
+
+    plugins_dir = _isolated_plugins(tmp_path)
+    cfg = Settings(
+        display_backend="mock",
+        gemini_api_key="",
+        llm_base_url="",
+        llm_model="",
+        plugins_dir=str(plugins_dir),
+        data_dir=str(tmp_path / "data"),
+        hub_registry_dir=str(tmp_path / "hub"),
+        evolution_enabled=True,
+        evolution_hour=0,
+    )
+    pm = PluginManager(cfg)
+    pm.update_plugin("swedish_fika", new_settings={"enable_winter_blues": False})
+    svc = ByteSlothService(cfg, plugin_manager=pm)
+
+    # Simulate healthy pulse active brain before an evolution failure
+    svc.model_router._active_provider_id = "pool:gemini_free"
+    svc.model_router._active_provider_name = "gemini_free (pulse)"
+    svc.model_router._active_model = "gemini-3.1-flash-lite"
+    svc.model_router._using_fallback = False
+
+    class _AlwaysFailAdapter:
+        async def generate(self, prompt, system_prompt, model_config, **kwargs):
+            raise ProviderError("503 UNAVAILABLE")
+
+    r_cfg = LLMRouterConfig(
+        providers={"p": ProviderSpec(type="openai_compatible", base_url="https://x.test/v1")},
+        models={"m_evo": ModelSpec(provider="p", model_name="evo-fail")},
+        pools={"evolution": PoolSpec(models=["m_evo"])},
+    )
+    svc.model_router.pool_router = LLMRouter(
+        r_cfg,
+        state_path=tmp_path / "data" / "llm_router_state.json",
+        adapters={"p": _AlwaysFailAdapter()},
+    )
+
+    # First daily evolution attempt fails -> does NOT mark last_evolution_date, sets 30m backoff,
+    # exposes last_error, and leaves active brain on pulse LLM (not fallback).
+    asyncio.run(svc._maybe_run_daily_evolution())
+    assert svc.runtime_store.state.last_evolution_date == ""
+    assert svc._next_evolution_retry_mono > 0.0
+    assert svc._last_evolution_error and "503 UNAVAILABLE" in svc._last_evolution_error
+    assert svc.model_router.get_active_brain_info()["mode"] == "llm"
+    assert svc.model_router.get_active_brain_info()["model"] == "gemini-3.1-flash-lite"
+    assert svc.evolution.list_proposals() == []
+
+    # Calling _maybe_run_daily_evolution() again immediately respects the 30m retry backoff
+    calls_before = svc._last_evolution_error_at_iso
+    svc._last_evolution_error = "sentinel"
+    asyncio.run(svc._maybe_run_daily_evolution())
+    assert svc._last_evolution_error == "sentinel"
+    assert svc._last_evolution_error_at_iso == calls_before
