@@ -2245,3 +2245,65 @@ def test_pool_strategy_customization_and_reorder_api(tmp_path: Path) -> None:
         assert ".chip-rel-high" in css
         assert ".chip-rel-medium" in css
         assert ".chip-rel-low" in css
+
+
+def test_probe_model_updates_unified_reliability_calls_and_token_stats(tmp_path: Path) -> None:
+    cfg = LLMRouterConfig(
+        providers={"p": ProviderSpec(type="openai_compatible", base_url="https://x.test/v1")},
+        models={
+            "m_ok": ModelSpec(provider="p", model_name="ok-model", default_cooldown_sec=30.0),
+            "m_perm": ModelSpec(provider="p", model_name="perm-model", default_cooldown_sec=30.0),
+            "m_rl": ModelSpec(provider="p", model_name="rl-model", default_cooldown_sec=30.0),
+        },
+        pools={"evolution": PoolSpec(models=["m_ok", "m_perm", "m_rl"], strategy="priority")},
+    )
+    adapter = _ScriptedAdapter("probe")
+    adapter.queue_error("perm-model", RuntimeError("404 model not found"))
+    adapter.queue_error("rl-model", RateLimitError("429 RPM", kind="rpm", retry_after_sec=30.0))
+    clock = _MutableClock(datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc))
+    router = LLMRouter(cfg, state_path=tmp_path / "unified_stats.json", adapters={"p": adapter}, clock=clock)
+
+    # 1. Passing smoke test updates calls, tokens, reliability, latency, and tier
+    res_ok = asyncio.run(router.probe_model("m_ok", force=True))
+    assert res_ok["ok"] is True
+    st_ok = router.get_status_payload()["models"]["m_ok"]
+    assert st_ok["requests_today"] == 1
+    assert st_ok["tokens_today"] > 0
+    assert st_ok["reliability"]["attempts"] == 1
+    assert st_ok["reliability"]["successes"] == 1
+    assert st_ok["reliability"]["total_tokens_est"] == st_ok["tokens_today"]
+    assert st_ok["reliability"]["avg_latency_ms"] is not None
+    assert st_ok["reliability"]["tier"] == "high"
+
+    # 2. Permanent failing smoke test counts as failure in reliability
+    res_perm = asyncio.run(router.probe_model("m_perm", force=True))
+    assert res_perm["ok"] is False and res_perm["transient"] is False
+    st_perm = router.get_status_payload()["models"]["m_perm"]
+    assert st_perm["reliability"]["attempts"] == 1
+    assert st_perm["reliability"]["failures"] == 1
+    assert st_perm["reliability"]["tier"] == "low"
+
+    # 3. Transient rate-limit smoke test counts as rate_limit failure in reliability
+    res_rl = asyncio.run(router.probe_model("m_rl", force=True))
+    assert res_rl["ok"] is False and res_rl["transient"] is True
+    st_rl = router.get_status_payload()["models"]["m_rl"]
+    assert st_rl["reliability"]["failures"] == 1
+    assert st_rl["reliability"]["failure_counts"] == {"rate_limit": 1}
+
+    # 4. Daily window reset clears requests_today & tokens_today while total_tokens_est persists
+    saved_total_tok = st_ok["reliability"]["total_tokens_est"]
+    clock.advance(days=2)
+    st_next_day = router.get_status_payload()["models"]["m_ok"]
+    assert st_next_day["requests_today"] == 0
+    assert st_next_day["tokens_today"] == 0
+    assert st_next_day["reliability"]["total_tokens_est"] == saved_total_tok
+
+    # 5. New call + reset_reliability_stats clears total_tokens_est while keeping tokens_today
+    asyncio.run(router.probe_model("m_ok", force=True))
+    st_before_reset = router.get_status_payload()["models"]["m_ok"]
+    assert st_before_reset["tokens_today"] > 0
+    router.state.reset_reliability_stats("m_ok")
+    st_after_reset = router.get_status_payload()["models"]["m_ok"]
+    assert st_after_reset["tokens_today"] == st_before_reset["tokens_today"]
+    assert st_after_reset["reliability"]["total_tokens_est"] == 0
+    assert st_after_reset["reliability"]["attempts"] == 0
