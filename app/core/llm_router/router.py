@@ -772,11 +772,14 @@ class LLMRouter:
         now_utc = self._now_utc()
         policy = self.config.effective_reset_policy(mspec.provider)
         eff_timeout = min(float(timeout_sec), float(pspec.timeout_sec))
+        probe_prompt = "Reply with the single letter A."
+        probe_sys = "Reply with A."
+        probe_in_tokens = estimate_input_tokens(probe_prompt, probe_sys)
         t0 = time.perf_counter()
         try:
             text = await adapter.generate(
-                "Reply with the single letter A.",
-                "Reply with A.",
+                probe_prompt,
+                probe_sys,
                 mspec,
                 temperature=0.0,
                 max_output_tokens=256,
@@ -790,7 +793,11 @@ class LLMRouter:
                 if is_rate_limit_exception(exc):
                     if isinstance(exc, RateLimitError) and exc.kind == "rpd":
                         self.state.mark_exhausted_until_reset(
-                            model_id, error=err_str, now_utc=now_utc, policy=policy
+                            model_id,
+                            error=err_str,
+                            now_utc=now_utc,
+                            policy=policy,
+                            failure_category="rate_limit",
                         )
                     else:
                         cd_sec = (
@@ -799,7 +806,12 @@ class LLMRouter:
                             else mspec.default_cooldown_sec
                         )
                         self.state.mark_cooldown(
-                            model_id, cooldown_sec=cd_sec, error=err_str, now_utc=now_utc, policy=policy
+                            model_id,
+                            cooldown_sec=cd_sec,
+                            error=err_str,
+                            now_utc=now_utc,
+                            policy=policy,
+                            failure_category="rate_limit",
                         )
                 else:
                     self.state.mark_cooldown(
@@ -847,7 +859,7 @@ class LLMRouter:
                 "error": err_str[:220],
             }
 
-        latency_ms = int((time.perf_counter() - t0) * 1000)
+        latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
         clean_sample = str(text or "").strip()
         if not clean_sample:
             err_str = "ProviderError: Smoke test returned empty response."
@@ -870,6 +882,14 @@ class LLMRouter:
             }
 
         self.state.record_verification(model_id, ok=True, now_utc=now_utc)
+        total_est = probe_in_tokens + max(1, len(clean_sample) // 4)
+        self.state.record_success(
+            model_id,
+            estimated_tokens=total_est,
+            now_utc=now_utc,
+            policy=policy,
+            latency_ms=latency_ms,
+        )
         self.state.record_discovered_probe(
             mspec.provider,
             mspec.model_name,

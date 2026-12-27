@@ -2162,6 +2162,7 @@
             : m.verified_ok === false
               ? ""
               : '<span class="tag">untested</span>';
+        const rel = m.reliability || {};
         const quotaParts = [
           lim.rpm != null ? `${lim.rpm} RPM` : "RPM unlim",
           lim.tpm != null ? `${Math.round(lim.tpm / 1000)}K TPM` : "TPM unlim",
@@ -2169,6 +2170,11 @@
             ? `${m.remaining_rpd != null ? m.remaining_rpd : lim.rpd}/${lim.rpd} RPD`
             : "RPD unlim",
         ];
+        if (Number(m.tokens_today ?? 0) > 0) {
+          quotaParts.push(`~${formatTokensShort(m.tokens_today)} tok today`);
+        } else if (Number(rel.total_tokens_est ?? 0) > 0) {
+          quotaParts.push(`~${formatTokensShort(rel.total_tokens_est)} tok total`);
+        }
         const memberPoolNames = poolEntries
           .filter(([_pname, p]) => (p.models || []).includes(mid))
           .map(([pname]) => pname);
@@ -2176,7 +2182,6 @@
           .map((pname) => `<span class="tag">${escapeHtml(pname)}</span>`)
           .join("");
         const errText = m.verified_ok === false ? m.verified_error || m.last_error : m.last_error;
-        const rel = m.reliability || {};
         const relFailures = Number(rel.failures ?? 0);
         const failBreakdown = Object.entries(rel.failure_counts || {})
           .map(([k, v]) => `${k}: ${v}`)
@@ -2702,6 +2707,14 @@
     return n >= 1000 ? `${(n / 1000).toFixed(1)}s` : `${Math.round(n)}ms`;
   }
 
+  function formatTokensShort(n) {
+    const val = Number(n ?? 0);
+    if (!Number.isFinite(val) || val <= 0) return "0";
+    if (val >= 1000000) return `${(val / 1000000).toFixed(1)}M`;
+    if (val >= 1000) return `${(val / 1000).toFixed(1)}K`;
+    return String(Math.round(val));
+  }
+
   function formatReliabilityTooltip(m) {
     const rel = m?.reliability || {};
     const attempts = Number(rel.attempts ?? 0);
@@ -2711,6 +2724,10 @@
     ];
     if (rel.recent_attempts > 0 && rel.recent_success_rate_pct != null) {
       parts.push(`Recent (${rel.recent_attempts}): ${rel.recent_success_rate_pct}%`);
+    }
+    if (Number(rel.total_tokens_est ?? 0) > 0) {
+      const todayNote = Number(m?.tokens_today ?? 0) > 0 ? ` (${formatTokensShort(m.tokens_today)} today)` : "";
+      parts.push(`Tokens: ~${formatTokensShort(rel.total_tokens_est)} total${todayNote}`);
     }
     if (rel.avg_latency_ms != null) {
       parts.push(`Avg latency: ${formatLatencyShort(rel.avg_latency_ms)}`);

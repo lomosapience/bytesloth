@@ -112,6 +112,8 @@ class ModelRuntimeState(BaseModel):
     exhausted_until_iso: str | None = None
     rpd_window_id: str = ""
     requests_today: int = 0
+    tokens_today: int = 0
+    total_tokens_est: int = 0
     last_error: str | None = None
     last_used_iso: str | None = None
     verified_ok: bool | None = None
@@ -182,6 +184,7 @@ class RouterStateStore:
         if st.rpd_window_id != window_id:
             st.rpd_window_id = window_id
             st.requests_today = 0
+            st.tokens_today = 0
             changed = True
 
         exh_dt = _parse_iso_utc(st.exhausted_until_iso)
@@ -278,7 +281,10 @@ class RouterStateStore:
         utc_now = _ensure_utc(now_utc)
         st = self._sync_window(model_id, utc_now, policy)
         now_iso = utc_now.isoformat(timespec="seconds")
+        est_tok = max(1, int(estimated_tokens))
         st.requests_today += 1
+        st.tokens_today += est_tok
+        st.total_tokens_est += est_tok
         st.cooldown_until_iso = None
         st.last_error = None
         st.last_used_iso = now_iso
@@ -296,7 +302,7 @@ class RouterStateStore:
                 if st.avg_latency_ms is None
                 else round(st.avg_latency_ms * 0.75 + float(lat) * 0.25, 1)
             )
-        self._minute_hits.setdefault(model_id, []).append((utc_now.timestamp(), max(1, int(estimated_tokens))))
+        self._minute_hits.setdefault(model_id, []).append((utc_now.timestamp(), est_tok))
         self.save()
         return st.requests_today
 
@@ -333,6 +339,7 @@ class RouterStateStore:
             st.last_latency_ms = None
             st.last_failure_iso = None
             st.last_failure_error = None
+            st.total_tokens_est = 0
         if targets:
             self.save()
 
@@ -375,6 +382,7 @@ class RouterStateStore:
             err_msg = str(error or "Smoke test failed")[:220]
             st.verified_error = err_msg
             st.last_error = err_msg
+            self._record_failure_stats(st, error=err_msg, category=None, utc_now=utc_now)
         self.save()
 
     def clear_verification(self, model_id: str) -> None:
@@ -515,10 +523,12 @@ class RouterStateStore:
             "failure_counts": dict(st.failure_counts),
             "last_failure_utc": st.last_failure_iso,
             "last_failure_error": st.last_failure_error,
+            "total_tokens_est": int(st.total_tokens_est),
         }
         return {
             "status": status,
             "requests_today": st.requests_today,
+            "tokens_today": int(st.tokens_today),
             "remaining_rpd": self.remaining_rpd(
                 model_id, rpd_limit=rpd_limit, now_utc=now_utc, policy=policy
             ),
