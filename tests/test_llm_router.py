@@ -2430,3 +2430,8 @@ def test_model_intelligence_brain_estimation_and_manual_override(tmp_path: Path)
         assert "renderBrainMeter" in js
         assert "im-intelligence" in js
         assert "brain-half-clip" in css
+        assert "pool-chip-menu-btn" in js
+        assert 'data-action="test"' in js
+        assert 'data-action="reset-stats"' in js
+        assert 'data-action="remove"' in js
+        assert ".pool-chip-menu" in css
