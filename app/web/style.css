@@ -1241,10 +1241,11 @@ textarea:focus {
 }
 
 .router-model-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 8px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+  width: 100%;
 }
 
 .memory-add-row {
@@ -2028,14 +2029,71 @@ textarea:focus {
 }
 
 .router-pool-chip-btn {
-  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  min-height: 58px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  text-align: left;
+  cursor: grab;
   font: inherit;
-  transition: border-color 0.15s ease, filter 0.15s ease;
+  font-size: 0.78rem;
+  line-height: 1.25;
+  transition: border-color 0.15s ease, filter 0.15s ease, transform 0.08s ease;
 }
 
 .router-pool-chip-btn:hover {
   border-color: #58a6ff;
   filter: brightness(1.1);
+}
+
+.pool-chip-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+  font-weight: 600;
+}
+
+.pool-chip-head .drag-grip,
+.pool-chip-head .pool-rank-num,
+.pool-chip-head .rel-dot {
+  margin-right: 0;
+}
+
+.pool-chip-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pool-chip-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  font-size: 0.73rem;
+  opacity: 0.88;
+}
+
+.pool-chip-score {
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.router-pool-failed-btn {
+  justify-content: center;
+  align-items: center;
+  font-weight: 600;
+  cursor: pointer;
 }
 
 /* Collapsible Memory Pyramid Tree */
@@ -2378,19 +2436,34 @@ textarea:focus {
   white-space: nowrap;
 }
 
-.rel-high {
-  background: rgba(63, 185, 80, 0.16);
-  color: #3fb950;
+.rel-excellent {
+  background: rgba(63, 185, 80, 0.17);
+  color: #56d364;
 }
 
-.rel-medium {
-  background: rgba(210, 153, 34, 0.18);
-  color: #d29922;
+.rel-good {
+  background: rgba(132, 204, 22, 0.16);
+  color: #bef264;
 }
 
-.rel-low {
-  background: rgba(248, 81, 73, 0.16);
-  color: #f85149;
+.rel-fair {
+  background: rgba(234, 179, 8, 0.16);
+  color: #fde047;
+}
+
+.rel-poor {
+  background: rgba(249, 115, 22, 0.18);
+  color: #fdba74;
+}
+
+.rel-bad {
+  background: rgba(248, 81, 73, 0.18);
+  color: #ff7b72;
+}
+
+.rel-critical {
+  background: rgba(220, 38, 38, 0.26);
+  color: #ff4d6d;
 }
 
 .rel-untested {
@@ -2398,7 +2471,7 @@ textarea:focus {
   color: var(--muted);
 }
 
-/* Traffic-Light Reliability Dots, Whole-Chip Coloring & Row/Card Accents */
+/* 6-Stop Traffic-Light Reliability Dots, Whole-Chip Coloring & Row/Card Accents */
 .rel-dot {
   display: inline-block;
   width: 8px;
@@ -2409,19 +2482,34 @@ textarea:focus {
   vertical-align: middle;
 }
 
-.rel-dot-high {
+.rel-dot-excellent {
   background: #3fb950;
-  box-shadow: 0 0 6px rgba(63, 185, 80, 0.6);
+  box-shadow: 0 0 6px rgba(63, 185, 80, 0.65);
 }
 
-.rel-dot-medium {
-  background: #d29922;
-  box-shadow: 0 0 6px rgba(210, 153, 34, 0.5);
+.rel-dot-good {
+  background: #84cc16;
+  box-shadow: 0 0 6px rgba(132, 204, 22, 0.6);
 }
 
-.rel-dot-low {
+.rel-dot-fair {
+  background: #eab308;
+  box-shadow: 0 0 6px rgba(234, 179, 8, 0.55);
+}
+
+.rel-dot-poor {
+  background: #f97316;
+  box-shadow: 0 0 6px rgba(249, 115, 22, 0.6);
+}
+
+.rel-dot-bad {
   background: #f85149;
   box-shadow: 0 0 6px rgba(248, 81, 73, 0.6);
+}
+
+.rel-dot-critical {
+  background: #dc2626;
+  box-shadow: 0 0 7px rgba(220, 38, 38, 0.75);
 }
 
 .rel-dot-untested {
@@ -2429,22 +2517,40 @@ textarea:focus {
   border: 1.5px solid #8b949e;
 }
 
-.chip-rel-high {
+.chip-rel-excellent {
   border-color: #3fb950;
-  background: rgba(63, 185, 80, 0.16);
-  color: #7ee787;
+  background: rgba(63, 185, 80, 0.17);
+  color: #56d364;
 }
 
-.chip-rel-medium {
-  border-color: #d29922;
-  background: rgba(210, 153, 34, 0.18);
-  color: #e3b341;
+.chip-rel-good {
+  border-color: #84cc16;
+  background: rgba(132, 204, 22, 0.16);
+  color: #bef264;
 }
 
-.chip-rel-low {
+.chip-rel-fair {
+  border-color: #eab308;
+  background: rgba(234, 179, 8, 0.16);
+  color: #fde047;
+}
+
+.chip-rel-poor {
+  border-color: #f97316;
+  background: rgba(249, 115, 22, 0.18);
+  color: #fdba74;
+}
+
+.chip-rel-bad {
   border-color: #f85149;
   background: rgba(248, 81, 73, 0.18);
   color: #ff7b72;
+}
+
+.chip-rel-critical {
+  border-color: #dc2626;
+  background: rgba(220, 38, 38, 0.26);
+  color: #ff4d6d;
 }
 
 .chip-rel-untested {
@@ -2464,19 +2570,34 @@ textarea:focus {
   opacity: 0.68;
 }
 
-.row-rel-high,
-.card-rel-high {
+.row-rel-excellent,
+.card-rel-excellent {
   border-left: 4px solid #3fb950;
 }
 
-.row-rel-medium,
-.card-rel-medium {
-  border-left: 4px solid #d29922;
+.row-rel-good,
+.card-rel-good {
+  border-left: 4px solid #84cc16;
 }
 
-.row-rel-low,
-.card-rel-low {
+.row-rel-fair,
+.card-rel-fair {
+  border-left: 4px solid #eab308;
+}
+
+.row-rel-poor,
+.card-rel-poor {
+  border-left: 4px solid #f97316;
+}
+
+.row-rel-bad,
+.card-rel-bad {
   border-left: 4px solid #f85149;
+}
+
+.row-rel-critical,
+.card-rel-critical {
+  border-left: 4px solid #dc2626;
 }
 
 .row-rel-untested,

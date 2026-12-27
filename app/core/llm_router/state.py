@@ -502,12 +502,18 @@ class RouterStateStore:
         basis = recent_rate if recent_rate is not None else success_rate
         if attempts == 0 or basis is None:
             tier = "untested"
-        elif basis >= 85.0:
-            tier = "high"
+        elif basis >= 95.0:
+            tier = "excellent"
+        elif basis >= 80.0:
+            tier = "good"
         elif basis >= 60.0:
-            tier = "medium"
+            tier = "fair"
+        elif basis >= 35.0:
+            tier = "poor"
+        elif basis > 0.0:
+            tier = "bad"
         else:
-            tier = "low"
+            tier = "critical"
         reliability = {
             "attempts": attempts,
             "successes": int(st.total_successes),

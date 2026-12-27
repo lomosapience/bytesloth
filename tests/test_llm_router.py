@@ -2123,7 +2123,7 @@ def test_model_reliability_telemetry_persistence_and_reset(tmp_path: Path) -> No
     assert rel["success_rate_pct"] == 33.3
     assert rel["recent_success_rate_pct"] == 33.3
     assert rel["failure_rate_pct"] == 66.7
-    assert rel["tier"] == "low"
+    assert rel["tier"] == "bad"
     assert rel["avg_latency_ms"] is not None
     assert rel["failure_counts"] == {
         "timeout": 1,
@@ -2242,9 +2242,12 @@ def test_pool_strategy_customization_and_reorder_api(tmp_path: Path) -> None:
         assert 'draggable="true"' in js
         assert "chip-rel-" in js
         assert "rel-dot-" in js
-        assert ".chip-rel-high" in css
-        assert ".chip-rel-medium" in css
-        assert ".chip-rel-low" in css
+        assert ".chip-rel-excellent" in css
+        assert ".chip-rel-good" in css
+        assert ".chip-rel-fair" in css
+        assert ".chip-rel-poor" in css
+        assert ".chip-rel-bad" in css
+        assert ".chip-rel-critical" in css
 
 
 def test_probe_model_updates_unified_reliability_calls_and_token_stats(tmp_path: Path) -> None:
@@ -2273,7 +2276,7 @@ def test_probe_model_updates_unified_reliability_calls_and_token_stats(tmp_path:
     assert st_ok["reliability"]["successes"] == 1
     assert st_ok["reliability"]["total_tokens_est"] == st_ok["tokens_today"]
     assert st_ok["reliability"]["avg_latency_ms"] is not None
-    assert st_ok["reliability"]["tier"] == "high"
+    assert st_ok["reliability"]["tier"] == "excellent"
 
     # 2. Permanent failing smoke test counts as failure in reliability
     res_perm = asyncio.run(router.probe_model("m_perm", force=True))
@@ -2281,7 +2284,26 @@ def test_probe_model_updates_unified_reliability_calls_and_token_stats(tmp_path:
     st_perm = router.get_status_payload()["models"]["m_perm"]
     assert st_perm["reliability"]["attempts"] == 1
     assert st_perm["reliability"]["failures"] == 1
-    assert st_perm["reliability"]["tier"] == "low"
+    assert st_perm["reliability"]["tier"] == "critical"
+
+    # Verify all 7 spectrum tiers map cleanly
+    pol = cfg.effective_reset_policy("p")
+    tier_cases = [
+        ("m_t_untested", [], "untested"),
+        ("m_t_excellent", [1] * 20, "excellent"),
+        ("m_t_good", [1] * 17 + [0] * 3, "good"),
+        ("m_t_fair", [1] * 14 + [0] * 6, "fair"),
+        ("m_t_poor", [1] * 10 + [0] * 10, "poor"),
+        ("m_t_bad", [1] * 4 + [0] * 16, "bad"),
+        ("m_t_critical", [0] * 5, "critical"),
+    ]
+    for tid, outcomes, expected_tier in tier_cases:
+        st_case = router.state._model_state(tid)
+        st_case.recent_outcomes = outcomes
+        st_case.total_successes = sum(outcomes)
+        st_case.total_failures = len(outcomes) - sum(outcomes)
+        got = router.state.get_model_status(tid, rpd_limit=None, now_utc=clock.now, policy=pol)
+        assert got["reliability"]["tier"] == expected_tier, f"{tid}: {got['reliability']['tier']} != {expected_tier}"
 
     # 3. Transient rate-limit smoke test counts as rate_limit failure in reliability
     res_rl = asyncio.run(router.probe_model("m_rl", force=True))

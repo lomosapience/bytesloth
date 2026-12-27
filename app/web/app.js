@@ -2742,10 +2742,11 @@
     return parts.join(" | ");
   }
 
+  const RELIABILITY_TIERS = new Set(["excellent", "good", "fair", "poor", "bad", "critical"]);
+
   function getReliabilityTier(m) {
     const tier = m?.reliability?.tier;
-    if (tier === "high" || tier === "medium" || tier === "low") return tier;
-    return "untested";
+    return RELIABILITY_TIERS.has(tier) ? tier : "untested";
   }
 
   function formatReliabilityBadge(m, { compact = false } = {}) {
@@ -3013,17 +3014,17 @@
               if (st === "exhausted" && m.exhausted_until_utc) {
                 tipParts.push(`Resets: ${m.exhausted_until_utc}`);
               }
-              const relInline =
+              const relText =
                 Number(rel.attempts ?? 0) > 0
-                  ? ` &middot; ${Math.round(rel.recent_success_rate_pct ?? rel.success_rate_pct ?? 0)}% (${escapeHtml(rel.successes ?? 0)}/${escapeHtml(rel.attempts)})`
-                  : " &middot; new";
+                  ? `${Math.round(rel.recent_success_rate_pct ?? rel.success_rate_pct ?? 0)}% (${escapeHtml(rel.successes ?? 0)}/${escapeHtml(rel.attempts)})`
+                  : "new";
               const stateBadge = st !== "ready" ? ` [${escapeHtml(note)}]` : "";
-              return `<button type="button" draggable="true" class="tag router-pool-chip-btn ${escapeHtml(chipCls)}" data-pool="${escapeHtml(name)}" data-provider="${escapeHtml(m.provider || "")}" data-model="${escapeHtml(mid)}" title="${escapeHtml(tipParts.join(" | "))}"><span class="drag-grip" aria-hidden="true">&#8942;&#8942;</span><span class="pool-rank-num">#${visibleRank}</span><span class="rel-dot rel-dot-${escapeHtml(relTier)}" aria-hidden="true"></span>${escapeHtml(mid)} &middot; ${escapeHtml(rpdStr)}${tpmTag}${relInline}${stateBadge}</button>`;
+              return `<button type="button" draggable="true" class="router-pool-chip-btn ${escapeHtml(chipCls)}" data-pool="${escapeHtml(name)}" data-provider="${escapeHtml(m.provider || "")}" data-model="${escapeHtml(mid)}" title="${escapeHtml(tipParts.join(" | "))}"><span class="pool-chip-head"><span class="drag-grip" aria-hidden="true">&#8942;&#8942;</span><span class="pool-rank-num">#${visibleRank}</span><span class="rel-dot rel-dot-${escapeHtml(relTier)}" aria-hidden="true"></span><span class="pool-chip-name">${escapeHtml(mid)}</span></span><span class="pool-chip-meta"><span>${escapeHtml(rpdStr)}${tpmTag}</span><span class="pool-chip-score">${relText}${stateBadge}</span></span></button>`;
             })
             .filter(Boolean)
             .join("") +
             (failedPoolModels > 0
-              ? `<button type="button" class="tag status-disabled router-pool-failed-btn" data-provider="${escapeHtml(failedPoolProviders[0] || "")}" title="Click to inspect or re-test failed models">+${failedPoolModels} failed &rarr;</button>`
+              ? `<button type="button" class="router-pool-chip-btn chip-disabled router-pool-failed-btn" data-provider="${escapeHtml(failedPoolProviders[0] || "")}" title="Click to inspect or re-test failed models">+${failedPoolModels} failed &rarr;</button>`
               : "");
 
           const readyCount = Number(pool.ready_models ?? 0);
@@ -3060,13 +3061,13 @@
                     <span class="tag">${escapeHtml(budget.memory_limit ?? 10)} mem &middot; ${escapeHtml(budget.max_output_tokens ?? 320)} tok &middot; ${escapeHtml(budget.shared_sprite_limit ?? 24)} sprites${thinkTag}</span>
                   </div>
                   ${pool.description ? `<p class="plugin-desc">${escapeHtml(pool.description)}</p>` : ""}
-                  <div class="router-model-chips" data-pool="${escapeHtml(name)}">${chips || '<span class="muted">No models assigned yet.</span>'}</div>
                 </div>
                 <div class="plugin-actions">
                   <button type="button" class="btn btn-secondary btn-sm btn-edit-router-pool" data-pool="${escapeHtml(name)}">Edit Pool</button>
                   ${delBtn}
                 </div>
               </div>
+              <div class="router-model-chips" data-pool="${escapeHtml(name)}">${chips || '<span class="muted">No models assigned yet.</span>'}</div>
             </article>
           `;
         })
