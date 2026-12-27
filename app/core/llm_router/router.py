@@ -1095,6 +1095,7 @@ class LLMRouter:
             eff_enabled = bool(mspec.enabled and pspec.enabled)
             if not eff_enabled:
                 st["status"] = "disabled"
+            intel_score, intel_manual, intel_label = mspec.effective_intelligence(model_id=mid)
             models_status[mid] = {
                 "provider": mspec.provider,
                 "provider_type": pspec.type,
@@ -1105,6 +1106,10 @@ class LLMRouter:
                 "supports_vision": mspec.supports_vision,
                 "default_cooldown_sec": mspec.default_cooldown_sec,
                 "extra_body": dict(mspec.extra_body),
+                "intelligence": intel_score,
+                "intelligence_override": mspec.intelligence,
+                "intelligence_source": "manual" if intel_manual else "auto",
+                "intelligence_label": intel_label,
                 "credentials_ready": self._provider_has_credentials(mspec.provider),
                 "limits": {
                     "rpm": mspec.rpm,

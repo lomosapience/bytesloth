@@ -376,6 +376,7 @@ class RouterModelUpsertRequest(BaseModel):
     enabled: bool = True
     pools: list[str] | None = None
     extra_body: dict[str, Any] = Field(default_factory=dict)
+    intelligence: float | None = Field(default=None, ge=0.5, le=5.0)
     verify: bool = False
 
 

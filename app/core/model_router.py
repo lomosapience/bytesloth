@@ -524,6 +524,7 @@ class ModelRouter:
                 for k, v in (req.extra_body or {}).items()
                 if str(k).strip() and str(k).strip() not in {"model", "messages"}
             },
+            intelligence=req.intelligence,
         )
         if identity_changed and self.pool_router is not None:
             self.pool_router.state.clear_verification(mid)

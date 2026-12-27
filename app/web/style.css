@@ -2032,9 +2032,9 @@ textarea:focus {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: 6px;
+  gap: 5px;
   width: 100%;
-  min-height: 58px;
+  min-height: 76px;
   padding: 8px 10px;
   border-radius: 9px;
   border: 1px solid var(--border);
@@ -2619,4 +2619,70 @@ textarea:focus {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+}
+
+/* Inline SVG 5-Brain Smartness Meter (supports full, half, and empty brains) */
+.brain-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  vertical-align: middle;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.brain-slot {
+  position: relative;
+  display: inline-block;
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+}
+
+.brain-meter-sm .brain-slot {
+  width: 11px;
+  height: 11px;
+}
+
+.brain-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.brain-svg-empty {
+  color: rgba(139, 148, 158, 0.28);
+}
+
+.brain-svg-full {
+  color: #c084fc;
+  filter: drop-shadow(0 0 2px rgba(192, 132, 252, 0.35));
+}
+
+.brain-half-clip {
+  position: absolute;
+  inset: 0;
+  width: 50%;
+  overflow: hidden;
+}
+
+.brain-half-clip .brain-svg-full {
+  width: 200%;
+  max-width: none;
+}
+
+.brain-score-num {
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: #d8b4fe;
+  margin-left: 3px;
+  opacity: 0.92;
+}
+
+.pool-chip-brains {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
 }
