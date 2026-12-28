@@ -2825,3 +2825,77 @@ def test_probe_model_api_returns_exact_usage_and_updates_status(tmp_path: Path) 
         assert after["reliability"]["provider_reported_calls"] == 1
         assert after["reliability"]["usage_source"] == "provider"
 
+
+def test_pool_last_success_tracking_fallback_persistence_and_ui(tmp_path: Path) -> None:
+    cfg = LLMRouterConfig(
+        providers={"p": ProviderSpec(type="openai_compatible", base_url="https://x.test/v1")},
+        models={
+            "m_evo": ModelSpec(provider="p", model_name="evo-model", default_cooldown_sec=30.0),
+            "m_smart": ModelSpec(provider="p", model_name="smart-model", default_cooldown_sec=30.0),
+        },
+        pools={
+            "evolution": PoolSpec(models=["m_evo"], strategy="priority", fallback_pool="smart"),
+            "smart": PoolSpec(models=["m_smart"], strategy="priority", fallback_pool=None),
+        },
+    )
+    adapter = _ScriptedAdapter("ok")
+    clock = _MutableClock(datetime(2026, 12, 28, 12, 0, tzinfo=timezone.utc))
+    state_path = tmp_path / "pool_last_ok.json"
+    router = LLMRouter(cfg, state_path=state_path, adapters={"p": adapter}, clock=clock)
+
+    # 1. Initially none
+    st0 = router.get_status_payload()
+    assert st0["pools"]["evolution"]["last_success"] is None
+    assert st0["pools"]["smart"]["last_success"] is None
+
+    # 2. Direct success in evolution
+    asyncio.run(router.generate("evo run", pool="evolution"))
+    st1 = router.get_status_payload()
+    evo_ok = st1["pools"]["evolution"]["last_success"]
+    assert evo_ok is not None
+    assert evo_ok["model_id"] == "m_evo"
+    assert evo_ok["provider"] == "p"
+    assert evo_ok["resolved_pool"] == "evolution"
+    assert evo_ok["timestamp_utc"] == "2026-12-28T12:00:00+00:00"
+    assert evo_ok["latency_ms"] is not None
+    assert evo_ok["tokens"] is not None and evo_ok["tokens"] > 0
+    assert evo_ok["usage_source"] == "estimated"
+    assert st1["pools"]["smart"]["last_success"] is None
+
+    # 3. Fallback evolution -> smart updates BOTH pools
+    clock.advance(minutes=5)
+    adapter.queue_error("evo-model", RuntimeError("503 UNAVAILABLE"))
+    r_fb = asyncio.run(router.generate("evo fallback", pool="evolution"))
+    assert r_fb.model_id == "m_smart"
+    st2 = router.get_status_payload()
+    evo_fb = st2["pools"]["evolution"]["last_success"]
+    smart_fb = st2["pools"]["smart"]["last_success"]
+    assert evo_fb["model_id"] == "m_smart"
+    assert evo_fb["resolved_pool"] == "smart"
+    assert evo_fb["timestamp_utc"] == "2026-12-28T12:05:00+00:00"
+    assert smart_fb["model_id"] == "m_smart"
+    assert smart_fb["resolved_pool"] == "smart"
+    assert smart_fb["timestamp_utc"] == "2026-12-28T12:05:00+00:00"
+
+    # 4. probe_model does NOT overwrite pool last_success
+    clock.advance(minutes=5)
+    asyncio.run(router.probe_model("m_evo", force=True))
+    st3 = router.get_status_payload()
+    assert st3["pools"]["evolution"]["last_success"]["model_id"] == "m_smart"
+    assert st3["pools"]["evolution"]["last_success"]["timestamp_utc"] == "2026-12-28T12:05:00+00:00"
+
+    # 5. Reload from disk preserves pool_last_success
+    reloaded = LLMRouter(cfg, state_path=state_path, adapters={"p": adapter}, clock=clock)
+    st_reload = reloaded.get_status_payload()
+    assert st_reload["pools"]["evolution"]["last_success"] == evo_fb
+    assert st_reload["pools"]["smart"]["last_success"] == smart_fb
+
+    # 6. UI smoke checks
+    js = (PROJECT_ROOT / "app" / "web" / "app.js").read_text(encoding="utf-8")
+    css = (PROJECT_ROOT / "app" / "web" / "style.css").read_text(encoding="utf-8")
+    assert "pool-last-ok" in js
+    assert "pool-chip-last-used" in js
+    assert "pool-chip-last-badge" in js
+    assert ".pool-last-ok" in css
+    assert ".pool-chip-last-badge" in css
+

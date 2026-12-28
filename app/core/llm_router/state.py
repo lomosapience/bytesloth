@@ -140,12 +140,25 @@ class ModelRuntimeState(BaseModel):
     last_failure_error: str | None = None
 
 
+class PoolLastSuccess(BaseModel):
+    """Latest successfully routed model call for a pool."""
+
+    model_id: str
+    provider: str = ""
+    resolved_pool: str = ""
+    timestamp_utc: str = ""
+    latency_ms: int | None = None
+    tokens: int | None = None
+    usage_source: str | None = None
+
+
 class RouterPersistedState(BaseModel):
     """Top-level JSON state file surviving Raspberry Pi reboots."""
 
     version: int = 1
     updated_at: str = ""
     pool_cursors: dict[str, int] = Field(default_factory=dict)
+    pool_last_success: dict[str, PoolLastSuccess] = Field(default_factory=dict)
     models: dict[str, ModelRuntimeState] = Field(default_factory=dict)
     discovered_probes: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
@@ -224,6 +237,35 @@ class RouterStateStore:
     def set_pool_cursor(self, pool_name: str, cursor: int) -> None:
         self._state.pool_cursors[pool_name] = int(cursor)
         self.save()
+
+    def record_pool_success(
+        self,
+        pool_name: str,
+        *,
+        model_id: str,
+        provider: str = "",
+        resolved_pool: str = "",
+        now_utc: datetime,
+        latency_ms: int | None = None,
+        tokens: int | None = None,
+        usage_source: str | None = None,
+    ) -> None:
+        """Persist the latest successfully routed model call for `pool_name`."""
+        utc_now = _ensure_utc(now_utc)
+        self._state.pool_last_success[pool_name] = PoolLastSuccess(
+            model_id=model_id,
+            provider=provider,
+            resolved_pool=resolved_pool or pool_name,
+            timestamp_utc=utc_now.isoformat(timespec="seconds"),
+            latency_ms=int(latency_ms) if latency_ms is not None else None,
+            tokens=int(tokens) if tokens is not None else None,
+            usage_source=usage_source,
+        )
+        self.save()
+
+    def get_pool_last_success(self, pool_name: str) -> dict[str, Any] | None:
+        entry = self._state.pool_last_success.get(pool_name)
+        return entry.model_dump() if entry is not None else None
 
     def is_in_cooldown(self, model_id: str, now_utc: datetime, policy: ResetPolicy) -> bool:
         st = self._sync_window(model_id, now_utc, policy)

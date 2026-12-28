@@ -2801,6 +2801,19 @@
     return `<span class="brain-meter${compact ? " brain-meter-sm" : ""}" title="${escapeHtml(tip)}" aria-label="${escapeHtml(tip)}">${slots.join("")}${numHtml}</span>`;
   }
 
+  function formatRelativeAgo(isoStr) {
+    if (!isoStr) return "";
+    const ts = Date.parse(isoStr);
+    if (!Number.isFinite(ts)) return "";
+    const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    if (sec < 60) return "just now";
+    const mins = Math.floor(sec / 60);
+    if (mins < 60) return `${mins}m ago`;
+    const hours = Math.floor(mins / 60);
+    if (hours < 24) return `${hours}h ago`;
+    return `${Math.floor(hours / 24)}d ago`;
+  }
+
   function formatReliabilityTooltip(m) {
     const rel = m?.reliability || {};
     const attempts = Number(rel.attempts ?? 0);
@@ -3065,6 +3078,25 @@
             pool.strategy === "priority"
               ? '<span class="tag tag-frame" title="Priority order: always tries #1 first and fails over down the list">PRIORITY</span>'
               : '<span class="tag" title="Round-robin: rotates evenly across models">ROUND-ROBIN</span>';
+          const lastOk = pool.last_success || null;
+          let lastOkHtml = '<div class="pool-last-ok pool-last-ok-empty">Last OK: <span class="muted">none yet</span></div>';
+          if (lastOk && lastOk.model_id) {
+            const viaTag =
+              lastOk.resolved_pool && lastOk.resolved_pool !== name
+                ? ` <span class="muted">(via ${escapeHtml(lastOk.resolved_pool)})</span>`
+                : "";
+            const metaBits = [];
+            const ago = formatRelativeAgo(lastOk.timestamp_utc);
+            if (ago) metaBits.push(escapeHtml(ago));
+            if (lastOk.latency_ms != null) metaBits.push(escapeHtml(formatLatencyShort(lastOk.latency_ms)));
+            if (Number(lastOk.tokens ?? 0) > 0) {
+              const tokPrefix = lastOk.usage_source === "provider" ? "" : "~";
+              metaBits.push(`${tokPrefix}${escapeHtml(formatTokensShort(lastOk.tokens))} tok`);
+            }
+            const metaStr = metaBits.length ? ` <span class="muted">&middot; ${metaBits.join(" &middot; ")}</span>` : "";
+            const tipBits = [lastOk.provider ? `Provider: ${lastOk.provider}` : "", lastOk.timestamp_utc ? `At: ${lastOk.timestamp_utc}` : ""].filter(Boolean);
+            lastOkHtml = `<div class="pool-last-ok" title="${escapeHtml(tipBits.join(" | "))}"><span class="pool-last-ok-check" aria-hidden="true">&#10003;</span> Last OK: <code>${escapeHtml(lastOk.model_id)}</code>${viaTag}${metaStr}</div>`;
+          }
           const chips = (pool.models || [])
             .map((mid) => {
               const m = modelsMap[mid] || {};
@@ -3120,7 +3152,12 @@
                 source: m.intelligence_source,
                 compact: true,
               });
-              return `<div role="button" tabindex="0" draggable="true" class="router-pool-chip-btn ${escapeHtml(chipCls)}" data-pool="${escapeHtml(name)}" data-provider="${escapeHtml(m.provider || "")}" data-model="${escapeHtml(mid)}" title="${escapeHtml(tipParts.join(" | "))}"><span class="pool-chip-head"><span class="drag-grip" aria-hidden="true">&#8942;&#8942;</span><span class="pool-rank-num">#${visibleRank}</span><span class="rel-dot rel-dot-${escapeHtml(relTier)}" aria-hidden="true"></span><span class="pool-chip-name">${escapeHtml(mid)}</span><button type="button" class="pool-chip-menu-btn" draggable="false" aria-label="Actions for ${escapeHtml(mid)}" aria-haspopup="menu" aria-expanded="false" title="Model actions">&#8943;</button></span><span class="pool-chip-brains">${brainsHtml}</span><span class="pool-chip-meta"><span>${escapeHtml(rpdStr)}${tpmTag}</span><span class="pool-chip-score">${relText}${stateBadge}</span></span><div class="pool-chip-menu" role="menu" hidden><button type="button" class="pool-chip-menu-item" role="menuitem" data-action="test">Test model</button><button type="button" class="pool-chip-menu-item" role="menuitem" data-action="settings">Model settings</button><button type="button" class="pool-chip-menu-item" role="menuitem" data-action="reset-stats">Reset model stats</button><button type="button" class="pool-chip-menu-item pool-chip-menu-danger" role="menuitem" data-action="remove">Remove from pool</button></div></div>`;
+              const isPoolLastOk = Boolean(lastOk && lastOk.model_id === mid);
+              const lastUsedCls = isPoolLastOk ? " pool-chip-last-used" : "";
+              const lastUsedBadge = isPoolLastOk
+                ? '<span class="pool-chip-last-badge" title="Latest successful model for this pool">LAST OK</span>'
+                : "";
+              return `<div role="button" tabindex="0" draggable="true" class="router-pool-chip-btn ${escapeHtml(chipCls)}${lastUsedCls}" data-pool="${escapeHtml(name)}" data-provider="${escapeHtml(m.provider || "")}" data-model="${escapeHtml(mid)}" title="${escapeHtml(tipParts.join(" | "))}"><span class="pool-chip-head"><span class="drag-grip" aria-hidden="true">&#8942;&#8942;</span><span class="pool-rank-num">#${visibleRank}</span><span class="rel-dot rel-dot-${escapeHtml(relTier)}" aria-hidden="true"></span><span class="pool-chip-name">${escapeHtml(mid)}</span><button type="button" class="pool-chip-menu-btn" draggable="false" aria-label="Actions for ${escapeHtml(mid)}" aria-haspopup="menu" aria-expanded="false" title="Model actions">&#8943;</button></span><span class="pool-chip-brains">${brainsHtml}${lastUsedBadge}</span><span class="pool-chip-meta"><span>${escapeHtml(rpdStr)}${tpmTag}</span><span class="pool-chip-score">${relText}${stateBadge}</span></span><div class="pool-chip-menu" role="menu" hidden><button type="button" class="pool-chip-menu-item" role="menuitem" data-action="test">Test model</button><button type="button" class="pool-chip-menu-item" role="menuitem" data-action="settings">Model settings</button><button type="button" class="pool-chip-menu-item" role="menuitem" data-action="reset-stats">Reset model stats</button><button type="button" class="pool-chip-menu-item pool-chip-menu-danger" role="menuitem" data-action="remove">Remove from pool</button></div></div>`;
             })
             .filter(Boolean)
             .join("") +
@@ -3162,6 +3199,7 @@
                     <span class="tag">${escapeHtml(budget.memory_limit ?? 10)} mem &middot; ${escapeHtml(budget.max_output_tokens ?? 320)} tok &middot; ${escapeHtml(budget.shared_sprite_limit ?? 24)} sprites${thinkTag}</span>
                   </div>
                   ${pool.description ? `<p class="plugin-desc">${escapeHtml(pool.description)}</p>` : ""}
+                  ${lastOkHtml}
                 </div>
                 <div class="plugin-actions">
                   <button type="button" class="btn btn-secondary btn-sm btn-edit-router-pool" data-pool="${escapeHtml(name)}">Edit Pool</button>

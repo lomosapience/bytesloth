@@ -681,6 +681,27 @@ class LLMRouter:
                     usage_source=resolved_usage.source,
                     request_count=resolved_usage.upstream_requests,
                 )
+                self.state.record_pool_success(
+                    pool,
+                    model_id=model_id,
+                    provider=mspec.provider,
+                    resolved_pool=current_pool,
+                    now_utc=now_ok,
+                    latency_ms=latency_ms,
+                    tokens=resolved_usage.total_tokens,
+                    usage_source=resolved_usage.source,
+                )
+                if current_pool != pool:
+                    self.state.record_pool_success(
+                        current_pool,
+                        model_id=model_id,
+                        provider=mspec.provider,
+                        resolved_pool=current_pool,
+                        now_utc=now_ok,
+                        latency_ms=latency_ms,
+                        tokens=resolved_usage.total_tokens,
+                        usage_source=resolved_usage.source,
+                    )
                 rem_rpd = self.state.remaining_rpd(
                     model_id, rpd_limit=mspec.rpd, now_utc=now_ok, policy=policy
                 )
@@ -1245,6 +1266,7 @@ class LLMRouter:
                 "cursor": self.state.get_pool_cursor(pname),
                 "ready_models": ready_count,
                 "total_models": len(pspec.models),
+                "last_success": self.state.get_pool_last_success(pname),
             }
 
         return {

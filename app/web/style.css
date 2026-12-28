@@ -2772,3 +2772,50 @@ textarea:focus {
   gap: 6px;
   width: 100%;
 }
+
+.pool-last-ok {
+  margin-top: 5px;
+  font-size: 0.77rem;
+  color: var(--text);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.pool-last-ok code {
+  font-family: var(--mono);
+  font-size: 0.74rem;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(63, 185, 80, 0.14);
+  border: 1px solid rgba(63, 185, 80, 0.35);
+  color: #7ee787;
+}
+
+.pool-last-ok-check {
+  color: #3fb950;
+  font-weight: 700;
+}
+
+.pool-last-ok-empty {
+  color: var(--muted);
+}
+
+.pool-chip-last-used {
+  box-shadow: inset 0 0 0 1px rgba(88, 166, 255, 0.55);
+}
+
+.pool-chip-last-badge {
+  flex-shrink: 0;
+  font-size: 0.62rem;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  line-height: 1.2;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(63, 185, 80, 0.22);
+  color: #7ee787;
+  border: 1px solid rgba(63, 185, 80, 0.5);
+  white-space: nowrap;
+}
