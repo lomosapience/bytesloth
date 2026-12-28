@@ -2435,3 +2435,393 @@ def test_model_intelligence_brain_estimation_and_manual_override(tmp_path: Path)
         assert 'data-action="reset-stats"' in js
         assert 'data-action="remove"' in js
         assert ".pool-chip-menu" in css
+
+
+def test_provider_usage_capture_across_gemini_openai_anthropic_and_retries(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from app.core.llm_router import GeminiAdapter, OpenAICompatibleAdapter, TokenUsage
+
+    # 1. Gemini adapter: usage_metadata incl. thoughts_token_count + MAX_TOKENS boost retry
+    g_spec = ProviderSpec(type="gemini", api_key_env="TEST_GEM_KEY", timeout_sec=15.0)
+    g_model = ModelSpec(provider="g", model_name="gemini-3.5-flash-lite", rpd=500)
+    g_adapter = GeminiAdapter(g_spec, env={"TEST_GEM_KEY": "fake-key"})
+    g_responses = [
+        SimpleNamespace(
+            text="",
+            parsed=None,
+            candidates=[SimpleNamespace(finish_reason="MAX_TOKENS")],
+            usage_metadata=SimpleNamespace(
+                prompt_token_count=100,
+                candidates_token_count=0,
+                thoughts_token_count=200,
+                total_token_count=300,
+            ),
+        ),
+        SimpleNamespace(
+            text='{"reply":"ok"}',
+            parsed=None,
+            candidates=[SimpleNamespace(finish_reason="STOP")],
+            usage_metadata=SimpleNamespace(
+                prompt_token_count=100,
+                candidates_token_count=12,
+                thoughts_token_count=40,
+                total_token_count=152,
+            ),
+        ),
+    ]
+
+    class _FakeGenAIModels:
+        def generate_content(self, **kwargs: Any) -> Any:
+            return g_responses.pop(0)
+
+    g_adapter._clients["fake-key"] = SimpleNamespace(models=_FakeGenAIModels())
+
+    # 2. OpenAI-compatible adapter: reasoning_tokens (no double-count) + finish_reason="length" boost retry
+    o_calls: list[dict[str, Any]] = []
+
+    def _o_handler(request: httpx.Request) -> httpx.Response:
+        o_calls.append(json.loads(request.content.decode("utf-8")))
+        if len(o_calls) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {"content": "", "reasoning": "thinking..."},
+                            "finish_reason": "length",
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": 50,
+                        "completion_tokens": 80,
+                        "completion_tokens_details": {"reasoning_tokens": 60},
+                        "total_tokens": 130,
+                    },
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": '{"reply":"done"}'}, "finish_reason": "stop"}],
+                "usage": {
+                    "prompt_tokens": 50,
+                    "completion_tokens": 30,
+                    "completion_tokens_details": {"reasoning_tokens": 15},
+                    "total_tokens": 80,
+                },
+            },
+        )
+
+    o_spec = ProviderSpec(
+        type="openai_compatible", base_url="https://o.test/v1", api_key_env="", timeout_sec=15.0
+    )
+    o_model = ModelSpec(provider="o", model_name="reasoning-model", rpd=100)
+    o_adapter = OpenAICompatibleAdapter(o_spec, http_transport=httpx.MockTransport(_o_handler))
+
+    # 3. Anthropic-compatible adapter: input + cache + output tokens
+    def _a_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "content": [{"type": "text", "text": '{"reply":"anth"}'}],
+                "usage": {
+                    "input_tokens": 40,
+                    "cache_creation_input_tokens": 10,
+                    "cache_read_input_tokens": 5,
+                    "output_tokens": 25,
+                },
+            },
+        )
+
+    a_spec = ProviderSpec(
+        type="anthropic_compatible", base_url="https://a.test/v1", api_key_env="", timeout_sec=15.0
+    )
+    a_model = ModelSpec(provider="a", model_name="claude-test", rpd=100)
+    a_adapter = AnthropicCompatibleAdapter(a_spec, http_transport=httpx.MockTransport(_a_handler))
+
+    # 4. Fallback adapter returning plain text with no usage
+    est_adapter = _ScriptedAdapter("est")
+
+    cfg = LLMRouterConfig(
+        providers={"g": g_spec, "o": o_spec, "a": a_spec, "e": o_spec},
+        models={
+            "m_gem": g_model,
+            "m_oai": o_model,
+            "m_ant": a_model,
+            "m_est": ModelSpec(provider="e", model_name="est-model", rpd=100),
+        },
+        pools={
+            "p_gem": PoolSpec(models=["m_gem"], strategy="priority"),
+            "p_oai": PoolSpec(models=["m_oai"], strategy="priority"),
+            "p_ant": PoolSpec(models=["m_ant"], strategy="priority"),
+            "p_est": PoolSpec(models=["m_est"], strategy="priority"),
+        },
+    )
+    clock = _MutableClock(datetime(2026, 12, 28, 12, 0, tzinfo=timezone.utc))
+    router = LLMRouter(
+        cfg,
+        state_path=tmp_path / "usage_adapters.json",
+        adapters={"g": g_adapter, "o": o_adapter, "a": a_adapter, "e": est_adapter},
+        clock=clock,
+    )
+
+    r_gem = asyncio.run(
+        router.generate_structured(_SimpleOutput, pool="p_gem", user_prompt="test gem")
+    )
+    assert r_gem.usage == {
+        "input_tokens": 200,
+        "output_tokens": 12,
+        "thought_tokens": 240,
+        "total_tokens": 452,
+        "upstream_requests": 2,
+        "source": "provider",
+    }
+    st_gem = router.get_status_payload()["models"]["m_gem"]
+    assert st_gem["requests_today"] == 2
+    assert st_gem["remaining_rpd"] == 498
+    assert st_gem["tokens_today"] == 452
+    assert st_gem["input_tokens_today"] == 200
+    assert st_gem["output_tokens_today"] == 12
+    assert st_gem["thought_tokens_today"] == 240
+    assert st_gem["requests_last_min"] == 2
+    assert st_gem["tokens_last_min"] == 452
+    assert st_gem["reliability"]["provider_reported_calls"] == 1
+    assert st_gem["reliability"]["usage_source"] == "provider"
+
+    r_oai = asyncio.run(
+        router.generate_structured(_SimpleOutput, pool="p_oai", user_prompt="test oai")
+    )
+    assert r_oai.usage == {
+        "input_tokens": 100,
+        "output_tokens": 110,
+        "thought_tokens": 75,
+        "total_tokens": 210,
+        "upstream_requests": 2,
+        "source": "provider",
+    }
+    st_oai = router.get_status_payload()["models"]["m_oai"]
+    assert st_oai["requests_today"] == 2
+    assert st_oai["tokens_today"] == 210
+    assert st_oai["thought_tokens_today"] == 75
+    assert st_oai["requests_last_min"] == 2
+    assert st_oai["tokens_last_min"] == 210
+
+    r_ant = asyncio.run(
+        router.generate_structured(_SimpleOutput, pool="p_ant", user_prompt="test ant")
+    )
+    assert r_ant.usage == {
+        "input_tokens": 55,
+        "output_tokens": 25,
+        "thought_tokens": 0,
+        "total_tokens": 80,
+        "upstream_requests": 1,
+        "source": "provider",
+    }
+    st_ant = router.get_status_payload()["models"]["m_ant"]
+    assert st_ant["requests_today"] == 1
+    assert st_ant["tokens_today"] == 80
+    assert st_ant["input_tokens_today"] == 55
+
+    r_est = asyncio.run(
+        router.generate_structured(_SimpleOutput, pool="p_est", user_prompt="test est")
+    )
+    assert r_est.usage is not None
+    assert r_est.usage["source"] == "estimated"
+    assert r_est.usage["upstream_requests"] == 1
+    st_est = router.get_status_payload()["models"]["m_est"]
+    assert st_est["reliability"]["estimated_calls"] == 1
+    assert st_est["reliability"]["usage_source"] == "estimated"
+
+    # Sanity check TokenUsage dataclass helper directly
+    tu = TokenUsage(input_tokens=1, output_tokens=2, thought_tokens=3, total_tokens=6, upstream_requests=1, source="provider")
+    assert tu.to_dict()["total_tokens"] == 6
+
+
+def test_failed_billed_requests_update_usage_while_unbilled_errors_do_not(tmp_path: Path) -> None:
+    class _UsageMockAdapter:
+        def __init__(self) -> None:
+            self.actions: list[Any] = []
+
+        def queue(self, action: Any) -> None:
+            self.actions.append(action)
+
+        async def generate(self, prompt: str, system_prompt: str, model_config: ModelSpec, **kwargs: Any) -> str:
+            usage_out = kwargs.get("usage_out")
+            action = self.actions.pop(0)
+            if isinstance(action, Exception):
+                raise action
+            mode, text, in_t, out_t, th_t, tot_t = action
+            if usage_out is not None:
+                usage_out.upstream_requests += 1
+                usage_out.input_tokens += in_t
+                usage_out.output_tokens += out_t
+                usage_out.thought_tokens += th_t
+                usage_out.total_tokens += tot_t
+                usage_out.source = "provider"
+            if mode == "raise_after_200":
+                raise RuntimeError(text)
+            return text
+
+    cfg = LLMRouterConfig(
+        providers={"p": ProviderSpec(type="openai_compatible", base_url="https://x.test/v1")},
+        models={
+            "m_val": ModelSpec(provider="p", model_name="val-model", rpd=20, default_cooldown_sec=30.0),
+            "m_backup": ModelSpec(provider="p", model_name="backup-model", rpd=20),
+            "m_empty": ModelSpec(provider="p", model_name="empty-model", rpd=20),
+            "m_err": ModelSpec(provider="p", model_name="err-model", rpd=20, default_cooldown_sec=30.0),
+        },
+        pools={
+            "evo": PoolSpec(models=["m_val", "m_backup"], strategy="priority"),
+        },
+    )
+    adapter = _UsageMockAdapter()
+    clock = _MutableClock(datetime(2026, 12, 28, 12, 0, tzinfo=timezone.utc))
+    router = LLMRouter(cfg, state_path=tmp_path / "billed_fail.json", adapters={"p": adapter}, clock=clock)
+
+    # 1. ValidationError after HTTP 200 counts usage + validation failure
+    adapter.queue(("return", "not valid json", 80, 20, 10, 110))
+    adapter.queue(("return", '{"reply":"ok"}', 80, 5, 0, 85))
+    res = asyncio.run(router.generate_structured(_SimpleOutput, pool="evo", user_prompt="hi"))
+    assert res.model_id == "m_backup"
+    st_val = router.get_status_payload()["models"]["m_val"]
+    assert st_val["requests_today"] == 1
+    assert st_val["remaining_rpd"] == 19
+    assert st_val["tokens_today"] == 110
+    assert st_val["input_tokens_today"] == 80
+    assert st_val["output_tokens_today"] == 20
+    assert st_val["thought_tokens_today"] == 10
+    assert st_val["reliability"]["total_tokens_est"] == 110
+    assert st_val["reliability"]["failures"] == 1
+    assert st_val["reliability"]["failure_counts"] == {"validation": 1}
+    assert st_val["requests_last_min"] == 1
+    assert st_val["tokens_last_min"] == 110
+
+    # 2. Empty-text HTTP 200 in probe_model counts usage (incl. thought tokens) + marks failed
+    adapter.queue(("return", "", 15, 0, 120, 135))
+    p_empty = asyncio.run(router.probe_model("m_empty", force=True))
+    assert p_empty["ok"] is False and p_empty["transient"] is False
+    assert p_empty["usage"]["total_tokens"] == 135
+    assert p_empty["usage"]["thought_tokens"] == 120
+    st_empty = router.get_status_payload()["models"]["m_empty"]
+    assert st_empty["requests_today"] == 1
+    assert st_empty["tokens_today"] == 135
+    assert st_empty["thought_tokens_today"] == 120
+    assert st_empty["verified_ok"] is False
+    assert st_empty["reliability"]["failures"] == 1
+
+    # 3. Unbilled errors (429, 503, Timeout) do NOT increment requests_today or tokens_today
+    for exc in (
+        RateLimitError("429 RPM", kind="rpm", retry_after_sec=30.0),
+        RuntimeError("503 UNAVAILABLE"),
+        TimeoutError("timed out"),
+    ):
+        adapter.queue(exc)
+        pr = asyncio.run(router.probe_model("m_err", force=True))
+        assert pr["ok"] is False and pr["transient"] is True
+        assert "usage" not in pr
+        clock.advance(seconds=31)
+    st_err = router.get_status_payload()["models"]["m_err"]
+    assert st_err["requests_today"] == 0
+    assert st_err["tokens_today"] == 0
+    assert st_err["reliability"]["failures"] == 3
+    assert st_err["reliability"]["total_tokens_est"] == 0
+
+    # 4. Midnight rollover clears daily token counters while keeping total_tokens_est
+    clock.advance(days=2)
+    st_next = router.get_status_payload()["models"]["m_val"]
+    assert st_next["requests_today"] == 0
+    assert st_next["tokens_today"] == 0
+    assert st_next["input_tokens_today"] == 0
+    assert st_next["output_tokens_today"] == 0
+    assert st_next["thought_tokens_today"] == 0
+    assert st_next["reliability"]["total_tokens_est"] == 110
+
+    # 5. New call + reset_reliability_stats clears total_tokens_est & last_usage while preserving today
+    adapter.queue(("return", '{"reply":"ok"}', 20, 5, 0, 25))
+    asyncio.run(router.probe_model("m_val", force=True))
+    st_before = router.get_status_payload()["models"]["m_val"]
+    assert st_before["tokens_today"] == 25
+    assert st_before["last_usage"] is not None
+    router.state.reset_reliability_stats("m_val")
+    st_after = router.get_status_payload()["models"]["m_val"]
+    assert st_after["tokens_today"] == 25
+    assert st_after["input_tokens_today"] == 20
+    assert st_after["output_tokens_today"] == 5
+    assert st_after["reliability"]["total_tokens_est"] == 0
+    assert st_after["last_usage"] is None
+    assert st_after["reliability"]["provider_reported_calls"] == 0
+    assert st_after["reliability"]["estimated_calls"] == 0
+
+
+def test_probe_model_api_returns_exact_usage_and_updates_status(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+
+    settings = Settings(
+        data_dir=str(tmp_path / "data"),
+        display_backend="mock",
+        llm_router_config=str(PROJECT_ROOT / "config" / "llm_router.yaml"),
+    )
+    app = create_app(settings=settings, run_scheduler=False)
+
+    class _ExactProbeAdapter:
+        async def generate(self, prompt: str, system_prompt: str, model_config: ModelSpec, **kwargs: Any) -> str:
+            usage_out = kwargs.get("usage_out")
+            if usage_out is not None:
+                usage_out.upstream_requests += 1
+                usage_out.input_tokens += 14
+                usage_out.output_tokens += 2
+                usage_out.thought_tokens += 7
+                usage_out.total_tokens += 23
+                usage_out.source = "provider"
+            return "A"
+
+    with TestClient(app) as client:
+        svc = app.state.service
+        pool_router = svc.model_router.pool_router
+        assert pool_router is not None
+        pool_router._adapters["gemini_free"] = _ExactProbeAdapter()
+        pool_router._provider_has_credentials = lambda pid: pid == "gemini_free"
+
+        before = client.get("/api/llm-router").json()["models"]["gemini-3.5-flash-lite"]
+        assert before["requests_today"] == 0
+        assert before["tokens_today"] == 0
+
+        resp = client.post("/api/llm-router/models/gemini-3.5-flash-lite/verify?force=true")
+        assert resp.status_code == 200
+        res = resp.json()["result"]
+        assert res["ok"] is True
+        assert res["sample"] == "A"
+        assert res["usage"] == {
+            "input_tokens": 14,
+            "output_tokens": 2,
+            "thought_tokens": 7,
+            "total_tokens": 23,
+            "upstream_requests": 1,
+            "source": "provider",
+        }
+        assert res["requests_today"] == 1
+        assert res["remaining_rpd"] == before["rpd_limit"] - 1
+        assert res["tokens_today"] == 23
+        assert res["total_tokens_est"] == 23
+
+        after = client.get("/api/llm-router").json()["models"]["gemini-3.5-flash-lite"]
+        assert after["requests_today"] == 1
+        assert after["remaining_rpd"] == before["rpd_limit"] - 1
+        assert after["tokens_today"] == 23
+        assert after["input_tokens_today"] == 14
+        assert after["output_tokens_today"] == 2
+        assert after["thought_tokens_today"] == 7
+        assert after["last_usage"] == {
+            "input_tokens": 14,
+            "output_tokens": 2,
+            "thought_tokens": 7,
+            "total_tokens": 23,
+            "source": "provider",
+        }
+        assert after["reliability"]["total_tokens_est"] == 23
+        assert after["reliability"]["provider_reported_calls"] == 1
+        assert after["reliability"]["usage_source"] == "provider"
+

@@ -2183,10 +2183,11 @@
             ? `${m.remaining_rpd != null ? m.remaining_rpd : lim.rpd}/${lim.rpd} RPD`
             : "RPD unlim",
         ];
+        const tokPrefix = (m.last_usage?.source || rel.usage_source) === "provider" ? "" : "~";
         if (Number(m.tokens_today ?? 0) > 0) {
-          quotaParts.push(`~${formatTokensShort(m.tokens_today)} tok today`);
+          quotaParts.push(`${tokPrefix}${formatTokensShort(m.tokens_today)} tok today`);
         } else if (Number(rel.total_tokens_est ?? 0) > 0) {
-          quotaParts.push(`~${formatTokensShort(rel.total_tokens_est)} tok total`);
+          quotaParts.push(`${tokPrefix}${formatTokensShort(rel.total_tokens_est)} tok total`);
         }
         const memberPoolNames = poolEntries
           .filter(([_pname, p]) => (p.models || []).includes(mid))
@@ -2363,9 +2364,13 @@
               );
               await syncAll({ forceDomRefresh: true });
               const r = res.result || {};
+              const usageSuffix =
+                r.usage && Number(r.usage.total_tokens) > 0
+                  ? ` · ${r.usage.total_tokens} tok (${r.usage.source || "estimated"})`
+                  : "";
               showToast(
                 r.ok
-                  ? `Smoke test OK '${mid}': ${r.latency_ms}ms ("${r.sample || "A"}")`
+                  ? `Smoke test OK '${mid}': ${r.latency_ms}ms ("${r.sample || "A"}")${usageSuffix}`
                   : `Smoke test FAILED '${mid}': ${r.error || "failed"}`
               );
             } catch (err) {
@@ -2807,8 +2812,16 @@
       parts.push(`Recent (${rel.recent_attempts}): ${rel.recent_success_rate_pct}%`);
     }
     if (Number(rel.total_tokens_est ?? 0) > 0) {
+      const tokPrefix = (m?.last_usage?.source || rel.usage_source) === "provider" ? "" : "~";
       const todayNote = Number(m?.tokens_today ?? 0) > 0 ? ` (${formatTokensShort(m.tokens_today)} today)` : "";
-      parts.push(`Tokens: ~${formatTokensShort(rel.total_tokens_est)} total${todayNote}`);
+      parts.push(`Tokens: ${tokPrefix}${formatTokensShort(rel.total_tokens_est)} total${todayNote}`);
+    }
+    if (m?.last_usage && m.last_usage.total_tokens != null) {
+      const u = m.last_usage;
+      const inPart = u.input_tokens != null ? `${u.input_tokens} in` : "? in";
+      const outPart = u.output_tokens != null ? `${u.output_tokens} out` : "? out";
+      const thPart = Number(u.thought_tokens ?? 0) > 0 ? ` (+${u.thought_tokens} think)` : "";
+      parts.push(`Last call: ${inPart} + ${outPart}${thPart} = ${u.total_tokens} tok (${u.source || "estimated"})`);
     }
     if (rel.avg_latency_ms != null) {
       parts.push(`Avg latency: ${formatLatencyShort(rel.avg_latency_ms)}`);
@@ -3220,9 +3233,13 @@
                   );
                   await syncAll({ forceDomRefresh: true });
                   const r = res.result || {};
+                  const usageSuffix =
+                    r.usage && Number(r.usage.total_tokens) > 0
+                      ? ` · ${r.usage.total_tokens} tok (${r.usage.source || "estimated"})`
+                      : "";
                   showToast(
                     r.ok
-                      ? `Smoke test OK '${mid}': ${r.latency_ms}ms ("${r.sample || "A"}")`
+                      ? `Smoke test OK '${mid}': ${r.latency_ms}ms ("${r.sample || "A"}")${usageSuffix}`
                       : `Smoke test FAILED '${mid}': ${r.error || "failed"}`
                   );
                 } catch (err) {
