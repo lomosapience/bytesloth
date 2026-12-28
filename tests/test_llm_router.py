@@ -2899,3 +2899,125 @@ def test_pool_last_success_tracking_fallback_persistence_and_ui(tmp_path: Path) 
     assert ".pool-last-ok" in css
     assert ".pool-chip-last-badge" in css
 
+
+def test_smart_pool_soft_timeout_transitions_to_pulse_and_blocks_legacy_bypass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.core.llm_router.router as router_mod
+
+    # 1. Soft timeout budget reserves time for fallback pool (smart -> pulse)
+    cfg = LLMRouterConfig(
+        providers={
+            "slow": ProviderSpec(
+                type="openai_compatible", base_url="https://slow.test/v1", timeout_sec=25.0
+            ),
+            "fast": ProviderSpec(
+                type="openai_compatible", base_url="https://fast.test/v1", timeout_sec=12.0
+            ),
+        },
+        models={
+            "s1": ModelSpec(provider="slow", model_name="slow-1"),
+            "s2": ModelSpec(provider="slow", model_name="slow-2"),
+            "s3": ModelSpec(provider="slow", model_name="slow-3"),
+            "p1": ModelSpec(provider="fast", model_name="fast-1"),
+        },
+        pools={
+            "smart": PoolSpec(models=["s1", "s2", "s3"], strategy="priority", fallback_pool="pulse"),
+            "pulse": PoolSpec(models=["p1"], strategy="priority", fallback_pool=None),
+        },
+    )
+
+    fake_now = {"t": 0.0}
+    seen: list[tuple[str, float]] = []
+
+    class _SlowThenFastAdapter:
+        async def generate(
+            self, prompt: str, system_prompt: str, model_config: ModelSpec, **kwargs: Any
+        ) -> str:
+            seen.append((model_config.model_name, round(float(kwargs.get("timeout_sec", 0.0)), 1)))
+            if model_config.model_name.startswith("slow-"):
+                fake_now["t"] += 13.0
+                raise RuntimeError("empty content")
+            return "pulse ok"
+
+    monkeypatch.setattr(router_mod.time, "monotonic", lambda: fake_now["t"])
+    router = LLMRouter(
+        cfg,
+        state_path=tmp_path / "soft_timeout.json",
+        adapters={"slow": _SlowThenFastAdapter(), "fast": _SlowThenFastAdapter()},
+    )
+    resp = asyncio.run(router.generate("hi", pool="smart"))
+    assert resp.resolved_pool == "pulse"
+    assert resp.model_id == "p1"
+    # s1 gets 24.5s (35 - 10.5 reserve), fails at 13s; s2 gets 11.5s, fails at 26s; s3 is skipped to preserve pulse budget!
+    assert seen == [("slow-1", 24.5), ("slow-2", 11.5), ("fast-1", 9.0)]
+    st = router.get_status_payload()
+    assert st["pools"]["smart"]["last_success"]["model_id"] == "p1"
+    assert st["pools"]["smart"]["last_success"]["resolved_pool"] == "pulse"
+    assert st["pools"]["pulse"]["last_success"]["model_id"] == "p1"
+    assert st["pools"]["pulse"]["last_success"]["resolved_pool"] == "pulse"
+
+    # 2. Explicit total_timeout_sec remains strict (no soft reserve extension)
+    router.state.clear_all()
+    fake_now["t"] = 0.0
+    seen.clear()
+    with pytest.raises(RouterExhaustedError, match="wall-clock deadline reached"):
+        asyncio.run(router.generate("hi", pool="smart", total_timeout_sec=10.0))
+    assert seen == [("slow-1", 10.0)]
+
+    # 3. ModelRouter must NOT bypass an enabled+configured pool_router into legacy auto-seeded Gemini Cloud
+    mr_settings = Settings(
+        data_dir=str(tmp_path / "mr_data"),
+        gemini_api_key="test-gemini-key-123456",
+        llm_router_config=str(PROJECT_ROOT / "config" / "llm_router.yaml"),
+        llm_router_enabled=True,
+    )
+    mr = ModelRouter(mr_settings)
+    assert any(p.id == "gemini_cloud" for p in mr.list_providers())
+
+    legacy_calls = {"count": 0}
+
+    async def _fake_legacy_gemini(*args: Any, **kwargs: Any) -> Any:
+        legacy_calls["count"] += 1
+        return _SimpleOutput(reply="legacy")
+
+    async def _fake_pool_fail(*args: Any, **kwargs: Any) -> Any:
+        return None
+
+    mr._invoke_gemini_native = _fake_legacy_gemini  # type: ignore[method-assign]
+    mr._try_pool_router_structured = _fake_pool_fail  # type: ignore[method-assign]
+    assert mr.pool_router is not None
+    mr.pool_router._provider_has_credentials = lambda pid: pid == "gemini_free"  # type: ignore[method-assign]
+
+    res_blocked = asyncio.run(
+        mr.generate_structured(
+            _SimpleOutput,
+            system_instruction="sys",
+            user_prompt="hi",
+            pool="smart",
+        )
+    )
+    assert res_blocked is None
+    assert legacy_calls["count"] == 0
+
+    # When pool router is disabled, legacy Gemini Cloud still serves requests
+    mr_off = ModelRouter(
+        Settings(
+            data_dir=str(tmp_path / "mr_off"),
+            gemini_api_key="test-gemini-key-123456",
+            llm_router_enabled=False,
+        )
+    )
+    mr_off._invoke_gemini_native = _fake_legacy_gemini  # type: ignore[method-assign]
+    res_legacy = asyncio.run(
+        mr_off.generate_structured(
+            _SimpleOutput,
+            system_instruction="sys",
+            user_prompt="hi",
+            pool="smart",
+        )
+    )
+    assert res_legacy is not None
+    assert res_legacy.parsed.reply == "legacy"
+    assert legacy_calls["count"] == 1
+

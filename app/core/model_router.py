@@ -1636,6 +1636,23 @@ class ModelRouter:
                 self._mark_failure(provider, err_msg, cooldown=True)
 
         # 2. Route through the config-driven pool router (round-robin, TPM guard, 429 RPD/RPM breaker, fallback_pool)
+        pool_router_handled = False
+        if self.pool_router is not None and not (
+            self._providers and not any(p.enabled for p in self._providers)
+        ):
+            eff_pool = (
+                target_pool
+                if target_pool in self.pool_router.config.pools
+                else (
+                    "pulse"
+                    if "pulse" in self.pool_router.config.pools
+                    else next(iter(self.pool_router.config.pools), "")
+                )
+            )
+            pool_router_handled = bool(
+                eff_pool and self.pool_router.has_configured_credentials(eff_pool)
+            )
+
         pool_result = await self._try_pool_router_structured(
             schema_cls,
             pool=target_pool,
@@ -1650,7 +1667,9 @@ class ModelRouter:
         if pool_result is not None:
             return pool_result
 
-        # 3. Fallback to any remaining legacy chain providers (if pool router was disabled or unconfigured)
+        # 3. Fallback to any remaining legacy chain providers ONLY when pool router is disabled or unconfigured
+        if pool_router_handled:
+            other_providers = []
         for provider in other_providers:
             if self.is_in_cooldown(provider.id):
                 logger.debug(

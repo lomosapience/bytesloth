@@ -476,14 +476,30 @@ class LLMRouter:
                     pool,
                 )
 
+            has_fallback = pool_idx < len(pool_chain) - 1
+            if total_timeout_sec is None and has_fallback:
+                fallback_reserve = min(12.0, eff_total_timeout * 0.3)
+                pool_deadline = deadline - fallback_reserve
+            else:
+                pool_deadline = deadline
+
             candidates = self._ordered_pool_candidates(current_pool)
             pool_thinking = explicit_thinking or POOL_THINKING_LEVELS.get(current_pool, "LOW")
             for model_id, next_cursor in candidates:
                 if model_id in attempted_models:
                     continue
 
-                remaining = deadline - time.monotonic()
-                if remaining < 1.5:
+                pool_remaining = pool_deadline - time.monotonic()
+                if pool_remaining < 1.5:
+                    if total_timeout_sec is None and has_fallback:
+                        logger.info(
+                            "LLMRouter pool '%s' soft timeout budget reached; transitioning to fallback pool '%s' (%.1fs left)",
+                            current_pool,
+                            pool_chain[pool_idx + 1],
+                            max(0.0, deadline - time.monotonic()),
+                        )
+                        errors.append(f"{current_pool}: pool timeout budget reached")
+                        break
                     errors.append("wall-clock deadline reached")
                     deadline_exceeded = True
                     break
@@ -533,7 +549,7 @@ class LLMRouter:
                     base_timeout = min(max(float(pspec.timeout_sec), 45.0), 60.0)
                 else:
                     base_timeout = float(pspec.timeout_sec)
-                eff_timeout = min(base_timeout, remaining)
+                eff_timeout = min(base_timeout, pool_remaining)
                 usage_sink = TokenUsage()
                 t0 = time.perf_counter()
                 try:
