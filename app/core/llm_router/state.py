@@ -113,7 +113,17 @@ class ModelRuntimeState(BaseModel):
     rpd_window_id: str = ""
     requests_today: int = 0
     tokens_today: int = 0
+    input_tokens_today: int = 0
+    output_tokens_today: int = 0
+    thought_tokens_today: int = 0
     total_tokens_est: int = 0
+    last_input_tokens: int | None = None
+    last_output_tokens: int | None = None
+    last_thought_tokens: int | None = None
+    last_total_tokens: int | None = None
+    last_usage_source: str | None = None
+    provider_reported_calls: int = 0
+    estimated_calls: int = 0
     last_error: str | None = None
     last_used_iso: str | None = None
     verified_ok: bool | None = None
@@ -130,12 +140,25 @@ class ModelRuntimeState(BaseModel):
     last_failure_error: str | None = None
 
 
+class PoolLastSuccess(BaseModel):
+    """Latest successfully routed model call for a pool."""
+
+    model_id: str
+    provider: str = ""
+    resolved_pool: str = ""
+    timestamp_utc: str = ""
+    latency_ms: int | None = None
+    tokens: int | None = None
+    usage_source: str | None = None
+
+
 class RouterPersistedState(BaseModel):
     """Top-level JSON state file surviving Raspberry Pi reboots."""
 
     version: int = 1
     updated_at: str = ""
     pool_cursors: dict[str, int] = Field(default_factory=dict)
+    pool_last_success: dict[str, PoolLastSuccess] = Field(default_factory=dict)
     models: dict[str, ModelRuntimeState] = Field(default_factory=dict)
     discovered_probes: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
@@ -185,6 +208,9 @@ class RouterStateStore:
             st.rpd_window_id = window_id
             st.requests_today = 0
             st.tokens_today = 0
+            st.input_tokens_today = 0
+            st.output_tokens_today = 0
+            st.thought_tokens_today = 0
             changed = True
 
         exh_dt = _parse_iso_utc(st.exhausted_until_iso)
@@ -211,6 +237,35 @@ class RouterStateStore:
     def set_pool_cursor(self, pool_name: str, cursor: int) -> None:
         self._state.pool_cursors[pool_name] = int(cursor)
         self.save()
+
+    def record_pool_success(
+        self,
+        pool_name: str,
+        *,
+        model_id: str,
+        provider: str = "",
+        resolved_pool: str = "",
+        now_utc: datetime,
+        latency_ms: int | None = None,
+        tokens: int | None = None,
+        usage_source: str | None = None,
+    ) -> None:
+        """Persist the latest successfully routed model call for `pool_name`."""
+        utc_now = _ensure_utc(now_utc)
+        self._state.pool_last_success[pool_name] = PoolLastSuccess(
+            model_id=model_id,
+            provider=provider,
+            resolved_pool=resolved_pool or pool_name,
+            timestamp_utc=utc_now.isoformat(timespec="seconds"),
+            latency_ms=int(latency_ms) if latency_ms is not None else None,
+            tokens=int(tokens) if tokens is not None else None,
+            usage_source=usage_source,
+        )
+        self.save()
+
+    def get_pool_last_success(self, pool_name: str) -> dict[str, Any] | None:
+        entry = self._state.pool_last_success.get(pool_name)
+        return entry.model_dump() if entry is not None else None
 
     def is_in_cooldown(self, model_id: str, now_utc: datetime, policy: ResetPolicy) -> bool:
         st = self._sync_window(model_id, now_utc, policy)
@@ -269,6 +324,83 @@ class RouterStateStore:
         self._minute_hits[model_id] = hits
         return len(hits), sum(tok for _, tok in hits)
 
+    @staticmethod
+    def _extract_consumed_usage(consumed_usage: Any) -> dict[str, Any] | None:
+        """Normalize a `TokenUsage` instance or dict into fields for `_apply_consumed_usage`."""
+        if consumed_usage is None:
+            return None
+        if isinstance(consumed_usage, dict):
+            req_n = int(consumed_usage.get("upstream_requests", 0) or 0)
+            tot = int(consumed_usage.get("total_tokens", 0) or 0)
+            if req_n <= 0 and tot <= 0:
+                return None
+            return {
+                "total_tokens": tot,
+                "input_tokens": consumed_usage.get("input_tokens"),
+                "output_tokens": consumed_usage.get("output_tokens"),
+                "thought_tokens": int(consumed_usage.get("thought_tokens", 0) or 0),
+                "usage_source": str(consumed_usage.get("source") or "estimated"),
+                "request_count": max(1, req_n),
+            }
+        req_n = int(getattr(consumed_usage, "upstream_requests", 0) or 0)
+        tot = int(getattr(consumed_usage, "total_tokens", 0) or 0)
+        if req_n <= 0 and tot <= 0:
+            return None
+        return {
+            "total_tokens": tot,
+            "input_tokens": getattr(consumed_usage, "input_tokens", None),
+            "output_tokens": getattr(consumed_usage, "output_tokens", None),
+            "thought_tokens": int(getattr(consumed_usage, "thought_tokens", 0) or 0),
+            "usage_source": str(getattr(consumed_usage, "source", "estimated") or "estimated"),
+            "request_count": max(1, req_n),
+        }
+
+    def _apply_consumed_usage(
+        self,
+        model_id: str,
+        st: ModelRuntimeState,
+        *,
+        utc_now: datetime,
+        total_tokens: int,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        thought_tokens: int = 0,
+        usage_source: str = "estimated",
+        request_count: int = 1,
+    ) -> None:
+        req_n = max(1, int(request_count))
+        tot = max(1, int(total_tokens))
+        src = "provider" if usage_source == "provider" else "estimated"
+        st.requests_today += req_n
+        st.tokens_today += tot
+        st.total_tokens_est += tot
+        if input_tokens is not None:
+            in_tok = max(0, int(input_tokens))
+            st.input_tokens_today += in_tok
+            st.last_input_tokens = in_tok
+        else:
+            st.last_input_tokens = None
+        if output_tokens is not None:
+            out_tok = max(0, int(output_tokens))
+            st.output_tokens_today += out_tok
+            st.last_output_tokens = out_tok
+        else:
+            st.last_output_tokens = None
+        th_tok = max(0, int(thought_tokens))
+        st.thought_tokens_today += th_tok
+        st.last_thought_tokens = th_tok
+        st.last_total_tokens = tot
+        st.last_usage_source = src
+        if src == "provider":
+            st.provider_reported_calls += 1
+        else:
+            st.estimated_calls += 1
+        now_ts = utc_now.timestamp()
+        hits = self._minute_hits.setdefault(model_id, [])
+        hits.append((now_ts, tot))
+        for _ in range(req_n - 1):
+            hits.append((now_ts, 0))
+
     def record_success(
         self,
         model_id: str,
@@ -277,14 +409,26 @@ class RouterStateStore:
         now_utc: datetime,
         policy: ResetPolicy,
         latency_ms: int | None = None,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        thought_tokens: int = 0,
+        usage_source: str = "estimated",
+        request_count: int = 1,
     ) -> int:
         utc_now = _ensure_utc(now_utc)
         st = self._sync_window(model_id, utc_now, policy)
         now_iso = utc_now.isoformat(timespec="seconds")
-        est_tok = max(1, int(estimated_tokens))
-        st.requests_today += 1
-        st.tokens_today += est_tok
-        st.total_tokens_est += est_tok
+        self._apply_consumed_usage(
+            model_id,
+            st,
+            utc_now=utc_now,
+            total_tokens=estimated_tokens,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            thought_tokens=thought_tokens,
+            usage_source=usage_source,
+            request_count=request_count,
+        )
         st.cooldown_until_iso = None
         st.last_error = None
         st.last_used_iso = now_iso
@@ -302,7 +446,6 @@ class RouterStateStore:
                 if st.avg_latency_ms is None
                 else round(st.avg_latency_ms * 0.75 + float(lat) * 0.25, 1)
             )
-        self._minute_hits.setdefault(model_id, []).append((utc_now.timestamp(), est_tok))
         self.save()
         return st.requests_today
 
@@ -340,6 +483,13 @@ class RouterStateStore:
             st.last_failure_iso = None
             st.last_failure_error = None
             st.total_tokens_est = 0
+            st.last_input_tokens = None
+            st.last_output_tokens = None
+            st.last_thought_tokens = None
+            st.last_total_tokens = None
+            st.last_usage_source = None
+            st.provider_reported_calls = 0
+            st.estimated_calls = 0
         if targets:
             self.save()
 
@@ -368,11 +518,20 @@ class RouterStateStore:
         ok: bool,
         error: str | None = None,
         now_utc: datetime,
+        policy: ResetPolicy | None = None,
+        consumed_usage: Any = None,
     ) -> None:
         utc_now = _ensure_utc(now_utc)
-        st = self._model_state(model_id)
+        st = (
+            self._sync_window(model_id, utc_now, policy)
+            if policy is not None
+            else self._model_state(model_id)
+        )
         st.verified_ok = bool(ok)
         st.verified_at_iso = utc_now.isoformat(timespec="seconds")
+        usage_kw = self._extract_consumed_usage(consumed_usage)
+        if usage_kw is not None:
+            self._apply_consumed_usage(model_id, st, utc_now=utc_now, **usage_kw)
         if ok:
             st.verified_error = None
             st.exhausted_until_iso = None
@@ -437,9 +596,13 @@ class RouterStateStore:
         now_utc: datetime,
         policy: ResetPolicy,
         failure_category: str | None = None,
+        consumed_usage: Any = None,
     ) -> datetime:
         utc_now = _ensure_utc(now_utc)
         st = self._sync_window(model_id, utc_now, policy)
+        usage_kw = self._extract_consumed_usage(consumed_usage)
+        if usage_kw is not None:
+            self._apply_consumed_usage(model_id, st, utc_now=utc_now, **usage_kw)
         until = utc_now + timedelta(seconds=max(1.0, float(cooldown_sec)))
         st.cooldown_until_iso = until.isoformat(timespec="seconds")
         st.last_error = str(error)[:220]
@@ -455,9 +618,13 @@ class RouterStateStore:
         now_utc: datetime,
         policy: ResetPolicy,
         failure_category: str | None = None,
+        consumed_usage: Any = None,
     ) -> datetime:
         utc_now = _ensure_utc(now_utc)
         st = self._sync_window(model_id, utc_now, policy)
+        usage_kw = self._extract_consumed_usage(consumed_usage)
+        if usage_kw is not None:
+            self._apply_consumed_usage(model_id, st, utc_now=utc_now, **usage_kw)
         _, next_reset_utc = compute_reset_window(utc_now, policy)
         st.exhausted_until_iso = next_reset_utc.isoformat(timespec="seconds")
         st.cooldown_until_iso = None
@@ -514,6 +681,22 @@ class RouterStateStore:
             tier = "bad"
         else:
             tier = "critical"
+        usage_source = st.last_usage_source or (
+            "provider"
+            if st.provider_reported_calls > 0 and st.estimated_calls == 0
+            else "estimated"
+        )
+        last_usage = (
+            {
+                "input_tokens": st.last_input_tokens,
+                "output_tokens": st.last_output_tokens,
+                "thought_tokens": st.last_thought_tokens,
+                "total_tokens": st.last_total_tokens,
+                "source": st.last_usage_source or "estimated",
+            }
+            if st.last_total_tokens is not None
+            else None
+        )
         reliability = {
             "attempts": attempts,
             "successes": int(st.total_successes),
@@ -530,11 +713,18 @@ class RouterStateStore:
             "last_failure_utc": st.last_failure_iso,
             "last_failure_error": st.last_failure_error,
             "total_tokens_est": int(st.total_tokens_est),
+            "provider_reported_calls": int(st.provider_reported_calls),
+            "estimated_calls": int(st.estimated_calls),
+            "usage_source": usage_source,
         }
         return {
             "status": status,
             "requests_today": st.requests_today,
             "tokens_today": int(st.tokens_today),
+            "input_tokens_today": int(st.input_tokens_today),
+            "output_tokens_today": int(st.output_tokens_today),
+            "thought_tokens_today": int(st.thought_tokens_today),
+            "last_usage": last_usage,
             "remaining_rpd": self.remaining_rpd(
                 model_id, rpd_limit=rpd_limit, now_utc=now_utc, policy=policy
             ),

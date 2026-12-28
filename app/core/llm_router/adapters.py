@@ -9,11 +9,71 @@ import os
 import re
 import time
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any, Literal, Protocol, runtime_checkable
 
 import httpx
 
 from app.core.llm_router.config import ModelSpec, ProviderSpec
+
+
+@dataclass
+class TokenUsage:
+    """Normalized token usage accumulated across one logical adapter call (including retries)."""
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    thought_tokens: int = 0
+    total_tokens: int = 0
+    upstream_requests: int = 0
+    source: Literal["provider", "estimated"] = "estimated"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "input_tokens": int(self.input_tokens),
+            "output_tokens": int(self.output_tokens),
+            "thought_tokens": int(self.thought_tokens),
+            "total_tokens": int(self.total_tokens),
+            "upstream_requests": int(self.upstream_requests),
+            "source": self.source,
+        }
+
+
+def _read_usage_int(obj: Any, *keys: str) -> int:
+    """Safely extract a non-negative integer field from an object attribute or Mapping."""
+    if obj is None:
+        return 0
+    for key in keys:
+        val = obj.get(key) if isinstance(obj, Mapping) else getattr(obj, key, None)
+        if val is None or isinstance(val, bool):
+            continue
+        try:
+            iv = int(val)
+        except (TypeError, ValueError):
+            continue
+        if iv > 0:
+            return iv
+    return 0
+
+
+def _record_gemini_usage(usage_out: TokenUsage | None, response: Any) -> None:
+    """Accumulate upstream request count and Gemini `usage_metadata` tokens into `usage_out`."""
+    if usage_out is None:
+        return
+    usage_out.upstream_requests += 1
+    um = getattr(response, "usage_metadata", None)
+    if um is None:
+        return
+    p_tok = _read_usage_int(um, "prompt_token_count")
+    c_tok = _read_usage_int(um, "candidates_token_count")
+    th_tok = _read_usage_int(um, "thoughts_token_count")
+    tot_tok = _read_usage_int(um, "total_token_count")
+    if tot_tok > 0 or p_tok > 0 or c_tok > 0 or th_tok > 0:
+        usage_out.input_tokens += p_tok
+        usage_out.output_tokens += c_tok
+        usage_out.thought_tokens += th_tok
+        usage_out.total_tokens += tot_tok if tot_tok > 0 else (p_tok + c_tok + th_tok)
+        usage_out.source = "provider"
 
 
 def _strip_schema_keys(
@@ -347,6 +407,7 @@ class GeminiAdapter:
         image_bytes: bytes | None = kwargs.get("image_bytes")
         image_mime: str = str(kwargs.get("image_mime") or "image/png")
         response_schema: dict[str, Any] | None = kwargs.get("response_schema")
+        usage_out: TokenUsage | None = kwargs.get("usage_out")
 
         contents: Any = prompt
         if image_bytes is not None and model_config.supports_vision:
@@ -486,6 +547,8 @@ class GeminiAdapter:
                 raise RateLimitError(err_str, kind=kind, retry_after_sec=retry_sec) from exc
             raise ProviderError(err_str) from exc
 
+        _record_gemini_usage(usage_out, response)
+
         text = (getattr(response, "text", None) or "").strip()
         if not text:
             parsed = getattr(response, "parsed", None)
@@ -537,6 +600,7 @@ class GeminiAdapter:
                             err_str, kind=kind, retry_after_sec=retry_sec
                         ) from exc
                     raise ProviderError(err_str) from exc
+                _record_gemini_usage(usage_out, response)
                 text = (getattr(response, "text", None) or "").strip()
                 if text:
                     return text
@@ -596,6 +660,7 @@ class OpenAICompatibleAdapter:
         max_output_tokens = int(kwargs.get("max_output_tokens", 260))
         timeout_sec = float(kwargs.get("timeout_sec") or self.provider_spec.timeout_sec)
         response_schema: dict[str, Any] | None = kwargs.get("response_schema")
+        usage_out: TokenUsage | None = kwargs.get("usage_out")
 
         sys_text = system_prompt.strip()
         if response_schema is not None:
@@ -683,6 +748,26 @@ class OpenAICompatibleAdapter:
                     f"HTTP {resp_obj.status_code} from {base_url} ({model_config.model_name}): {resp_obj.text[:300]}"
                 )
             body = resp_obj.json()
+            if usage_out is not None:
+                usage_out.upstream_requests += 1
+                usage = body.get("usage")
+                if isinstance(usage, Mapping):
+                    p_tok = _read_usage_int(usage, "prompt_tokens", "input_tokens")
+                    c_tok = _read_usage_int(usage, "completion_tokens", "output_tokens")
+                    details = usage.get("completion_tokens_details")
+                    th_tok = (
+                        _read_usage_int(details, "reasoning_tokens")
+                        if isinstance(details, Mapping)
+                        else 0
+                    )
+                    tot_tok = _read_usage_int(usage, "total_tokens")
+                    if tot_tok > 0 or p_tok > 0 or c_tok > 0:
+                        usage_out.input_tokens += p_tok
+                        usage_out.output_tokens += c_tok
+                        usage_out.thought_tokens += th_tok
+                        # OpenAI completion_tokens already includes reasoning_tokens; do not double-count.
+                        usage_out.total_tokens += tot_tok if tot_tok > 0 else (p_tok + c_tok)
+                        usage_out.source = "provider"
             choices = body.get("choices") or []
             if not choices:
                 raise ProviderError("OpenAI-compatible response contained no choices.")
@@ -768,6 +853,7 @@ class AnthropicCompatibleAdapter:
         image_bytes: bytes | None = kwargs.get("image_bytes")
         image_mime: str = str(kwargs.get("image_mime") or "image/png")
         response_schema: dict[str, Any] | None = kwargs.get("response_schema")
+        usage_out: TokenUsage | None = kwargs.get("usage_out")
 
         sys_text = system_prompt.strip()
         if response_schema is not None:
@@ -832,6 +918,21 @@ class AnthropicCompatibleAdapter:
             )
 
         body = resp.json()
+        if usage_out is not None:
+            usage_out.upstream_requests += 1
+            usage = body.get("usage")
+            if isinstance(usage, Mapping):
+                p_tok = _read_usage_int(usage, "input_tokens")
+                c_tok = _read_usage_int(usage, "output_tokens")
+                cache_create = _read_usage_int(usage, "cache_creation_input_tokens")
+                cache_read = _read_usage_int(usage, "cache_read_input_tokens")
+                eff_in = p_tok + cache_create + cache_read
+                tot_tok = eff_in + c_tok
+                if tot_tok > 0:
+                    usage_out.input_tokens += eff_in
+                    usage_out.output_tokens += c_tok
+                    usage_out.total_tokens += tot_tok
+                    usage_out.source = "provider"
         blocks = body.get("content") or []
         parts = [
             str(block.get("text", ""))

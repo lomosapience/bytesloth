@@ -19,7 +19,9 @@ from pydantic import BaseModel
 from app.core.llm_router.adapters import (
     LLMProviderAdapter,
     MissingCredentialsError,
+    OpenAICompatibleAdapter,
     RateLimitError,
+    TokenUsage,
     classify_rate_limit_kind,
     compact_json_schema,
     create_adapter,
@@ -74,6 +76,7 @@ class RouterResponse:
     provider_type: str
     latency_ms: int
     remaining_rpd: int | None
+    usage: dict[str, Any] | None = None
 
 
 @dataclass
@@ -90,6 +93,36 @@ class RouterStructuredResponse:
     provider_type: str
     latency_ms: int
     remaining_rpd: int | None
+    usage: dict[str, Any] | None = None
+
+
+def _resolve_usage(
+    usage_sink: TokenUsage,
+    *,
+    est_input_tokens: int,
+    raw_text: str = "",
+) -> TokenUsage:
+    """Return provider-reported usage when present, otherwise a deterministic `chars // 4` estimate."""
+    req_n = max(1, int(usage_sink.upstream_requests))
+    if usage_sink.source == "provider" and usage_sink.total_tokens > 0:
+        return TokenUsage(
+            input_tokens=int(usage_sink.input_tokens),
+            output_tokens=int(usage_sink.output_tokens),
+            thought_tokens=int(usage_sink.thought_tokens),
+            total_tokens=int(usage_sink.total_tokens),
+            upstream_requests=req_n,
+            source="provider",
+        )
+    in_est = max(1, int(est_input_tokens))
+    out_est = max(1, len(raw_text) // 4) if raw_text else 0
+    return TokenUsage(
+        input_tokens=in_est,
+        output_tokens=out_est,
+        thought_tokens=0,
+        total_tokens=in_est + out_est,
+        upstream_requests=req_n,
+        source="estimated",
+    )
 
 
 def estimate_input_tokens(
@@ -501,6 +534,7 @@ class LLMRouter:
                 else:
                     base_timeout = float(pspec.timeout_sec)
                 eff_timeout = min(base_timeout, remaining)
+                usage_sink = TokenUsage()
                 t0 = time.perf_counter()
                 try:
                     raw_text = await adapter.generate(
@@ -514,6 +548,7 @@ class LLMRouter:
                         image_mime=image_mime,
                         response_schema=response_schema,
                         thinking_level=pool_thinking,
+                        usage_out=usage_sink,
                         **kwargs,
                     )
                 except MissingCredentialsError as exc:
@@ -524,6 +559,11 @@ class LLMRouter:
                     err_str = f"{type(exc).__name__}: {exc}"
                     errors.append(f"{model_id}: {err_str}")
                     now_fail = self._now_utc()
+                    consumed = (
+                        _resolve_usage(usage_sink, est_input_tokens=model_est_tokens, raw_text="")
+                        if usage_sink.upstream_requests > 0
+                        else None
+                    )
                     if isinstance(exc, RateLimitError) or is_rate_limit_exception(exc):
                         if isinstance(exc, RateLimitError):
                             kind = exc.kind
@@ -539,6 +579,7 @@ class LLMRouter:
                                 now_utc=now_fail,
                                 policy=policy,
                                 failure_category="rate_limit",
+                                consumed_usage=consumed,
                             )
                             logger.warning(
                                 "LLMRouter 429 RPD exhausted: pool='%s' provider='%s' model='%s' -> disabled until %s",
@@ -560,6 +601,7 @@ class LLMRouter:
                                 now_utc=now_fail,
                                 policy=policy,
                                 failure_category="rate_limit",
+                                consumed_usage=consumed,
                             )
                             logger.warning(
                                 "LLMRouter 429 %s cooldown (%ds): pool='%s' provider='%s' model='%s'",
@@ -582,6 +624,7 @@ class LLMRouter:
                             error=err_str,
                             now_utc=now_fail,
                             policy=policy,
+                            consumed_usage=consumed,
                         )
                         logger.warning(
                             "LLMRouter %s (%ds cooldown): pool='%s' provider='%s' model='%s': %s",
@@ -594,6 +637,9 @@ class LLMRouter:
                         )
                     continue
 
+                resolved_usage = _resolve_usage(
+                    usage_sink, est_input_tokens=model_est_tokens, raw_text=raw_text
+                )
                 parsed_obj: Any = None
                 if validator is not None:
                     try:
@@ -608,6 +654,7 @@ class LLMRouter:
                             now_utc=self._now_utc(),
                             policy=policy,
                             failure_category="validation",
+                            consumed_usage=resolved_usage,
                         )
                         logger.warning(
                             "LLMRouter structured validation error (%ds cooldown): pool='%s' provider='%s' model='%s': %s",
@@ -622,25 +669,52 @@ class LLMRouter:
 
                 latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
                 now_ok = self._now_utc()
-                total_est = model_est_tokens + max(1, len(raw_text) // 4)
                 self.state.record_success(
                     model_id,
-                    estimated_tokens=total_est,
+                    estimated_tokens=resolved_usage.total_tokens,
                     now_utc=now_ok,
                     policy=policy,
                     latency_ms=latency_ms,
+                    input_tokens=resolved_usage.input_tokens,
+                    output_tokens=resolved_usage.output_tokens,
+                    thought_tokens=resolved_usage.thought_tokens,
+                    usage_source=resolved_usage.source,
+                    request_count=resolved_usage.upstream_requests,
                 )
+                self.state.record_pool_success(
+                    pool,
+                    model_id=model_id,
+                    provider=mspec.provider,
+                    resolved_pool=current_pool,
+                    now_utc=now_ok,
+                    latency_ms=latency_ms,
+                    tokens=resolved_usage.total_tokens,
+                    usage_source=resolved_usage.source,
+                )
+                if current_pool != pool:
+                    self.state.record_pool_success(
+                        current_pool,
+                        model_id=model_id,
+                        provider=mspec.provider,
+                        resolved_pool=current_pool,
+                        now_utc=now_ok,
+                        latency_ms=latency_ms,
+                        tokens=resolved_usage.total_tokens,
+                        usage_source=resolved_usage.source,
+                    )
                 rem_rpd = self.state.remaining_rpd(
                     model_id, rpd_limit=mspec.rpd, now_utc=now_ok, policy=policy
                 )
                 rpd_disp = f"{rem_rpd}/{mspec.rpd}" if mspec.rpd is not None else "unlimited"
                 logger.info(
-                    "LLMRouter OK: pool='%s'%s provider='%s' model='%s' latency=%dms est_remaining_rpd=%s",
+                    "LLMRouter OK: pool='%s'%s provider='%s' model='%s' latency=%dms tokens=%d (%s) est_remaining_rpd=%s",
                     current_pool,
                     f" (fallback from '{pool}')" if current_pool != pool else "",
                     mspec.provider,
                     model_id,
                     latency_ms,
+                    resolved_usage.total_tokens,
+                    resolved_usage.source,
                     rpd_disp,
                 )
                 return (
@@ -654,6 +728,7 @@ class LLMRouter:
                         provider_type=pspec.type,
                         latency_ms=latency_ms,
                         remaining_rpd=rem_rpd,
+                        usage=resolved_usage.to_dict(),
                     ),
                     parsed_obj,
                 )
@@ -735,6 +810,7 @@ class LLMRouter:
             provider_type=resp.provider_type,
             latency_ms=resp.latency_ms,
             remaining_rpd=resp.remaining_rpd,
+            usage=resp.usage,
         )
 
     async def probe_model(
@@ -775,6 +851,7 @@ class LLMRouter:
         probe_prompt = "Reply with the single letter A."
         probe_sys = "Reply with A."
         probe_in_tokens = estimate_input_tokens(probe_prompt, probe_sys)
+        usage_sink = TokenUsage()
         t0 = time.perf_counter()
         try:
             text = await adapter.generate(
@@ -785,10 +862,16 @@ class LLMRouter:
                 max_output_tokens=256,
                 timeout_sec=eff_timeout,
                 thinking_level="MINIMAL",
+                usage_out=usage_sink,
             )
         except Exception as exc:
             latency_ms = int((time.perf_counter() - t0) * 1000)
             err_str = f"{type(exc).__name__}: {exc}"
+            consumed = (
+                _resolve_usage(usage_sink, est_input_tokens=probe_in_tokens, raw_text="")
+                if usage_sink.upstream_requests > 0
+                else None
+            )
             if is_rate_limit_exception(exc) or is_transient_provider_error(exc):
                 if is_rate_limit_exception(exc):
                     if isinstance(exc, RateLimitError) and exc.kind == "rpd":
@@ -798,6 +881,7 @@ class LLMRouter:
                             now_utc=now_utc,
                             policy=policy,
                             failure_category="rate_limit",
+                            consumed_usage=consumed,
                         )
                     else:
                         cd_sec = (
@@ -812,6 +896,7 @@ class LLMRouter:
                             now_utc=now_utc,
                             policy=policy,
                             failure_category="rate_limit",
+                            consumed_usage=consumed,
                         )
                 else:
                     self.state.mark_cooldown(
@@ -820,6 +905,7 @@ class LLMRouter:
                         error=err_str,
                         now_utc=now_utc,
                         policy=policy,
+                        consumed_usage=consumed,
                     )
                 logger.info(
                     "LLMRouter smoke test transient error (cooldown only): model='%s' provider='%s' (%s)",
@@ -827,7 +913,7 @@ class LLMRouter:
                     mspec.provider,
                     err_str[:160],
                 )
-                return {
+                out_transient: dict[str, Any] = {
                     "model_id": model_id,
                     "ok": False,
                     "skipped": False,
@@ -835,7 +921,17 @@ class LLMRouter:
                     "latency_ms": latency_ms,
                     "error": err_str[:220],
                 }
-            self.state.record_verification(model_id, ok=False, error=err_str, now_utc=now_utc)
+                if consumed is not None:
+                    out_transient["usage"] = consumed.to_dict()
+                return out_transient
+            self.state.record_verification(
+                model_id,
+                ok=False,
+                error=err_str,
+                now_utc=now_utc,
+                policy=policy,
+                consumed_usage=consumed,
+            )
             self.state.record_discovered_probe(
                 mspec.provider,
                 mspec.model_name,
@@ -850,7 +946,7 @@ class LLMRouter:
                 mspec.provider,
                 err_str[:180],
             )
-            return {
+            out_fail: dict[str, Any] = {
                 "model_id": model_id,
                 "ok": False,
                 "skipped": False,
@@ -858,12 +954,23 @@ class LLMRouter:
                 "latency_ms": latency_ms,
                 "error": err_str[:220],
             }
+            if consumed is not None:
+                out_fail["usage"] = consumed.to_dict()
+            return out_fail
 
         latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
         clean_sample = str(text or "").strip()
         if not clean_sample:
             err_str = "ProviderError: Smoke test returned empty response."
-            self.state.record_verification(model_id, ok=False, error=err_str, now_utc=now_utc)
+            consumed = _resolve_usage(usage_sink, est_input_tokens=probe_in_tokens, raw_text="")
+            self.state.record_verification(
+                model_id,
+                ok=False,
+                error=err_str,
+                now_utc=now_utc,
+                policy=policy,
+                consumed_usage=consumed,
+            )
             self.state.record_discovered_probe(
                 mspec.provider,
                 mspec.model_name,
@@ -879,16 +986,24 @@ class LLMRouter:
                 "transient": False,
                 "latency_ms": latency_ms,
                 "error": err_str,
+                "usage": consumed.to_dict(),
             }
 
-        self.state.record_verification(model_id, ok=True, now_utc=now_utc)
-        total_est = probe_in_tokens + max(1, len(clean_sample) // 4)
+        resolved_usage = _resolve_usage(
+            usage_sink, est_input_tokens=probe_in_tokens, raw_text=clean_sample
+        )
+        self.state.record_verification(model_id, ok=True, now_utc=now_utc, policy=policy)
         self.state.record_success(
             model_id,
-            estimated_tokens=total_est,
+            estimated_tokens=resolved_usage.total_tokens,
             now_utc=now_utc,
             policy=policy,
             latency_ms=latency_ms,
+            input_tokens=resolved_usage.input_tokens,
+            output_tokens=resolved_usage.output_tokens,
+            thought_tokens=resolved_usage.thought_tokens,
+            usage_source=resolved_usage.source,
+            request_count=resolved_usage.upstream_requests,
         )
         self.state.record_discovered_probe(
             mspec.provider,
@@ -898,11 +1013,16 @@ class LLMRouter:
             latency_ms=latency_ms,
             now_utc=now_utc,
         )
+        status_after = self.state.get_model_status(
+            model_id, rpd_limit=mspec.rpd, now_utc=now_utc, policy=policy
+        )
         logger.info(
-            "LLMRouter smoke test OK: model='%s' provider='%s' latency=%dms sample=%r",
+            "LLMRouter smoke test OK: model='%s' provider='%s' latency=%dms tokens=%d (%s) sample=%r",
             model_id,
             mspec.provider,
             latency_ms,
+            resolved_usage.total_tokens,
+            resolved_usage.source,
             clean_sample[:24],
         )
         return {
@@ -911,6 +1031,11 @@ class LLMRouter:
             "skipped": False,
             "latency_ms": latency_ms,
             "sample": clean_sample[:24],
+            "usage": resolved_usage.to_dict(),
+            "requests_today": status_after["requests_today"],
+            "remaining_rpd": status_after["remaining_rpd"],
+            "tokens_today": status_after["tokens_today"],
+            "total_tokens_est": status_after["reliability"]["total_tokens_est"],
         }
 
     async def verify_untested_models(
@@ -1141,6 +1266,7 @@ class LLMRouter:
                 "cursor": self.state.get_pool_cursor(pname),
                 "ready_models": ready_count,
                 "total_models": len(pspec.models),
+                "last_success": self.state.get_pool_last_success(pname),
             }
 
         return {
