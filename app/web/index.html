@@ -687,10 +687,16 @@
         </div>
 
         <div class="router-section-divider"></div>
-        <h3 style="margin-bottom:8px;">Active Evolved Dialogue Rules <span class="muted">(<code>./data/soul/evolved_rules.json</code>)</span></h3>
-        <div id="evolution-rules-list" class="plugin-cards">
-          <p class="muted">No micro-evolved dialogue rules active yet.</p>
-        </div>
+        <details class="evolution-rules-details" id="evolution-rules-section">
+          <summary class="evolution-rules-summary">
+            <span class="evolution-rules-title">Active Evolved Dialogue Rules</span>
+            <span class="tag" id="evolution-rules-count-tag">0 rules</span>
+            <span class="muted">(<code>./data/soul/evolved_rules.json</code>)</span>
+          </summary>
+          <div id="evolution-rules-list" class="plugin-cards evolution-rules-body">
+            <p class="muted">No micro-evolved dialogue rules active yet.</p>
+          </div>
+        </details>
       </div>
 
       <div class="card">

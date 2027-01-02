@@ -147,6 +147,7 @@
   const btnAddEvolutionWish = document.getElementById("btn-add-evolution-wish");
   const evolutionWishesList = document.getElementById("evolution-wishes-list");
   const evolutionRulesList = document.getElementById("evolution-rules-list");
+  const evolutionRulesCountTag = document.getElementById("evolution-rules-count-tag");
   const proposalsList = document.getElementById("proposals-list");
   const btnGenerateProposal = document.getElementById("btn-generate-proposal");
 
@@ -4130,12 +4131,16 @@
   }
 
   function renderEvolutionRules(rules) {
+    const list = Array.isArray(rules) ? rules : [];
+    if (evolutionRulesCountTag) {
+      evolutionRulesCountTag.textContent = list.length === 1 ? "1 rule" : `${list.length} rules`;
+    }
     if (!evolutionRulesList) return;
-    if (!rules || !rules.length) {
+    if (!list.length) {
       evolutionRulesList.innerHTML = '<p class="muted">No micro-evolved dialogue rules active yet.</p>';
       return;
     }
-    evolutionRulesList.innerHTML = rules
+    evolutionRulesList.innerHTML = list
       .map((r) => {
         const condTags = [
           r.plugin_id ? `plugin:${r.plugin_id}` : "",

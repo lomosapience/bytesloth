@@ -782,3 +782,14 @@ def test_daily_evolution_failure_sets_backoff_preserves_date_and_active_brain(
     asyncio.run(svc._maybe_run_daily_evolution())
     assert svc._last_evolution_error == "sentinel"
     assert svc._last_evolution_error_at_iso == calls_before
+
+
+def test_evolved_rules_section_is_collapsible_ui_smoke() -> None:
+    html = (PROJECT_ROOT / "app" / "web" / "index.html").read_text(encoding="utf-8")
+    js = (PROJECT_ROOT / "app" / "web" / "app.js").read_text(encoding="utf-8")
+    css = (PROJECT_ROOT / "app" / "web" / "style.css").read_text(encoding="utf-8")
+    assert 'id="evolution-rules-section"' in html
+    assert 'id="evolution-rules-count-tag"' in html
+    assert "<details class=\"evolution-rules-details\"" in html
+    assert "evolution-rules-count-tag" in js
+    assert ".evolution-rules-summary" in css

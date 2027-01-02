@@ -2819,3 +2819,53 @@ textarea:focus {
   border: 1px solid rgba(63, 185, 80, 0.5);
   white-space: nowrap;
 }
+
+.evolution-rules-details {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.evolution-rules-summary {
+  list-style: none;
+  cursor: pointer;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  user-select: none;
+  font-size: 0.88rem;
+  transition: background 0.15s ease;
+}
+
+.evolution-rules-summary::-webkit-details-marker {
+  display: none;
+}
+
+.evolution-rules-summary::before {
+  content: "\25B6";
+  font-size: 0.68rem;
+  color: var(--muted);
+  flex-shrink: 0;
+  transition: transform 0.15s ease;
+}
+
+.evolution-rules-details[open] > .evolution-rules-summary::before {
+  transform: rotate(90deg);
+}
+
+.evolution-rules-summary:hover {
+  background: rgba(88, 166, 255, 0.06);
+}
+
+.evolution-rules-title {
+  font-weight: 700;
+  color: var(--text);
+}
+
+.evolution-rules-body {
+  padding: 0 12px 12px;
+  margin-top: 10px;
+}
