@@ -790,6 +790,11 @@ class ByteSlothService:
             atomic_write_json(vm_path, doc)
             self.soul.invalidate_local_mappings_cache()
 
+        for rid in patch.remove_rule_ids:
+            clean_rid = str(rid or "").strip()
+            if clean_rid:
+                self.soul.remove_evolved_rule(clean_rid)
+
         for dr in patch.dialogue_rules:
             self.soul.upsert_evolved_rule(
                 EvolvedDialogueRule(
