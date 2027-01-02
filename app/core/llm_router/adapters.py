@@ -456,13 +456,10 @@ class GeminiAdapter:
             )
             min_toks = _THINKING_MIN_OUTPUT_TOKENS.get(thinking_level, 1024)
             cur_toks = int(cfg_kwargs["max_output_tokens"])
-            if cur_toks < min_toks:
-                cfg_kwargs["max_output_tokens"] = min_toks
-            elif cur_toks >= 1024:
-                headroom = {"MINIMAL": 512, "LOW": 2048, "MEDIUM": 4096, "HIGH": 4096}.get(
-                    thinking_level, 2048
-                )
-                cfg_kwargs["max_output_tokens"] = min(8192, cur_toks + headroom)
+            headroom = {"MINIMAL": 512, "LOW": 2048, "MEDIUM": 4096, "HIGH": 4096}.get(
+                thinking_level, 2048
+            )
+            cfg_kwargs["max_output_tokens"] = min(8192, max(min_toks, cur_toks + headroom))
 
         supports_json_schema = hasattr(types, "GenerateContentConfig") and (
             "response_json_schema" in getattr(types.GenerateContentConfig, "model_fields", {})

@@ -1044,7 +1044,20 @@ def test_gemini_adapter_single_retry_afc_disabled_and_balanced_thinking(
     assert cfg1.http_options.timeout == 12000
     assert cfg1.automatic_function_calling.disable is True
     assert cfg1.thinking_config.thinking_level == genai_types.ThinkingLevel.LOW
-    assert cfg1.max_output_tokens == 1024
+    assert cfg1.max_output_tokens == 2428
+
+    # smart pool default max_output_tokens=900 must receive full LOW thinking headroom (+2048 -> 2948)
+    asyncio.run(
+        adapter.generate(
+            "hi",
+            "sys",
+            smart_model,
+            max_output_tokens=900,
+            timeout_sec=12.0,
+            thinking_level="LOW",
+        )
+    )
+    assert recorded_calls[-1]["config"].max_output_tokens == 2948
 
     # 2. pulse pool -> MINIMAL thinking + >=512 output token headroom + timeout <10s clamps server deadline to 10000ms
     out2 = asyncio.run(
@@ -1061,7 +1074,7 @@ def test_gemini_adapter_single_retry_afc_disabled_and_balanced_thinking(
     cfg2 = recorded_calls[-1]["config"]
     assert cfg2.http_options.timeout == 10000
     assert cfg2.thinking_config.thinking_level == genai_types.ThinkingLevel.MINIMAL
-    assert cfg2.max_output_tokens == 512
+    assert cfg2.max_output_tokens == 772
 
     # 3. gemma-* skips thinking_config cleanly
     asyncio.run(

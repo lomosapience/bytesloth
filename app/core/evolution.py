@@ -52,11 +52,11 @@ Rules:
 3. Tune **Living Vitals** (`vitals_telemetry`, unmapped plugins, flat stats) via `vitals_evolution` or **Autonomous Soul** (`autonomous_soul_health`, offline fallback variety) via `autonomous_soul`.
 4. List 1-3 concrete lived triggers in `inspired_by`.
 5. Choose `tier` and `target_scope` cleanly:
-   - `tier="micro"` (`auto_patch` structured data, 1-click apply, ZERO code edits): custom stats (`default` 0..100, `decay_per_day` -20..+20), `vital_mappings` deltas (strictly `-15..+15`), conditional `dialogue_rules`, `offline_quips`, or `settings_tweaks` (ONLY `spotlight_every_n_cycles` or exact existing boolean/number keys listed under `Installed Plugins`; NEVER invent new setting keys). Brief human summary in `agy_prompt`.
+   - `tier="micro"` (`auto_patch` structured data, 1-click apply, ZERO code edits): custom stats (`default` 0..100, `decay_per_day` -20..+20), `vital_mappings` deltas (strictly `-15..+15`), conditional `dialogue_rules` (prefer plugin-specific or time-blocked rules over global `plugin_id=""` wildcards), `remove_rule_ids` (prune stale, expired, or duplicate rule IDs from `Active Evolved Dialogue Rules`), `offline_quips`, or `settings_tweaks` (ONLY `spotlight_every_n_cycles` or exact existing boolean/number keys listed under `Installed Plugins`; NEVER invent new setting keys). Brief human summary in `agy_prompt`.
    - `tier="code"` (`auto_patch=null`): new plugins, 1-bit animated sprites, or Python logic.
    - `target_scope="local"`: personal home/owner/inside-joke evolutions -> `./data/local_plugins/<id>/`, `./data/local_sprites/<pack>/`, or `SoulEngine.register_custom_stat(...)` (NEVER edit git-tracked `./plugins/`, `app/`, or `./data/plugins/`).
    - `target_scope="registry"`: reusable upgrades via PR to `./plugins/<id>/` or `app/core/soul.py`/`brain.py` (reference `.agent/skills/slice-character-sprites/SKILL.md` and `.agent/skills/create-bytesloth-plugin/SKILL.md`).
-6. Honor owner wishes & signals, learn from `past_impacts`, and NEVER repeat `rejected_or_rolled_back` or already-installed features."""
+6. Honor owner wishes & fresh signals, learn from `past_impacts`, rotate across categories/tiers (`vitals_evolution`, `autonomous_soul`, `new_sprites`, `new_plugin`, `persona_evolution`, `new_behavior`), and NEVER repeat themes/directives already in `Active Evolved Dialogue Rules`, `Previous Proposals`, `rejected_or_rolled_back`, or already-installed features."""
 
 
 class AutoPatchCustomStat(BaseModel):
@@ -120,8 +120,21 @@ class AutoPatchSpec(BaseModel):
     custom_stats: list[AutoPatchCustomStat] = Field(default_factory=list, max_length=3)
     vital_mappings: dict[str, dict[str, dict[str, int]]] = Field(default_factory=dict)
     dialogue_rules: list[AutoPatchDialogueRule] = Field(default_factory=list, max_length=2)
+    remove_rule_ids: list[str] = Field(default_factory=list, max_length=6)
     offline_quips: list[AutoPatchOfflineQuips] = Field(default_factory=list, max_length=2)
     settings_tweaks: list[AutoPatchSettingTweak] = Field(default_factory=list, max_length=3)
+
+    @field_validator("remove_rule_ids")
+    @classmethod
+    def _clean_remove_rule_ids(cls, value: list[str]) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+        for raw in value or []:
+            clean = str(raw or "").strip()
+            if clean and clean not in seen:
+                seen.add(clean)
+                out.append(clean)
+        return out
 
     @field_validator("vital_mappings")
     @classmethod
@@ -155,6 +168,7 @@ class AutoPatchSpec(BaseModel):
             self.custom_stats
             or self.vital_mappings
             or self.dialogue_rules
+            or self.remove_rule_ids
             or self.offline_quips
             or self.settings_tweaks
         )
@@ -1085,14 +1099,73 @@ class EvolutionEngine:
             "autonomous_soul_health": self.soul.get_autonomous_health_summary(),
         }
 
-    def _collect_plugin_signals(self, limit: int = 10) -> list[dict[str, Any]]:
+    def _signal_cutoff_utc(self, now_local: datetime) -> datetime:
+        """Return UTC cutoff for plugin evolution signals (since latest LLM proposal, bounded to 36–48h)."""
+        now_utc = (
+            now_local.astimezone(timezone.utc)
+            if now_local.tzinfo is not None
+            else now_local.replace(tzinfo=timezone.utc)
+        )
+        floor_48h = now_utc - timedelta(hours=48)
+        default_36h = now_utc - timedelta(hours=36)
+        latest_llm_dt: datetime | None = None
+        for prop in self._proposals:
+            if not prop.used_llm or not prop.created_at:
+                continue
+            try:
+                dt = datetime.fromisoformat(str(prop.created_at).replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                else:
+                    dt = dt.astimezone(timezone.utc)
+            except ValueError:
+                continue
+            if latest_llm_dt is None or dt > latest_llm_dt:
+                latest_llm_dt = dt
+        if latest_llm_dt is None:
+            return default_36h
+        return min(now_utc, max(floor_48h, latest_llm_dt))
+
+    def _collect_plugin_signals(
+        self, limit: int = 10, *, since: datetime | None = None
+    ) -> list[dict[str, Any]]:
         if self._signal_provider is None:
             return []
         try:
-            return list(self._signal_provider(limit) or [])[:limit]
+            if since is not None:
+                try:
+                    raw_signals = list(self._signal_provider(limit, since=since) or [])
+                except TypeError:
+                    raw_signals = list(self._signal_provider(limit) or [])
+            else:
+                raw_signals = list(self._signal_provider(limit) or [])
         except Exception as exc:
             logger.debug("Plugin evolution signal collection failed: %s", exc)
             return []
+        if since is None:
+            return raw_signals[:limit]
+        since_utc = (
+            since.astimezone(timezone.utc)
+            if since.tzinfo is not None
+            else since.replace(tzinfo=timezone.utc)
+        )
+        filtered: list[dict[str, Any]] = []
+        for sig in raw_signals:
+            if isinstance(sig, dict) and sig.get("timestamp"):
+                try:
+                    ts = datetime.fromisoformat(str(sig["timestamp"]).replace("Z", "+00:00"))
+                    if ts.tzinfo is None:
+                        ts = ts.replace(tzinfo=timezone.utc)
+                    else:
+                        ts = ts.astimezone(timezone.utc)
+                    if ts < since_utc:
+                        continue
+                except ValueError:
+                    pass
+            filtered.append(sig)
+            if len(filtered) >= limit:
+                break
+        return filtered
 
     async def generate_proposal(
         self,
@@ -1171,11 +1244,32 @@ class EvolutionEngine:
         ][:3]
         active_wishes = self.list_wishes(status="active")
         wish_ids = [w.id for w in active_wishes]
-        plugin_signals = self._collect_plugin_signals(limit=6)
+        signal_since = self._signal_cutoff_utc(now_local)
+        plugin_signals = self._collect_plugin_signals(limit=6, since=signal_since)
         signals_block = (
-            f"Interactive Plugin & User Feedback Signals (HIGH PRIORITY — honor owner requests):\n"
+            f"Fresh Plugin & User Feedback Signals since last evolution (do NOT repeat already-evolved rules):\n"
             f"{json.dumps(plugin_signals, ensure_ascii=True, separators=(',', ':'))}\n\n"
             if plugin_signals
+            else ""
+        )
+        active_rules_brief = (
+            [
+                {
+                    "id": r.id,
+                    "plugin": r.plugin_id or "*",
+                    "time": r.time_block or "*",
+                    "directive": r.directive[:110],
+                }
+                for r in self.soul.list_evolved_rules()
+            ]
+            if self.soul is not None and hasattr(self.soul, "list_evolved_rules")
+            else []
+        )
+        active_rules_block = (
+            "Active Evolved Dialogue Rules (DO NOT duplicate these themes; use auto_patch.remove_rule_ids to prune stale/expired/duplicate rules):\n"
+            + json.dumps(active_rules_brief, ensure_ascii=True, separators=(",", ":"))
+            + "\n\n"
+            if active_rules_brief
             else ""
         )
         wishes_block = (
@@ -1204,6 +1298,7 @@ class EvolutionEngine:
             f"Date: {day_key} ({now_local.strftime('%A %H:%M')})\n\n"
             f"{wishes_block}"
             f"{signals_block}"
+            f"{active_rules_block}"
             f"ByteSloth Living Soul & Lived Memories:\n{json.dumps(soul_snapshot, ensure_ascii=True, separators=(',', ':'))}\n\n"
             f"Installed Plugins:\n{json.dumps(plugin_summary, ensure_ascii=True, separators=(',', ':'))}\n\n"
             f"Behavior Variability, 7-Day Baseline, Streaks & Transition Metrics:\n{json.dumps(metrics, ensure_ascii=True, separators=(',', ':'))}\n\n"

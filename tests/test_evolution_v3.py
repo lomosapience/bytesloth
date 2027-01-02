@@ -792,4 +792,127 @@ def test_evolved_rules_section_is_collapsible_ui_smoke() -> None:
     assert 'id="evolution-rules-count-tag"' in html
     assert "<details class=\"evolution-rules-details\"" in html
     assert "evolution-rules-count-tag" in js
+    assert "ACTIVE_TAB_STORAGE_KEY" in js
+    assert "readSavedTab" in js
+    assert "pendingRestoreTab" in js
     assert ".evolution-rules-summary" in css
+
+
+def test_evolution_signal_cutoff_active_rules_prompt_remove_rule_ids_and_wildcard_cap(
+    tmp_path: Path,
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.core.evolution import EvolutionProposal
+    from app.core.soul import EvolvedDialogueRule
+    from app.main import create_app
+
+    cfg = Settings(
+        display_backend="mock",
+        gemini_api_key="",
+        data_dir=str(tmp_path / "data"),
+        evolution_enabled=False,
+    )
+    app = create_app(settings=cfg, run_scheduler=False)
+
+    with TestClient(app) as client:
+        svc = app.state.service
+        # Seed 1 plugin-specific rule + 5 wildcard rules to verify wildcard cap
+        svc.soul.upsert_evolved_rule(
+            EvolvedDialogueRule(id="stale_old_rule", plugin_id="", directive="Old joke about NYE hoodies.")
+        )
+        for idx in range(4):
+            svc.soul.upsert_evolved_rule(
+                EvolvedDialogueRule(id=f"wild_rule_{idx}", plugin_id="", directive=f"Wildcard rule {idx}.")
+            )
+        svc.soul.upsert_evolved_rule(
+            EvolvedDialogueRule(id="lan_specific_rule", plugin_id="lan_gossip", directive="Watch the LAN.")
+        )
+        matched = svc.soul.get_matching_evolved_rules(plugin_id="lan_gossip")
+        assert len(matched) == 4  # 1 specific + capped 3 wildcards
+        assert matched[0].id == "lan_specific_rule"
+        assert sum(1 for r in matched if not r.plugin_id) == 3
+
+        # Seed a prior LLM proposal so _signal_cutoff_utc uses its timestamp
+        now_local = datetime(2027, 1, 2, 9, 0, tzinfo=timezone.utc)
+        old_prop = EvolutionProposal(
+            id="2027-01-01_01",
+            created_at="2027-01-01T08:00:00+00:00",
+            date_key="2027-01-01",
+            title="Prior Proposal",
+            category="persona_evolution",
+            observations=["Obs"],
+            expected_impact="Impact",
+            agy_prompt="Summary",
+            used_llm=True,
+            model="mock",
+        )
+        svc.evolution._proposals = [old_prop]
+        captured: dict[str, Any] = {}
+
+        # Legacy 1-arg signal_provider still gets post-filtered by timestamp
+        svc.evolution._signal_provider = lambda lim: [
+            {"timestamp": "2026-12-28T10:00:00+00:00", "text": "old stand-up question"},
+            {"timestamp": "2027-01-02T07:00:00+00:00", "text": "fresh morning signal"},
+        ]
+
+        class _FakeEvoRouter:
+            def has_enabled_providers(self) -> bool:
+                return True
+
+            def get_pool_budget(self, pool: str):
+                from app.core.llm_router.config import DEFAULT_POOL_BUDGETS
+
+                return DEFAULT_POOL_BUDGETS[pool]
+
+            async def generate_structured(self, schema_cls, *, user_prompt: str, **kwargs):
+                captured["user_prompt"] = user_prompt
+                return LLMCompletionResult(
+                    parsed=EvolutionProposalOutput(
+                        tier="micro",
+                        category="vitals_evolution",
+                        target_scope="local",
+                        title="Prune Stale & Add Fresh",
+                        observations=["Observed stale rule."],
+                        expected_impact="Cuts prompt bloat.",
+                        auto_patch=AutoPatchSpec(
+                            summary="Prune stale rule and add fresh rule.",
+                            remove_rule_ids=["stale_old_rule"],
+                            dialogue_rules=[
+                                {
+                                    "id": "fresh_rule_1",
+                                    "plugin_id": "core_hoodie",
+                                    "directive": "Fresh concise directive.",
+                                }
+                            ],
+                        ),
+                        agy_prompt="Tier-1 prune & replace.",
+                    ),
+                    provider_id="pool:mock",
+                    provider_name="mock (evolution)",
+                    provider_type="openai_compatible",
+                    model="mock-model",
+                    latency_ms=10,
+                )
+
+        svc.evolution.model_router = _FakeEvoRouter()
+        prop = asyncio.run(svc.evolution.generate_proposal(installed_plugins=[], now_local=now_local))
+        prompt = captured["user_prompt"]
+        assert "fresh morning signal" in prompt
+        assert "old stand-up question" not in prompt
+        assert "Active Evolved Dialogue Rules" in prompt
+        assert "stale_old_rule" in prompt
+
+        # Apply Tier-1 patch -> removes stale_old_rule, adds fresh_rule_1
+        r_apply = client.post(f"/api/evolution/proposals/{prop.id}/apply-patch")
+        assert r_apply.status_code == 200
+        rule_ids_after = {r.id for r in svc.soul.list_evolved_rules()}
+        assert "stale_old_rule" not in rule_ids_after
+        assert "fresh_rule_1" in rule_ids_after
+
+        # Rollback restores stale_old_rule and removes fresh_rule_1
+        r_rb = client.post(f"/api/evolution/proposals/{prop.id}/rollback")
+        assert r_rb.status_code == 200
+        rule_ids_rb = {r.id for r in svc.soul.list_evolved_rules()}
+        assert "stale_old_rule" in rule_ids_rb
+        assert "fresh_rule_1" not in rule_ids_rb

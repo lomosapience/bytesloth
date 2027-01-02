@@ -1160,9 +1160,12 @@ class SoulEngine:
         *,
         plugin_id: str = "",
         hour: int | None = None,
+        max_wildcard: int = 3,
+        max_total: int = 5,
     ) -> list[EvolvedDialogueRule]:
         tb = _hour_to_time_block(hour) if hour is not None else ""
-        matched: list[EvolvedDialogueRule] = []
+        specific: list[EvolvedDialogueRule] = []
+        wildcards: list[EvolvedDialogueRule] = []
         for rule in self._evolved_rules:
             if not rule.enabled:
                 continue
@@ -1178,8 +1181,12 @@ class SoulEngine:
                 continue
             if rule.min_stress is not None and self.identity.stress < rule.min_stress:
                 continue
-            matched.append(rule)
-        return matched
+            if rule.plugin_id:
+                specific.append(rule)
+            else:
+                wildcards.append(rule)
+        capped_wildcards = wildcards[: max(0, int(max_wildcard))]
+        return (specific + capped_wildcards)[: max(1, int(max_total))]
 
     def add_offline_quips(self, bucket: str, quips: list[str]) -> list[str]:
         """Append unique sanitized <70 ASCII quips into `offline_deck.json` and save atomically."""
