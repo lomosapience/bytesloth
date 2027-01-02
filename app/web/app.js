@@ -147,6 +147,7 @@
   const btnAddEvolutionWish = document.getElementById("btn-add-evolution-wish");
   const evolutionWishesList = document.getElementById("evolution-wishes-list");
   const evolutionRulesList = document.getElementById("evolution-rules-list");
+  const evolutionRulesCountTag = document.getElementById("evolution-rules-count-tag");
   const proposalsList = document.getElementById("proposals-list");
   const btnGenerateProposal = document.getElementById("btn-generate-proposal");
 
@@ -3053,6 +3054,7 @@
       llmRouterMeta.innerHTML = `
         <span><strong>Config:</strong> <code>${escapeHtml(poolRouter.config_path || "config/llm_router.yaml")}</code>${poolRouter.is_override ? ' <span class="tag tag-active">LOCAL OVERRIDE</span>' : ""}</span>
         <span><strong>Pulse Cadence:</strong> ${escapeHtml(effMin)}m ${sched.adaptive_cadence ? "(adaptive)" : "(fixed)"}</span>
+        <span><strong>Smart Cadence:</strong> ${escapeHtml(sched.smart_interval_minutes ?? 15)}m</span>
         <span><strong>Reflection Target:</strong> ~${escapeHtml(sched.reflection_target_minutes ?? 90)}m</span>
         <span><strong>Evolution Window:</strong> ${escapeHtml(sched.evolution_window || "00:05")} ${escapeHtml(sched.timezone || "")} (every ${escapeHtml(sched.evolution_interval_hours ?? 24)}h)</span>
         <span><strong>Quota Reset:</strong> ${escapeHtml(reset.reset_time || "00:00")} ${escapeHtml(reset.timezone || "")} (+${escapeHtml(reset.buffer_minutes ?? 1)}m)</span>
@@ -4129,12 +4131,16 @@
   }
 
   function renderEvolutionRules(rules) {
+    const list = Array.isArray(rules) ? rules : [];
+    if (evolutionRulesCountTag) {
+      evolutionRulesCountTag.textContent = list.length === 1 ? "1 rule" : `${list.length} rules`;
+    }
     if (!evolutionRulesList) return;
-    if (!rules || !rules.length) {
+    if (!list.length) {
       evolutionRulesList.innerHTML = '<p class="muted">No micro-evolved dialogue rules active yet.</p>';
       return;
     }
-    evolutionRulesList.innerHTML = rules
+    evolutionRulesList.innerHTML = list
       .map((r) => {
         const condTags = [
           r.plugin_id ? `plugin:${r.plugin_id}` : "",

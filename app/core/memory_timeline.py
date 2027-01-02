@@ -865,7 +865,7 @@ class MemoryTimelineEngine:
         """Return a token-bounded hierarchical memory slice + FTS5 recalled past moments."""
         is_full = detail == "full"
         tier_limits = (
-            {"hour": 12, "day": 10, "week": 6, "month": 6, "year": 5}
+            {"hour": 5, "day": 4, "week": 2, "month": 2, "year": 2}
             if is_full
             else {"hour": 4, "day": 3, "week": 2}
         )
@@ -896,11 +896,11 @@ class MemoryTimelineEngine:
                         "tier": hit["tier"],
                         "period": hit["period_key"],
                         "mood": hit.get("mood", "idle"),
-                        "facts": (payload.get("facts") or [])[: (4 if is_full else 3)],
+                        "facts": (payload.get("facts") or [])[:3],
                         **({"reflection": payload["reflection"]} if payload.get("reflection") else {}),
                     }
                 )
-                if len(recalled) >= (6 if is_full else 4):
+                if len(recalled) >= (3 if is_full else 4):
                     break
 
         if not pyramid and not recalled:

@@ -3021,3 +3021,102 @@ def test_smart_pool_soft_timeout_transitions_to_pulse_and_blocks_legacy_bypass(
     assert res_legacy.parsed.reply == "legacy"
     assert legacy_calls["count"] == 1
 
+
+def test_scheduled_smart_cadence_promotion_and_compact_smart_prompt(tmp_path: Path) -> None:
+    import shutil
+
+    from app.core.memory_timeline import (
+        TimelineNode,
+        TimelineNodePayload,
+        day_bounds,
+        hour_bounds,
+        month_bounds,
+        week_bounds,
+        year_bounds,
+    )
+    from app.core.service import ByteSlothService
+
+    plugins_dir = tmp_path / "plugins"
+    shutil.copytree(PROJECT_ROOT / "plugins" / "core_hoodie", plugins_dir / "core_hoodie")
+
+    settings = Settings(
+        data_dir=str(tmp_path / "data"),
+        plugins_dir=str(plugins_dir),
+        gemini_api_key="",
+        display_backend="mock",
+        llm_router_config=str(PROJECT_ROOT / "config" / "llm_router.yaml"),
+        llm_router_enabled=True,
+        sleep_start="03:00",
+        sleep_end="03:01",
+    )
+    svc = ByteSlothService(settings)
+    svc._bg_maintenance_enabled = False
+    pool_router = svc.model_router.pool_router
+    assert pool_router is not None
+    pool_router._provider_has_credentials = lambda pid: pid == "gemini_free"  # type: ignore[method-assign]
+
+    assert svc.model_router.get_pool_smart_interval_minutes() == 15
+    assert svc._should_promote_scheduled_to_smart(now_mono=100.0) is True
+
+    # Seed > 6 hour/day nodes in timeline so compaction caps are verified
+    tz = svc.soul.timeline._tz
+    for h_idx in range(7):
+        hk = f"2026-12-27T{10 + h_idx:02d}"
+        s, e, pk = hour_bounds(hk, tz)
+        svc.soul.timeline.upsert_node(
+            TimelineNode(tier="hour", period_key=hk, parent_key=pk, started_at=s, ended_at=e, mood="coding", payload=TimelineNodePayload(facts=[f"h{h_idx}"]))
+        )
+    for d_idx in range(6):
+        dk = f"2026-12-{20 + d_idx:02d}"
+        s, e, pk = day_bounds(dk, tz)
+        svc.soul.timeline.upsert_node(
+            TimelineNode(tier="day", period_key=dk, parent_key=pk, started_at=s, ended_at=e, mood="idle", payload=TimelineNodePayload(facts=[f"d{d_idx}"]))
+        )
+    ws, we, wpk = week_bounds("2026-W52", tz)
+    svc.soul.timeline.upsert_node(TimelineNode(tier="week", period_key="2026-W52", parent_key=wpk, started_at=ws, ended_at=we, mood="idle", payload=TimelineNodePayload(facts=["w"])))
+    ms, me, mpk = month_bounds("2026-12", tz)
+    svc.soul.timeline.upsert_node(TimelineNode(tier="month", period_key="2026-12", parent_key=mpk, started_at=ms, ended_at=me, mood="idle", payload=TimelineNodePayload(facts=["m"])))
+    ys, ye, ypk = year_bounds("2026", tz)
+    svc.soul.timeline.upsert_node(TimelineNode(tier="year", period_key="2026", parent_key=ypk, started_at=ys, ended_at=ye, mood="idle", payload=TimelineNodePayload(facts=["y"])))
+
+    full_pyr = svc.soul.timeline.build_pyramid_context(detail="full")
+    assert set(full_pyr.keys()) >= {"hour", "day", "week", "month", "year"}
+    assert len(full_pyr["hour"]) <= 5
+    assert len(full_pyr["day"]) <= 4
+    assert len(full_pyr["week"]) <= 2
+    assert len(full_pyr["month"]) <= 2
+    assert len(full_pyr["year"]) <= 2
+
+    seen_pools: list[str] = []
+    seen_prompts: list[str] = []
+
+    class _PoolSpyAdapter:
+        async def generate(self, prompt: str, system_prompt: str, model_config: ModelSpec, **kwargs: Any) -> str:
+            seen_prompts.append(prompt)
+            return json.dumps({
+                "emotion": "coding",
+                "caption": "Smart cadence check.",
+                "memory_note": "",
+                "reason": "test",
+            })
+
+    orig_gen = pool_router.generate_structured
+
+    async def _spy_gen(schema_cls: Any, *, pool: str, **kwargs: Any) -> Any:
+        seen_pools.append(pool)
+        return await orig_gen(schema_cls, pool=pool, **kwargs)
+
+    pool_router._adapters["gemini_free"] = _PoolSpyAdapter()
+    pool_router.generate_structured = _spy_gen  # type: ignore[method-assign]
+
+    asyncio.run(svc.refresh(source="scheduled_smart"))
+    assert seen_pools == ["smart"]
+    assert svc._last_smart_refresh_mono > 0
+    assert '\n  "vitals"' not in seen_prompts[0]
+    assert '\n  "ambient"' not in seen_prompts[0]
+
+    # 5 min later stays on pulse; after 15 min promotes to smart again
+    assert svc._should_promote_scheduled_to_smart(now_mono=svc._last_smart_refresh_mono + 300.0) is False
+    assert svc._should_promote_scheduled_to_smart(now_mono=svc._last_smart_refresh_mono + 901.0) is True
+    svc.soul.close()
+
