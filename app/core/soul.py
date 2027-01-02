@@ -22,6 +22,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+from app.core.llm_router import estimate_input_tokens
 from app.core.memory_timeline import MemoryTimelineEngine
 from app.core.model_router import ModelRouter
 from app.core.persistence import append_jsonl_line, atomic_write_json, atomic_write_text
@@ -1619,12 +1620,13 @@ class SoulEngine:
                 "boredom_score": streak.boredom_score,
                 "reason": streak.reason,
             }
-        timeline_ctx = self.timeline.build_pyramid_context(
-            query_text=query_text,
-            detail=timeline_detail,
-        )
-        if timeline_ctx:
-            payload["memory_timeline"] = timeline_ctx
+        if timeline_detail != "none":
+            timeline_ctx = self.timeline.build_pyramid_context(
+                query_text=query_text,
+                detail=timeline_detail,
+            )
+            if timeline_ctx:
+                payload["memory_timeline"] = timeline_ctx
         return payload
 
     # ---- Autonomous Streak-Breaking & Memory Recall Heuristic (Zero-RAM overhead) ----
@@ -2624,13 +2626,28 @@ class SoulEngine:
             return False
 
         per_bucket = max(5, min(MAX_CAPTIONS_PER_BUCKET, int(items_per_bucket)))
-        soul_ctx = self.format_soul_context_for_prompt(memory_limit=14)
-        prompt = (
-            f"Soul State:\n{json.dumps(soul_ctx, ensure_ascii=True, indent=2)}\n\n"
-            f"Recent Context: {recent_context or 'Regular developer desk day in Stockholm.'}\n\n"
-            f"Generate {per_bucket} witty, non-repetitive English captions (<= 70 ASCII chars each, no emojis) "
-            f"for EACH bucket: `idle`, `night`, `weekend`, `cabin_fever_mild`, `cabin_fever_deep`."
-        )
+
+        def _compose_deck_prompt(*, memory_limit: int, timeline_detail: str) -> str:
+            soul_ctx = self.format_soul_context_for_prompt(
+                memory_limit=memory_limit,
+                timeline_detail=timeline_detail,
+            )
+            return (
+                f"Soul State:\n{json.dumps(soul_ctx, ensure_ascii=True, separators=(',', ':'))}\n\n"
+                f"Recent Context: {recent_context or 'Regular developer desk day in Stockholm.'}\n\n"
+                f"Generate {per_bucket} witty, non-repetitive English captions (<= 70 ASCII chars each, no emojis) "
+                f"for EACH bucket: `idle`, `night`, `weekend`, `cabin_fever_mild`, `cabin_fever_deep`."
+            )
+
+        def _fit_deck_prompt(max_prompt_tokens: int) -> str:
+            candidate = ""
+            for mem_lim, tl_detail in ((6, "minimal"), (3, "none")):
+                candidate = _compose_deck_prompt(memory_limit=mem_lim, timeline_detail=tl_detail)
+                if estimate_input_tokens(candidate) <= max_prompt_tokens:
+                    return candidate
+            return candidate
+
+        prompt = _compose_deck_prompt(memory_limit=14, timeline_detail="compact")
         res = await router.generate_structured(
             OfflineDeckOutput,
             system_instruction=DECK_SYSTEM_PROMPT,
@@ -2638,6 +2655,7 @@ class SoulEngine:
             temperature=0.9,
             max_output_tokens=max(1200, per_bucket * 160),
             pool=pool,
+            prompt_builder=_fit_deck_prompt,
         )
         if res is None:
             return False
@@ -2732,19 +2750,50 @@ class SoulEngine:
             }
             for e in recent_entries
         ]
-        existing_memories = [f"[{m.category}] {m.text}" for m in self.memories[:25]]
-        timeline_ctx = self.timeline.build_pyramid_context(detail="compact")
-        timeline_block = (
-            f"Hierarchical Memory Timeline:\n{json.dumps(timeline_ctx, ensure_ascii=True, indent=2)}\n\n"
-            if timeline_ctx
-            else ""
-        )
-        prompt = (
-            f"Current Identity:\n{self.identity.model_dump_json(indent=2)}\n\n"
-            f"Existing Core Memories (do NOT repeat):\n{json.dumps(existing_memories, ensure_ascii=True, indent=2)}\n\n"
-            f"{timeline_block}"
-            f"Recent Episodic Thoughts (chronological):\n{json.dumps(compact_episodes, ensure_ascii=True, indent=2)}\n\n"
-            f"Distill 1-2 lasting core memories or inside jokes and return subtle trait deltas (-5..+5)."
+        identity_json = self.identity.model_dump_json()
+
+        def _compose_reflection_prompt(
+            *, episodes_limit: int, memories_limit: int, timeline_detail: str
+        ) -> str:
+            ep_slice = compact_episodes[-episodes_limit:] if episodes_limit > 0 else []
+            mem_slice = [f"[{m.category}] {m.text}" for m in self.memories[:memories_limit]]
+            tl_block = ""
+            if timeline_detail != "none":
+                timeline_ctx = self.timeline.build_pyramid_context(detail=timeline_detail)
+                if timeline_ctx:
+                    tl_block = (
+                        f"Hierarchical Memory Timeline:\n"
+                        f"{json.dumps(timeline_ctx, ensure_ascii=True, separators=(',', ':'))}\n\n"
+                    )
+            return (
+                f"Current Identity:\n{identity_json}\n\n"
+                f"Existing Core Memories (do NOT repeat):\n"
+                f"{json.dumps(mem_slice, ensure_ascii=True, separators=(',', ':'))}\n\n"
+                f"{tl_block}"
+                f"Recent Episodic Thoughts (chronological):\n"
+                f"{json.dumps(ep_slice, ensure_ascii=True, separators=(',', ':'))}\n\n"
+                f"Distill 1-2 lasting core memories or inside jokes and return subtle trait deltas (-5..+5)."
+            )
+
+        def _fit_reflection_prompt(max_prompt_tokens: int) -> str:
+            candidate = ""
+            for ep_lim, mem_lim, tl_detail in (
+                (10, 12, "minimal"),
+                (5, 6, "none"),
+            ):
+                candidate = _compose_reflection_prompt(
+                    episodes_limit=ep_lim,
+                    memories_limit=mem_lim,
+                    timeline_detail=tl_detail,
+                )
+                if estimate_input_tokens(candidate) <= max_prompt_tokens:
+                    return candidate
+            return candidate
+
+        prompt = _compose_reflection_prompt(
+            episodes_limit=len(compact_episodes),
+            memories_limit=25,
+            timeline_detail="compact",
         )
 
         res = await router.generate_structured(
@@ -2754,6 +2803,7 @@ class SoulEngine:
             temperature=0.7,
             max_output_tokens=600,
             pool=pool,
+            prompt_builder=_fit_reflection_prompt,
         )
         if res is None:
             return {"reflected": False, "reason": "All LLM providers unavailable during reflection."}

@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.config import Settings
 from app.core.brain import BehaviorLogStore
+from app.core.llm_router import estimate_input_tokens
 from app.core.llm_router.config import DEFAULT_POOL_BUDGETS
 from app.core.model_router import ModelRouter
 from app.core.persistence import atomic_write_json, atomic_write_text
@@ -1047,37 +1048,46 @@ class EvolutionEngine:
         return md_path
 
     def _build_soul_experience_snapshot(
-        self, day_key: str = "", memory_limit: int = 35
+        self,
+        day_key: str = "",
+        memory_limit: int = 35,
+        *,
+        notes_limit: int = 8,
+        include_timeline: bool = True,
+        include_active_rules: bool = True,
     ) -> dict[str, Any]:
         """Extract compact Soul identity, live vitals telemetry, core memories, and episodic notes for Evolution."""
         if self.soul is None:
             return {"available": False, "core_memories": [], "recent_memory_notes": []}
         ident = self.soul.identity
-        mem_cap = min(max(1, int(memory_limit)), 14)
+        mem_cap = min(max(1, int(memory_limit)), 25)
         memories = [
             {"category": m.category, "text": m.text[:150], "source": m.source}
             for m in self.soul.memories[:mem_cap]
         ]
         seen_notes: set[str] = set()
         recent_notes: list[str] = []
-        for entry in self.soul.get_recent_episodic(limit=80):
-            note = (entry.memory_note or "").strip()
-            if note and note.lower() not in seen_notes:
-                seen_notes.add(note.lower())
-                recent_notes.append(f"[{entry.plugin_id}/{entry.emotion}] {note[:100]}")
-            if len(recent_notes) >= 8:
-                break
-        raw_tl = self.soul.timeline.build_pyramid_context(detail="compact")
+        eff_notes_limit = max(0, int(notes_limit))
+        if eff_notes_limit > 0:
+            for entry in self.soul.get_recent_episodic(limit=80):
+                note = (entry.memory_note or "").strip()
+                if note and note.lower() not in seen_notes:
+                    seen_notes.add(note.lower())
+                    recent_notes.append(f"[{entry.plugin_id}/{entry.emotion}] {note[:100]}")
+                if len(recent_notes) >= eff_notes_limit:
+                    break
         timeline_ctx: dict[str, Any] = {}
-        if isinstance(raw_tl, dict):
-            tl_caps = {"hour": 2, "day": 2, "week": 1, "recalled_past": 2}
-            for tk, tval in raw_tl.items():
-                if isinstance(tval, list):
-                    sliced = tval[: tl_caps.get(tk, 2)]
-                    if sliced:
-                        timeline_ctx[tk] = sliced
-                elif tval:
-                    timeline_ctx[tk] = tval
+        if include_timeline:
+            raw_tl = self.soul.timeline.build_pyramid_context(detail="compact")
+            if isinstance(raw_tl, dict):
+                tl_caps = {"hour": 2, "day": 2, "week": 1, "recalled_past": 2}
+                for tk, tval in raw_tl.items():
+                    if isinstance(tval, list):
+                        sliced = tval[: tl_caps.get(tk, 2)]
+                        if sliced:
+                            timeline_ctx[tk] = sliced
+                    elif tval:
+                        timeline_ctx[tk] = tval
         return {
             "available": True,
             "days_alive": ident.days_alive,
@@ -1092,7 +1102,11 @@ class EvolutionEngine:
             "vitals_telemetry": compute_vitals_telemetry(
                 self.soul, day_key or date.today().isoformat()
             ),
-            "active_evolved_rules": [r.model_dump() for r in self.soul.list_evolved_rules()],
+            **(
+                {"active_evolved_rules": [r.model_dump() for r in self.soul.list_evolved_rules()]}
+                if include_active_rules
+                else {}
+            ),
             "core_memories": memories,
             "recent_memory_notes": recent_notes,
             **({"memory_timeline": timeline_ctx} if timeline_ctx else {}),
@@ -1184,26 +1198,25 @@ class EvolutionEngine:
         entries = self.behavior_log.get_recent_entries(limit=200)
         metrics = compute_daily_metrics(entries, day_key, installed_plugins=installed_plugins)
         sheet_png, snap_count = self.sampler.build_contact_sheet_png(day_key)
-        recent_log = self.behavior_log.format_recent_for_llm(
-            limit=min(int(evo_budget.recent_log_limit), 8)
-        )
-        soul_snapshot = self._build_soul_experience_snapshot(
-            day_key=day_key, memory_limit=evo_budget.memory_limit
-        )
 
-        plugin_summary: list[Any] = []
+        plugin_summary_full: list[Any] = []
+        plugin_summary_compact: list[str] = []
         for p in installed_plugins:
             if not p.get("enabled", True):
                 continue
-            em_str = ",".join(p.get("sprites", {}).keys())
+            sprites_map = p.get("sprites", {})
+            em_str = ",".join(sprites_map.keys())
             tweak_keys = [
                 str(f["key"])
                 for f in (p.get("settings_schema") or [])
                 if isinstance(f, dict) and f.get("type") in {"number", "boolean"} and f.get("key")
             ]
             entry_str = f"{p['id']}(p={p['priority']}):{em_str}"
+            compact_entry = f"{p['id']}(p={p['priority']}):{len(sprites_map)}"
             if tweak_keys:
                 entry_str += f"|keys={','.join(tweak_keys)}"
+                compact_entry += f"|keys={','.join(tweak_keys)}"
+            plugin_summary_compact.append(compact_entry)
             has_sched = any(
                 f.get("type") in {"date_events", "calendar_events"}
                 for f in (p.get("settings_schema") or [])
@@ -1220,9 +1233,9 @@ class EvolutionEngine:
                     for ev in (p.get("settings") or {}).get("events", [])
                     if isinstance(ev, dict)
                 ][:4]
-                plugin_summary.append({"plugin": entry_str, "scheduled_events": ev_rows})
+                plugin_summary_full.append({"plugin": entry_str, "scheduled_events": ev_rows})
             else:
-                plugin_summary.append(entry_str)
+                plugin_summary_full.append(entry_str)
         past_proposals_brief = [
             {"title": p.title, "category": p.category, "tier": p.tier, "status": p.status}
             for p in self._proposals[:6]
@@ -1246,12 +1259,6 @@ class EvolutionEngine:
         wish_ids = [w.id for w in active_wishes]
         signal_since = self._signal_cutoff_utc(now_local)
         plugin_signals = self._collect_plugin_signals(limit=6, since=signal_since)
-        signals_block = (
-            f"Fresh Plugin & User Feedback Signals since last evolution (do NOT repeat already-evolved rules):\n"
-            f"{json.dumps(plugin_signals, ensure_ascii=True, separators=(',', ':'))}\n\n"
-            if plugin_signals
-            else ""
-        )
         active_rules_brief = (
             [
                 {
@@ -1294,23 +1301,79 @@ class EvolutionEngine:
             else ""
         )
 
-        prompt_text = (
-            f"Date: {day_key} ({now_local.strftime('%A %H:%M')})\n\n"
-            f"{wishes_block}"
-            f"{signals_block}"
-            f"{active_rules_block}"
-            f"ByteSloth Living Soul & Lived Memories:\n{json.dumps(soul_snapshot, ensure_ascii=True, separators=(',', ':'))}\n\n"
-            f"Installed Plugins:\n{json.dumps(plugin_summary, ensure_ascii=True, separators=(',', ':'))}\n\n"
-            f"Behavior Variability, 7-Day Baseline, Streaks & Transition Metrics:\n{json.dumps(metrics, ensure_ascii=True, separators=(',', ':'))}\n\n"
-            f"Recent Behavior Transitions (JSONL summary):\n{recent_log}\n\n"
-            f"{impacts_block}"
-            f"{rejected_block}"
-            f"Previous Proposals (do NOT repeat titles or recent categories):\n{json.dumps(past_proposals_brief, ensure_ascii=True, separators=(',', ':'))}\n\n"
-            f"Attached image: 2x2 contact sheet of today's actual 250x122 1-bit e-ink display frames "
-            f"({snap_count} frame(s) captured).\n"
-            f"Propose ONE specific, creative behavioral variability upgrade grounded in Sloth's lived memories, "
-            f"transitions, or boredom streaks. Use tier='micro' with auto_patch when a pure data patch suffices, "
-            f"or tier='code' with a self-contained prompt for any AI coding agent."
+        def _compose_evo_prompt(
+            *,
+            memory_limit: int,
+            recent_log_limit: int,
+            signals_limit: int,
+            past_limit: int,
+            compact_plugins: bool,
+            include_timeline: bool,
+            notes_limit: int = 8,
+        ) -> str:
+            recent_log_slice = self.behavior_log.format_recent_for_llm(limit=recent_log_limit)
+            soul_snap = self._build_soul_experience_snapshot(
+                day_key=day_key,
+                memory_limit=memory_limit,
+                notes_limit=notes_limit,
+                include_timeline=include_timeline,
+                include_active_rules=not compact_plugins,
+            )
+            sig_slice = plugin_signals[:signals_limit]
+            sig_block = (
+                f"Fresh Plugin & User Feedback Signals since last evolution (do NOT repeat already-evolved rules):\n"
+                f"{json.dumps(sig_slice, ensure_ascii=True, separators=(',', ':'))}\n\n"
+                if sig_slice
+                else ""
+            )
+            plugins_out = plugin_summary_compact if compact_plugins else plugin_summary_full
+            past_slice = past_proposals_brief[:past_limit]
+            return (
+                f"Date: {day_key} ({now_local.strftime('%A %H:%M')})\n\n"
+                f"{wishes_block}"
+                f"{sig_block}"
+                f"{active_rules_block}"
+                f"ByteSloth Living Soul & Lived Memories:\n{json.dumps(soul_snap, ensure_ascii=True, separators=(',', ':'))}\n\n"
+                f"Installed Plugins:\n{json.dumps(plugins_out, ensure_ascii=True, separators=(',', ':'))}\n\n"
+                f"Behavior Variability, 7-Day Baseline, Streaks & Transition Metrics:\n{json.dumps(metrics, ensure_ascii=True, separators=(',', ':'))}\n\n"
+                f"Recent Behavior Transitions (JSONL summary):\n{recent_log_slice}\n\n"
+                f"{impacts_block}"
+                f"{rejected_block}"
+                f"Previous Proposals (do NOT repeat titles or recent categories):\n{json.dumps(past_slice, ensure_ascii=True, separators=(',', ':'))}\n\n"
+                f"Attached image: 2x2 contact sheet of today's actual 250x122 1-bit e-ink display frames "
+                f"({snap_count} frame(s) captured).\n"
+                f"Propose ONE specific, creative behavioral variability upgrade grounded in Sloth's lived memories, "
+                f"transitions, or boredom streaks. Use tier='micro' with auto_patch when a pure data patch suffices, "
+                f"or tier='code' with a self-contained prompt for any AI coding agent."
+            )
+
+        def _fit_evolution_prompt(max_prompt_tokens: int) -> str:
+            candidate = prompt_text
+            for mem_lim, log_lim, sig_lim, past_lim, compact_pl, inc_tl, notes_lim in (
+                (14, 5, 4, 4, False, True, 6),
+                (10, 3, 3, 3, True, False, 4),
+                (6, 2, 2, 2, True, False, 2),
+            ):
+                candidate = _compose_evo_prompt(
+                    memory_limit=mem_lim,
+                    recent_log_limit=log_lim,
+                    signals_limit=sig_lim,
+                    past_limit=past_lim,
+                    compact_plugins=compact_pl,
+                    include_timeline=inc_tl,
+                    notes_limit=notes_lim,
+                )
+                if estimate_input_tokens(candidate) <= max_prompt_tokens:
+                    return candidate
+            return candidate
+
+        prompt_text = _compose_evo_prompt(
+            memory_limit=evo_budget.memory_limit,
+            recent_log_limit=min(int(evo_budget.recent_log_limit), 8),
+            signals_limit=6,
+            past_limit=6,
+            compact_plugins=False,
+            include_timeline=True,
         )
 
         used_llm = False
@@ -1337,6 +1400,7 @@ class EvolutionEngine:
                 image_bytes=sheet_png,
                 image_mime="image/png",
                 pool="evolution",
+                prompt_builder=_fit_evolution_prompt,
             )
             if res is not None:
                 parsed = res.parsed

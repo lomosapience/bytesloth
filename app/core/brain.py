@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from app.config import Settings
+from app.core.llm_router import estimate_input_tokens
 from app.core.model_router import ModelRouter
 from app.core.persistence import append_jsonl_line, atomic_write_text
 from app.core.plugin_manager import LoadedPlugin, ResolvedContext
@@ -159,6 +160,19 @@ class BehaviorLogStore:
 JsonHistoryStore = BehaviorLogStore
 
 
+def _slice_recent_log_json(recent_log_json: str, limit: int) -> str:
+    """Keep only the last `limit` chronological entries from a serialized JSON behavior log list."""
+    if limit <= 0:
+        return "[]"
+    try:
+        items = json.loads(recent_log_json)
+    except Exception:
+        return recent_log_json
+    if isinstance(items, list) and len(items) > limit:
+        return json.dumps(items[-limit:], ensure_ascii=True, separators=(",", ":"))
+    return recent_log_json
+
+
 class SlothBrain:
     """Priority-routed AI Brain with Living Soul context and seamless On-Device Autonomous Soul fallback."""
 
@@ -300,6 +314,7 @@ class SlothBrain:
         if (
             self.sprite_registry is None
             or is_sleep
+            or int(shared_sprite_limit) <= 0
             or (active_plugin_id != "core_hoodie" and not allow_streak_break)
             or "must choose emotion=" in (details or "").lower()
         ):
@@ -351,6 +366,11 @@ class SlothBrain:
         previous_state: ActiveFrameState | None,
         extra_directive: str = "",
         streak_plan: StreakBreakPlan | None = None,
+        memory_limit: int | None = None,
+        recent_log_limit: int | None = None,
+        shared_sprite_limit: int | None = None,
+        timeline_detail: str | None = None,
+        max_secondary: int | None = None,
     ) -> str:
         sprites_block = "\n".join(
             f"  - `{em}`: {desc}" for em, desc in active_lp.manifest.sprite_descriptions().items()
@@ -367,6 +387,11 @@ class SlothBrain:
             if previous_state
             else "null"
         )
+        secondary_list = (
+            resolved.secondary_summaries[:max_secondary]
+            if max_secondary is not None
+            else resolved.secondary_summaries
+        )
         context_obj = {
             "trigger": trigger,
             "local_time": f"{resolved.day_of_week}, {resolved.local_date_str} {resolved.local_time_str}",
@@ -375,7 +400,7 @@ class SlothBrain:
             "event_summary": resolved.active_context.summary,
             "event_details": resolved.active_context.details,
             "ambient": resolved.ambient_data,
-            "secondary_contexts": resolved.secondary_summaries,
+            "secondary_contexts": secondary_list,
         }
         target_pool = (
             "smart"
@@ -383,21 +408,37 @@ class SlothBrain:
             else "pulse"
         )
         budget = self.router.get_pool_budget(target_pool)
+        eff_memory_limit = budget.memory_limit if memory_limit is None else max(1, int(memory_limit))
+        eff_shared_sprite_limit = (
+            budget.shared_sprite_limit
+            if shared_sprite_limit is None
+            else max(0, int(shared_sprite_limit))
+        )
+        eff_timeline_detail = (
+            ("full" if target_pool == "smart" else "compact")
+            if timeline_detail is None
+            else timeline_detail
+        )
+        eff_recent_log_json = (
+            _slice_recent_log_json(recent_log_json, int(recent_log_limit))
+            if recent_log_limit is not None
+            else recent_log_json
+        )
         timeline_query = " ".join(
             [
                 active_lp.manifest.id,
                 resolved.active_context.summary,
                 resolved.active_context.details,
-                " ".join(resolved.secondary_summaries),
+                " ".join(secondary_list),
             ]
         )
         soul_obj = self.soul.format_soul_context_for_prompt(
-            memory_limit=budget.memory_limit,
+            memory_limit=eff_memory_limit,
             ambient_data=resolved.ambient_data,
             plugin_id=active_lp.manifest.id,
             hour=resolved.hour,
             query_text=timeline_query,
-            timeline_detail="full" if target_pool == "smart" else "compact",
+            timeline_detail=eff_timeline_detail,
         )
         directive_parts: list[str] = []
         if extra_directive:
@@ -451,7 +492,7 @@ class SlothBrain:
         )
         shared_pool_block = self._format_shared_sprite_pool(
             active_plugin_id=active_lp.manifest.id,
-            shared_sprite_limit=budget.shared_sprite_limit,
+            shared_sprite_limit=eff_shared_sprite_limit,
             details=resolved.active_context.details,
             is_sleep=resolved.is_sleep_time,
             query_text=pool_query,
@@ -464,7 +505,7 @@ class SlothBrain:
             f"Previous Sloth State: {prev_json}\n"
             f"Current Live Context:\n{json.dumps(context_obj, ensure_ascii=True, separators=(',', ':'))}\n"
             f"{directive_block}\n"
-            f"Recent Behavior Log (chronological, DO NOT repeat captions):\n{recent_log_json}\n\n"
+            f"Recent Behavior Log (chronological, DO NOT repeat captions):\n{eff_recent_log_json}\n\n"
             f"Valid `emotion` keys for `{active_lp.manifest.id}`:\n{sprites_block}\n"
             f"{shared_pool_block}\n"
             f"Return JSON matching BrainOutput (`emotion`, `caption` <= 70 ASCII chars, `memory_note`, `reason`)."
@@ -762,6 +803,35 @@ class SlothBrain:
             else "pulse"
         )
         budget = self.router.get_pool_budget(target_pool)
+
+        def _fit_brain_prompt(max_prompt_tokens: int) -> str:
+            tiers = (
+                (min(budget.memory_limit, 20), min(budget.recent_log_limit, 14), min(budget.shared_sprite_limit, 36), "compact", None),
+                (min(budget.memory_limit, 14), min(budget.recent_log_limit, 10), min(budget.shared_sprite_limit, 20), "compact", 6),
+                (min(budget.memory_limit, 10), min(budget.recent_log_limit, 6), min(budget.shared_sprite_limit, 12), "minimal", 4),
+                (min(budget.memory_limit, 6), min(budget.recent_log_limit, 4), min(budget.shared_sprite_limit, 6), "none", 3),
+                (3, 2, 0, "none", 1),
+            )
+            candidate = prompt
+            for mem_lim, log_lim, spr_lim, tl_detail, max_sec in tiers:
+                candidate = self._build_prompt(
+                    resolved,
+                    active_lp,
+                    recent_log_json,
+                    trigger=trigger,
+                    previous_state=previous_state,
+                    extra_directive=extra_directive,
+                    streak_plan=streak_plan,
+                    memory_limit=mem_lim,
+                    recent_log_limit=log_lim,
+                    shared_sprite_limit=spr_lim,
+                    timeline_detail=tl_detail,
+                    max_secondary=max_sec,
+                )
+                if estimate_input_tokens(candidate) <= max_prompt_tokens:
+                    return candidate
+            return candidate
+
         res = await self.router.generate_structured(
             BrainOutput,
             system_instruction=SYSTEM_INSTRUCTION,
@@ -770,6 +840,7 @@ class SlothBrain:
             max_output_tokens=budget.max_output_tokens,
             timeout_override=6.0 if is_autonomous else None,
             pool=target_pool,
+            prompt_builder=_fit_brain_prompt,
         )
 
         if res is not None:

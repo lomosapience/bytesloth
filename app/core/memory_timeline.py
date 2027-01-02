@@ -863,12 +863,16 @@ class MemoryTimelineEngine:
         detail: str = "compact",
     ) -> dict[str, Any]:
         """Return a token-bounded hierarchical memory slice + FTS5 recalled past moments."""
+        if detail == "none":
+            return {}
         is_full = detail == "full"
-        tier_limits = (
-            {"hour": 5, "day": 4, "week": 2, "month": 2, "year": 2}
-            if is_full
-            else {"hour": 4, "day": 3, "week": 2}
-        )
+        is_minimal = detail == "minimal"
+        if is_full:
+            tier_limits = {"hour": 5, "day": 4, "week": 2, "month": 2, "year": 2}
+        elif is_minimal:
+            tier_limits = {"hour": 2, "day": 2}
+        else:
+            tier_limits = {"hour": 4, "day": 3, "week": 2}
         pyramid: dict[str, list[dict[str, Any]]] = {}
         seen_keys: set[tuple[str, str]] = set()
 
@@ -877,7 +881,9 @@ class MemoryTimelineEngine:
             if not nodes:
                 continue
             pyramid[tier_name] = [
-                _format_node_for_prompt(n, include_reflection=is_full or tier_name != "hour")
+                _format_node_for_prompt(
+                    n, include_reflection=False if is_minimal else (is_full or tier_name != "hour")
+                )
                 for n in nodes
             ]
             for n in nodes:
@@ -885,7 +891,9 @@ class MemoryTimelineEngine:
 
         recalled: list[dict[str, Any]] = []
         if query_text.strip():
-            for hit in self.search(query_text, limit=12 if is_full else 8):
+            search_limit = 4 if is_minimal else (12 if is_full else 8)
+            recall_cap = 2 if is_minimal else (3 if is_full else 4)
+            for hit in self.search(query_text, limit=search_limit):
                 key = (hit["tier"], hit["period_key"])
                 if key in seen_keys:
                     continue
@@ -900,7 +908,7 @@ class MemoryTimelineEngine:
                         **({"reflection": payload["reflection"]} if payload.get("reflection") else {}),
                     }
                 )
-                if len(recalled) >= (3 if is_full else 4):
+                if len(recalled) >= recall_cap:
                     break
 
         if not pyramid and not recalled:

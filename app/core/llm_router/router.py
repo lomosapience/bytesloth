@@ -77,6 +77,7 @@ class RouterResponse:
     latency_ms: int
     remaining_rpd: int | None
     usage: dict[str, Any] | None = None
+    prompt_fitted: bool = False
 
 
 @dataclass
@@ -94,6 +95,7 @@ class RouterStructuredResponse:
     latency_ms: int
     remaining_rpd: int | None
     usage: dict[str, Any] | None = None
+    prompt_fitted: bool = False
 
 
 def _resolve_usage(
@@ -385,15 +387,14 @@ class LLMRouter:
                 ordered.append((mid, (idx + 1) % n))
         return ordered
 
-    def _check_model_eligibility(
+    def _check_model_non_token_eligibility(
         self,
         model_id: str,
         mspec: ModelSpec,
         *,
-        est_tokens: int,
         now_utc: datetime,
     ) -> str | None:
-        """Return skip reason string if `model_id` cannot serve this request right now, else None."""
+        """Return skip reason string if `model_id` is unavailable regardless of prompt size."""
         pspec = self.config.providers[mspec.provider]
         if not pspec.enabled:
             return f"provider '{mspec.provider}' disabled"
@@ -414,18 +415,46 @@ class LLMRouter:
         if self.state.is_verification_failed(model_id):
             return "failed smoke test (re-test to re-enable)"
 
+        req_m, _ = self.state.minute_usage(model_id, now_utc)
+        if mspec.rpm is not None and req_m >= mspec.rpm:
+            return f"local RPM cap reached ({req_m}/{mspec.rpm} in last 60s)"
+
+        return None
+
+    def _check_model_token_eligibility(
+        self,
+        model_id: str,
+        mspec: ModelSpec,
+        *,
+        est_tokens: int,
+        now_utc: datetime,
+    ) -> str | None:
+        """Return skip reason string if `est_tokens` exceeds `model_id`'s input or 60s TPM guard."""
         max_in = mspec.effective_max_input_tokens()
         if max_in is not None and est_tokens > max_in:
             return f"estimated input {est_tokens} tokens exceeds limit {max_in} (tpm={mspec.tpm})"
 
-        # Proactive 60s sliding RPM/TPM guard when configured on the model
-        req_m, tok_m = self.state.minute_usage(model_id, now_utc)
-        if mspec.rpm is not None and req_m >= mspec.rpm:
-            return f"local RPM cap reached ({req_m}/{mspec.rpm} in last 60s)"
+        _, tok_m = self.state.minute_usage(model_id, now_utc)
         if mspec.tpm is not None and tok_m > 0 and (tok_m + est_tokens) > mspec.tpm:
             return f"local TPM cap reached ({tok_m}+{est_tokens}/{mspec.tpm} in last 60s)"
 
         return None
+
+    def _check_model_eligibility(
+        self,
+        model_id: str,
+        mspec: ModelSpec,
+        *,
+        est_tokens: int,
+        now_utc: datetime,
+    ) -> str | None:
+        """Return skip reason string if `model_id` cannot serve this request right now, else None."""
+        skip = self._check_model_non_token_eligibility(model_id, mspec, now_utc=now_utc)
+        if skip is not None:
+            return skip
+        return self._check_model_token_eligibility(
+            model_id, mspec, est_tokens=est_tokens, now_utc=now_utc
+        )
 
     async def _generate_impl(
         self,
@@ -441,16 +470,19 @@ class LLMRouter:
         timeout_sec: float | None = None,
         total_timeout_sec: float | None = None,
         validator: Callable[[str], Any] | None = None,
+        prompt_builder: Callable[[int], str] | None = None,
         **kwargs: Any,
     ) -> tuple[RouterResponse, Any]:
-        """Route a prompt through `pool` (with round-robin, TPM guard, 429/schema breaker & fallback pools)."""
+        """Route a prompt through `pool` (with round-robin, adaptive fit, TPM guard, 429 breaker & fallback)."""
         pool_chain = self._pool_chain(pool)
         base_text_tokens = estimate_input_tokens(prompt, system_prompt, image_bytes=None)
+        system_tokens = max(1, (len(system_prompt) + 3) // 4) if system_prompt else 0
         schema_tokens = (
             max(1, (len(compact_json_schema(response_schema)) + 3) // 4)
             if response_schema is not None
             else 0
         )
+        fitted_cache: dict[int, str] = {}
         attempted_models: set[str] = set()
         errors: list[str] = []
         explicit_thinking = kwargs.pop("thinking_level", None)
@@ -509,32 +541,104 @@ class LLMRouter:
                 policy = self.config.effective_reset_policy(mspec.provider)
                 now_utc = self._now_utc()
 
-                model_est_tokens = base_text_tokens
-                if (
-                    image_bytes is not None
-                    and mspec.supports_vision
-                    and pspec.type in {"gemini", "anthropic_compatible"}
-                ):
-                    model_est_tokens += 512
-                if response_schema is not None and (
-                    pspec.type != "gemini"
-                    or mspec.model_name.lower().startswith("gemma-")
-                    or is_complex_json_schema(response_schema)
-                ):
-                    model_est_tokens += schema_tokens
-
-                skip_reason = self._check_model_eligibility(
-                    model_id, mspec, est_tokens=model_est_tokens, now_utc=now_utc
+                non_tok_skip = self._check_model_non_token_eligibility(
+                    model_id, mspec, now_utc=now_utc
                 )
-                if skip_reason is not None:
+                if non_tok_skip is not None:
                     logger.debug(
                         "LLMRouter skipping model '%s' (%s) in pool '%s': %s",
                         model_id,
                         mspec.provider,
                         current_pool,
-                        skip_reason,
+                        non_tok_skip,
                     )
-                    errors.append(f"{model_id}: skipped ({skip_reason})")
+                    errors.append(f"{model_id}: skipped ({non_tok_skip})")
+                    continue
+
+                vision_tokens = (
+                    512
+                    if (
+                        image_bytes is not None
+                        and mspec.supports_vision
+                        and pspec.type in {"gemini", "anthropic_compatible"}
+                    )
+                    else 0
+                )
+                model_schema_tokens = (
+                    schema_tokens
+                    if (
+                        response_schema is not None
+                        and (
+                            pspec.type != "gemini"
+                            or mspec.model_name.lower().startswith("gemma-")
+                            or is_complex_json_schema(response_schema)
+                        )
+                    )
+                    else 0
+                )
+
+                candidate_prompt = prompt
+                candidate_est_tokens = base_text_tokens + vision_tokens + model_schema_tokens
+                was_fitted = False
+                if prompt_builder is not None:
+                    fit_ceiling = mspec.effective_max_input_tokens()
+                    _, tok_m = self.state.minute_usage(model_id, now_utc)
+                    if mspec.tpm is not None:
+                        output_reserve = min(int(max_output_tokens), int(mspec.tpm // 3))
+                        tpm_safe = int((mspec.tpm - tok_m - output_reserve) * 0.80)
+                        fit_ceiling = (
+                            min(fit_ceiling, tpm_safe) if fit_ceiling is not None else tpm_safe
+                        )
+                    if fit_ceiling is not None and candidate_est_tokens > fit_ceiling:
+                        overhead_tokens = system_tokens + vision_tokens + model_schema_tokens
+                        allowed_prompt_tokens = fit_ceiling - overhead_tokens
+                        if allowed_prompt_tokens >= 256:
+                            if allowed_prompt_tokens in fitted_cache:
+                                candidate_prompt = fitted_cache[allowed_prompt_tokens]
+                            else:
+                                try:
+                                    built = prompt_builder(allowed_prompt_tokens)
+                                    candidate_prompt = built if isinstance(built, str) and built else prompt
+                                except Exception as exc:
+                                    logger.warning(
+                                        "LLMRouter prompt_builder failed for '%s' (allowed=%d): %s",
+                                        model_id,
+                                        allowed_prompt_tokens,
+                                        exc,
+                                    )
+                                    candidate_prompt = prompt
+                                fitted_cache[allowed_prompt_tokens] = candidate_prompt
+                            orig_est_tokens = candidate_est_tokens
+                            candidate_est_tokens = (
+                                estimate_input_tokens(
+                                    candidate_prompt, system_prompt, image_bytes=None
+                                )
+                                + vision_tokens
+                                + model_schema_tokens
+                            )
+                            was_fitted = candidate_prompt != prompt
+                            if was_fitted:
+                                logger.info(
+                                    "LLMRouter adaptive prompt fit for '%s' (pool='%s'): %d -> %d est tokens (ceiling=%d)",
+                                    model_id,
+                                    current_pool,
+                                    orig_est_tokens,
+                                    candidate_est_tokens,
+                                    fit_ceiling,
+                                )
+
+                tok_skip = self._check_model_token_eligibility(
+                    model_id, mspec, est_tokens=candidate_est_tokens, now_utc=now_utc
+                )
+                if tok_skip is not None:
+                    logger.debug(
+                        "LLMRouter skipping model '%s' (%s) in pool '%s': %s",
+                        model_id,
+                        mspec.provider,
+                        current_pool,
+                        tok_skip,
+                    )
+                    errors.append(f"{model_id}: skipped ({tok_skip})")
                     continue
 
                 attempted_models.add(model_id)
@@ -554,7 +658,7 @@ class LLMRouter:
                 t0 = time.perf_counter()
                 try:
                     raw_text = await adapter.generate(
-                        prompt,
+                        candidate_prompt,
                         system_prompt,
                         mspec,
                         temperature=temperature,
@@ -576,7 +680,7 @@ class LLMRouter:
                     errors.append(f"{model_id}: {err_str}")
                     now_fail = self._now_utc()
                     consumed = (
-                        _resolve_usage(usage_sink, est_input_tokens=model_est_tokens, raw_text="")
+                        _resolve_usage(usage_sink, est_input_tokens=candidate_est_tokens, raw_text="")
                         if usage_sink.upstream_requests > 0
                         else None
                     )
@@ -654,7 +758,7 @@ class LLMRouter:
                     continue
 
                 resolved_usage = _resolve_usage(
-                    usage_sink, est_input_tokens=model_est_tokens, raw_text=raw_text
+                    usage_sink, est_input_tokens=candidate_est_tokens, raw_text=raw_text
                 )
                 parsed_obj: Any = None
                 if validator is not None:
@@ -745,6 +849,7 @@ class LLMRouter:
                         latency_ms=latency_ms,
                         remaining_rpd=rem_rpd,
                         usage=resolved_usage.to_dict(),
+                        prompt_fitted=was_fitted,
                     ),
                     parsed_obj,
                 )
@@ -767,6 +872,7 @@ class LLMRouter:
         response_schema: dict[str, Any] | None = None,
         timeout_sec: float | None = None,
         total_timeout_sec: float | None = None,
+        prompt_builder: Callable[[int], str] | None = None,
         **kwargs: Any,
     ) -> RouterResponse:
         """Route a prompt through `pool` (with round-robin, TPM guard, 429 breaker & fallback pools)."""
@@ -781,6 +887,7 @@ class LLMRouter:
             response_schema=response_schema,
             timeout_sec=timeout_sec,
             total_timeout_sec=total_timeout_sec,
+            prompt_builder=prompt_builder,
             **kwargs,
         )
         return resp
@@ -798,6 +905,7 @@ class LLMRouter:
         image_mime: str = "image/png",
         timeout_sec: float | None = None,
         total_timeout_sec: float | None = None,
+        prompt_builder: Callable[[int], str] | None = None,
         **kwargs: Any,
     ) -> RouterStructuredResponse:
         """Route a structured JSON request through `pool` and validate against Pydantic `schema_cls`."""
@@ -813,6 +921,7 @@ class LLMRouter:
             timeout_sec=timeout_sec,
             total_timeout_sec=total_timeout_sec,
             validator=lambda raw_text: schema_cls.model_validate(_extract_json_object(raw_text)),
+            prompt_builder=prompt_builder,
             **kwargs,
         )
         return RouterStructuredResponse(
@@ -827,6 +936,7 @@ class LLMRouter:
             latency_ms=resp.latency_ms,
             remaining_rpd=resp.remaining_rpd,
             usage=resp.usage,
+            prompt_fitted=resp.prompt_fitted,
         )
 
     async def probe_model(

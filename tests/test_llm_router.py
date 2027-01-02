@@ -3133,3 +3133,510 @@ def test_scheduled_smart_cadence_promotion_and_compact_smart_prompt(tmp_path: Pa
     assert svc._should_promote_scheduled_to_smart(now_mono=svc._last_smart_refresh_mono + 901.0) is True
     svc.soul.close()
 
+
+def _make_mixed_tpm_config(
+    *,
+    tight_tpm: int = 6000,
+    tight_max_input: int = 4500,
+) -> LLMRouterConfig:
+    return LLMRouterConfig(
+        providers={
+            "big_prov": ProviderSpec(type="gemini", api_key_env="BIG_KEY"),
+            "tight_prov": ProviderSpec(
+                type="openai_compatible",
+                api_key_env="TIGHT_KEY",
+                base_url="https://api.example.com/v1",
+            ),
+        },
+        models={
+            "big-model": ModelSpec(
+                provider="big_prov",
+                model_name="big-model",
+                tpm=250_000,
+                max_input_tokens=200_000,
+                rpd=20,
+            ),
+            "tight-model": ModelSpec(
+                provider="tight_prov",
+                model_name="tight-model",
+                tpm=tight_tpm,
+                max_input_tokens=tight_max_input,
+                rpd=1000,
+            ),
+        },
+        pools={
+            "smart": PoolSpec(
+                models=["big-model", "tight-model"],
+                strategy="priority",
+            ),
+            "evolution": PoolSpec(
+                models=["big-model", "tight-model"],
+                strategy="priority",
+            ),
+        },
+    )
+
+
+def test_adaptive_prompt_builder_keeps_full_prompt_for_large_model_and_fits_tight_tpm_fallback(
+    tmp_path: Path,
+) -> None:
+    cfg = _make_mixed_tpm_config(tight_tpm=6000, tight_max_input=4500)
+    big_prompt = "X" * 24_000  # ~6,000 est tokens: fits big-model, exceeds tight-model
+    compact_prompt = "C" * 4_000  # ~1,000 est tokens: fits tight-model safely
+
+    seen_prompts: list[tuple[str, str]] = []
+    builder_calls: list[int] = []
+
+    class _CaptureAdapter:
+        def __init__(self, fail_once: bool = False) -> None:
+            self.fail_once = fail_once
+
+        async def generate(
+            self, prompt: str, system_prompt: str, model_config: ModelSpec, **kwargs: Any
+        ) -> str:
+            seen_prompts.append((model_config.model_name, prompt))
+            if self.fail_once:
+                self.fail_once = False
+                raise RateLimitError("TPM spike", kind="tpm", retry_after_sec=30.0)
+            return json.dumps({"reply": "ok"})
+
+    def _builder(max_prompt_tokens: int) -> str:
+        builder_calls.append(max_prompt_tokens)
+        return compact_prompt
+
+    # 1. When #1 large model succeeds, it gets the FULL prompt untouched and builder is never called
+    clock = _MutableClock(datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc))
+    router_ok = LLMRouter(
+        cfg,
+        state_path=tmp_path / "state_ok.json",
+        adapters={"big_prov": _CaptureAdapter(False), "tight_prov": _CaptureAdapter(False)},
+        env={"BIG_KEY": "k1", "TIGHT_KEY": "k2"},
+        clock=clock,
+    )
+    resp_ok = asyncio.run(
+        router_ok.generate_structured(
+            _SimpleOutput,
+            pool="smart",
+            system_instruction="sys",
+            user_prompt=big_prompt,
+            max_output_tokens=900,
+            prompt_builder=_builder,
+        )
+    )
+    assert resp_ok.model_id == "big-model"
+    assert resp_ok.prompt_fitted is False
+    assert builder_calls == []
+    assert seen_prompts[-1] == ("big-model", big_prompt)
+
+    # 2. When #1 fails with 429, #2 tight-TPM model triggers builder, succeeds, and logs fitted token estimate
+    seen_prompts.clear()
+    router_fb = LLMRouter(
+        cfg,
+        state_path=tmp_path / "state_fb.json",
+        adapters={"big_prov": _CaptureAdapter(True), "tight_prov": _CaptureAdapter(False)},
+        env={"BIG_KEY": "k1", "TIGHT_KEY": "k2"},
+        clock=clock,
+    )
+    resp_fb = asyncio.run(
+        router_fb.generate_structured(
+            _SimpleOutput,
+            pool="smart",
+            system_instruction="sys",
+            user_prompt=big_prompt,
+            max_output_tokens=900,
+            prompt_builder=_builder,
+        )
+    )
+    assert resp_fb.model_id == "tight-model"
+    assert resp_fb.prompt_fitted is True
+    assert len(builder_calls) == 1
+    assert builder_calls[0] < 4500
+    assert seen_prompts == [("big-model", big_prompt), ("tight-model", compact_prompt)]
+    assert resp_fb.usage is not None
+    assert resp_fb.usage["input_tokens"] < 1500
+
+
+def test_adaptive_prompt_builder_hard_guard_still_skips_when_cannot_fit(tmp_path: Path) -> None:
+    cfg = _make_mixed_tpm_config(tight_tpm=6000, tight_max_input=4500)
+    cfg.pools["smart"] = PoolSpec(models=["tight-model"], strategy="priority")
+    adapter = _ScriptedAdapter("tight")
+    router = LLMRouter(
+        cfg,
+        state_path=tmp_path / "state.json",
+        adapters={"tight_prov": adapter},
+        env={"TIGHT_KEY": "k2"},
+    )
+    # Builder still returns an oversized prompt (> 4500 tokens) -> hard TPM guard must skip safely
+    with pytest.raises(RouterExhaustedError):
+        asyncio.run(
+            router.generate(
+                "Z" * 24_000,
+                pool="smart",
+                max_output_tokens=900,
+                prompt_builder=lambda _max_tok: "Z" * 22_000,
+            )
+        )
+    assert adapter.calls == []
+
+
+def test_adaptive_prompt_builder_not_invoked_for_cooldown_or_exhausted_models(
+    tmp_path: Path,
+) -> None:
+    cfg = _make_mixed_tpm_config(tight_tpm=6000, tight_max_input=4500)
+    cfg.pools["smart"] = PoolSpec(models=["tight-model", "big-model"], strategy="priority")
+    clock = _MutableClock(datetime(2026, 12, 27, 13, 0, tzinfo=timezone.utc))
+    adapter_big = _ScriptedAdapter("big")
+    adapter_tight = _ScriptedAdapter("tight")
+    router = LLMRouter(
+        cfg,
+        state_path=tmp_path / "state.json",
+        adapters={"big_prov": adapter_big, "tight_prov": adapter_tight},
+        env={"BIG_KEY": "k1", "TIGHT_KEY": "k2"},
+        clock=clock,
+    )
+    policy = cfg.effective_reset_policy("tight_prov")
+    router.state.mark_cooldown("tight-model", cooldown_sec=120.0, error="429", now_utc=clock(), policy=policy)
+
+    builder_calls = 0
+
+    def _builder(_max_tok: int) -> str:
+        nonlocal builder_calls
+        builder_calls += 1
+        return "short"
+
+    resp = asyncio.run(
+        router.generate(
+            "Q" * 24_000,
+            pool="smart",
+            max_output_tokens=900,
+            prompt_builder=_builder,
+        )
+    )
+    assert resp.model_id == "big-model"
+    assert builder_calls == 0
+
+    # Also skip without calling builder when RPD is exhausted
+    router.state.mark_exhausted_until_reset("tight-model", error="rpd", now_utc=clock(), policy=policy)
+    resp2 = asyncio.run(
+        router.generate(
+            "Q" * 24_000,
+            pool="smart",
+            max_output_tokens=900,
+            prompt_builder=_builder,
+        )
+    )
+    assert resp2.model_id == "big-model"
+    assert builder_calls == 0
+
+
+def test_brain_decide_adaptive_prompt_fits_tight_tpm_model(tmp_path: Path) -> None:
+    import shutil
+
+    from app.core.llm_router import estimate_input_tokens
+    from app.core.memory_timeline import TimelineNode, TimelineNodePayload, day_bounds, hour_bounds
+    from app.core.service import ByteSlothService
+
+    plugins_dir = tmp_path / "plugins"
+    shutil.copytree(PROJECT_ROOT / "plugins" / "core_hoodie", plugins_dir / "core_hoodie")
+
+    settings = Settings(
+        data_dir=str(tmp_path / "data"),
+        plugins_dir=str(plugins_dir),
+        gemini_api_key="",
+        display_backend="mock",
+        llm_router_config=str(PROJECT_ROOT / "config" / "llm_router.yaml"),
+        llm_router_enabled=True,
+        sleep_start="03:00",
+        sleep_end="03:01",
+    )
+    svc = ByteSlothService(settings)
+    svc._bg_maintenance_enabled = False
+    try:
+        # Replace pool_router with mixed 250K -> 6K TPM (4500 max input) config
+        cfg = _make_mixed_tpm_config(tight_tpm=6000, tight_max_input=4500)
+        seen_prompts: list[tuple[str, str]] = []
+
+        class _FailBigAdapter:
+            async def generate(
+                self, prompt: str, system_prompt: str, model_config: ModelSpec, **kwargs: Any
+            ) -> str:
+                seen_prompts.append((model_config.model_name, prompt))
+                raise RateLimitError("simulated 429", kind="tpm", retry_after_sec=30.0)
+
+        class _TightOkAdapter:
+            async def generate(
+                self, prompt: str, system_prompt: str, model_config: ModelSpec, **kwargs: Any
+            ) -> str:
+                seen_prompts.append((model_config.model_name, prompt))
+                return json.dumps({
+                    "emotion": "coding",
+                    "caption": "Fitted tight prompt cleanly.",
+                    "memory_note": "",
+                    "reason": "Adaptive fit worked.",
+                })
+
+        pool_router = LLMRouter(
+            cfg,
+            state_path=tmp_path / "router_state.json",
+            adapters={"big_prov": _FailBigAdapter(), "tight_prov": _TightOkAdapter()},
+            env={"BIG_KEY": "k1", "TIGHT_KEY": "k2"},
+        )
+        svc.model_router.pool_router = pool_router
+
+        # Seed heavy memories, timeline nodes, and 20 verbose history log entries (> 4500 est tokens)
+        for i in range(30):
+            svc.soul.add_memory(
+                f"Long core memory entry {i}: " + ("Stockholm black coffee compiler lore " * 8),
+                category="lore",
+                source="user",
+            )
+        tz = svc.soul.timeline._tz
+        for h_idx in range(6):
+            hk = f"2026-12-27T{10 + h_idx:02d}"
+            s, e, pk = hour_bounds(hk, tz)
+            svc.soul.timeline.upsert_node(
+                TimelineNode(
+                    tier="hour",
+                    period_key=hk,
+                    parent_key=pk,
+                    started_at=s,
+                    ended_at=e,
+                    mood="coding",
+                    payload=TimelineNodePayload(
+                        facts=[f"Verbose hour fact {h_idx} " + ("detail " * 25)],
+                        reflection="Reflection " + ("notes " * 25),
+                    ),
+                )
+            )
+        for d_idx in range(4):
+            dk = f"2026-12-{22 + d_idx:02d}"
+            s, e, pk = day_bounds(dk, tz)
+            svc.soul.timeline.upsert_node(
+                TimelineNode(
+                    tier="day",
+                    period_key=dk,
+                    parent_key=pk,
+                    started_at=s,
+                    ended_at=e,
+                    mood="idle",
+                    payload=TimelineNodePayload(
+                        facts=[f"Verbose day fact {d_idx} " + ("detail " * 25)],
+                        reflection="Day reflection " + ("notes " * 25),
+                    ),
+                )
+            )
+        log_entries = [
+            {
+                "time": f"2026-12-27T12:{i:02d}:00",
+                "trigger": "scheduled",
+                "to": "core_hoodie/coding",
+                "caption": f"Caption {i} " + ("x" * 50),
+                "reason": "Reason " + ("y" * 100),
+            }
+            for i in range(20)
+        ]
+        recent_log_json = json.dumps(log_entries, separators=(",", ":"))
+        resolved = asyncio.run(svc.plugin_manager.poll_and_resolve(force=True, advance_rotation=False))
+        active_lp = svc.plugin_manager.get_plugin(resolved.active_plugin_id)
+
+        result = asyncio.run(
+            svc.brain.decide(
+                resolved,
+                active_lp,
+                ["Caption 19"],
+                trigger="manual_refresh",
+                recent_log_json=recent_log_json,
+            )
+        )
+        assert result.used_llm is True
+        assert result.model == "tight-model"
+        assert len(seen_prompts) == 2
+        big_sent = seen_prompts[0][1]
+        tight_sent = seen_prompts[1][1]
+        assert estimate_input_tokens(big_sent) > 4500
+        assert estimate_input_tokens(tight_sent) < 4500
+        assert len(tight_sent) < len(big_sent)
+    finally:
+        svc.soul.close()
+
+
+def test_evolution_engine_adaptive_prompt_fits_tight_tpm_fallback(tmp_path: Path) -> None:
+    from app.core.brain import BehaviorLogStore
+    from app.core.evolution import EvolutionEngine
+    from app.core.llm_router import estimate_input_tokens
+    from app.core.soul import SoulEngine
+
+    cfg = _make_mixed_tpm_config(tight_tpm=8000, tight_max_input=6000)
+    seen_prompts: list[tuple[str, str]] = []
+
+    class _FailBigAdapter:
+        async def generate(
+            self, prompt: str, system_prompt: str, model_config: ModelSpec, **kwargs: Any
+        ) -> str:
+            seen_prompts.append((model_config.model_name, prompt))
+            raise RateLimitError("simulated 429", kind="tpm", retry_after_sec=30.0)
+
+    class _TightEvoAdapter:
+        async def generate(
+            self, prompt: str, system_prompt: str, model_config: ModelSpec, **kwargs: Any
+        ) -> str:
+            seen_prompts.append((model_config.model_name, prompt))
+            return json.dumps({
+                "title": "Coffee Quip Variety",
+                "category": "new_behavior",
+                "tier": "micro",
+                "target_scope": "local",
+                "observations": [
+                    "Repeated coding captions across long desk blocks.",
+                    "High memory volume available for callbacks.",
+                ],
+                "expected_impact": "Higher caption variety.",
+                "agy_prompt": "No code changes required for this micro rule.",
+                "auto_patch": {
+                    "add_rules": [
+                        {
+                            "id": "fit_test_rule",
+                            "plugin_id": "core_hoodie",
+                            "time_block": "any",
+                            "directive": "Vary desk quips with dry Stockholm black coffee observations.",
+                        }
+                    ]
+                },
+            })
+
+    settings = Settings(
+        data_dir=str(tmp_path / "data"),
+        gemini_api_key="",
+        display_backend="mock",
+        llm_router_config=str(PROJECT_ROOT / "config" / "llm_router.yaml"),
+        llm_router_enabled=True,
+    )
+    pool_router = LLMRouter(
+        cfg,
+        state_path=tmp_path / "router_state.json",
+        adapters={"big_prov": _FailBigAdapter(), "tight_prov": _TightEvoAdapter()},
+        env={"BIG_KEY": "k1", "TIGHT_KEY": "k2"},
+    )
+    mr = ModelRouter(settings)
+    mr.pool_router = pool_router
+
+    soul = SoulEngine(tmp_path / "data" / "soul")
+    try:
+        for i in range(25):
+            soul.add_memory(
+                f"Evolution memory {i}: " + ("Detailed Stockholm desk coffee debugging story " * 4),
+                category="lore",
+                source="user",
+            )
+        from app.core.memory_timeline import TimelineNode, TimelineNodePayload, day_bounds, hour_bounds
+        from app.models import BehaviorSnapshot, BehaviorTransition, HistoryEntry
+
+        tz = soul.timeline._tz
+        for h_idx in range(4):
+            hk = f"2026-12-27T{10 + h_idx:02d}"
+            s, e, pk = hour_bounds(hk, tz)
+            soul.timeline.upsert_node(
+                TimelineNode(
+                    tier="hour",
+                    period_key=hk,
+                    parent_key=pk,
+                    started_at=s,
+                    ended_at=e,
+                    mood="coding",
+                    payload=TimelineNodePayload(
+                        facts=[f"Hour fact {h_idx} " + ("verbose detail " * 25)],
+                        reflection="Reflection " + ("notes " * 25),
+                    ),
+                )
+            )
+        for d_idx in range(3):
+            dk = f"2026-12-{23 + d_idx:02d}"
+            s, e, pk = day_bounds(dk, tz)
+            soul.timeline.upsert_node(
+                TimelineNode(
+                    tier="day",
+                    period_key=dk,
+                    parent_key=pk,
+                    started_at=s,
+                    ended_at=e,
+                    mood="idle",
+                    payload=TimelineNodePayload(
+                        facts=[f"Day fact {d_idx} " + ("verbose detail " * 25)],
+                        reflection="Day reflection " + ("notes " * 25),
+                    ),
+                )
+            )
+        blog = BehaviorLogStore(tmp_path / "data" / "behavior_log.jsonl")
+        for i in range(10):
+            ts = f"2026-12-27T14:{i:02d}:00+00:00"
+            blog.record(
+                HistoryEntry(
+                    timestamp=ts,
+                    created_at=ts,
+                    trigger="scheduled",
+                    source="scheduled",
+                    transition=BehaviorTransition(
+                        to=BehaviorSnapshot(
+                            plugin_id="core_hoodie",
+                            emotion="coding",
+                            caption=f"Desk log {i} " + ("c" * 40),
+                            badge="CODING",
+                        )
+                    ),
+                    plugin_id="core_hoodie",
+                    emotion="coding",
+                    caption=f"Desk log {i} " + ("c" * 40),
+                    reason="Verbose behavior reason " + ("r" * 90),
+                )
+            )
+        engine = EvolutionEngine(
+            settings,
+            blog,
+            model_router=mr,
+            soul=soul,
+            signal_provider=lambda lim, since=None: [
+                {
+                    "timestamp": "2026-12-27T14:30:00+00:00",
+                    "plugin": f"plugin_{i}",
+                    "summary": f"Signal {i}: " + ("user feedback detail " * 12),
+                }
+                for i in range(min(6, lim))
+            ],
+        )
+        installed_plugins = [
+            {
+                "id": f"plugin_{i}",
+                "enabled": True,
+                "priority": 50 + i,
+                "sprites": {f"mood_{j}": f"desc {j}" for j in range(18)},
+                "settings_schema": [{"key": "events", "type": "calendar_events"}],
+                "settings": {
+                    "events": [
+                        {
+                            "date": "12-28",
+                            "time": "10:00",
+                            "description": f"Scheduled event {i}-{k} " + ("notes " * 12),
+                            "emotion": "mood_0",
+                            "fit_quality": "partial",
+                        }
+                        for k in range(4)
+                    ]
+                },
+            }
+            for i in range(12)
+        ]
+        now_local = datetime(2026, 12, 27, 15, 0, tzinfo=timezone.utc)
+        proposal = asyncio.run(
+            engine.generate_proposal(installed_plugins=installed_plugins, now_local=now_local)
+        )
+        assert proposal.used_llm is True
+        assert "tight-model" in proposal.model
+        assert len(seen_prompts) == 2
+        big_tokens = estimate_input_tokens(seen_prompts[0][1])
+        tight_tokens = estimate_input_tokens(seen_prompts[1][1])
+        assert tight_tokens < big_tokens
+        assert tight_tokens < 4500
+    finally:
+        soul.close()
+
+

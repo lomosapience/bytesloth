@@ -9,6 +9,7 @@ import os
 import re
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1495,6 +1496,7 @@ class ModelRouter:
         timeout_override: float | None = None,
         image_bytes: bytes | None = None,
         image_mime: str = "image/png",
+        prompt_builder: Callable[[int], str] | None = None,
     ) -> str | None:
         """Plain-text generation routed through the config-driven pool router."""
         if self.pool_router is None or not self.pool_router.has_configured_credentials(pool):
@@ -1509,6 +1511,7 @@ class ModelRouter:
                 timeout_sec=timeout_override,
                 image_bytes=image_bytes,
                 image_mime=image_mime,
+                prompt_builder=prompt_builder,
             )
             self._active_provider_id = f"pool:{resp.provider_id}"
             self._active_provider_name = f"{resp.provider_id} ({resp.resolved_pool})"
@@ -1534,6 +1537,7 @@ class ModelRouter:
         timeout_override: float | None,
         image_bytes: bytes | None,
         image_mime: str,
+        prompt_builder: Callable[[int], str] | None = None,
     ) -> LLMCompletionResult | None:
         if self.pool_router is None:
             return None
@@ -1557,6 +1561,7 @@ class ModelRouter:
                 timeout_sec=timeout_override,
                 image_bytes=image_bytes,
                 image_mime=image_mime,
+                prompt_builder=prompt_builder,
             )
             self._last_pool_errors.pop(eff_pool, None)
             self._last_pool_errors.pop(pool, None)
@@ -1590,6 +1595,7 @@ class ModelRouter:
         image_bytes: bytes | None = None,
         image_mime: str = "image/png",
         pool: str | None = None,
+        prompt_builder: Callable[[int], str] | None = None,
     ) -> LLMCompletionResult | None:
         """Route across local/priority providers and the config-driven pool router with circuit-breaker failover."""
         target_pool = pool or "pulse"
@@ -1672,6 +1678,7 @@ class ModelRouter:
             timeout_override=timeout_override,
             image_bytes=image_bytes,
             image_mime=image_mime,
+            prompt_builder=prompt_builder,
         )
         if pool_result is not None:
             return pool_result
