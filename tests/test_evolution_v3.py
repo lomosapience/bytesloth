@@ -792,6 +792,9 @@ def test_evolved_rules_section_is_collapsible_ui_smoke() -> None:
     assert 'id="evolution-rules-count-tag"' in html
     assert "<details class=\"evolution-rules-details\"" in html
     assert "evolution-rules-count-tag" in js
+    assert "ACTIVE_TAB_STORAGE_KEY" in js
+    assert "readSavedTab" in js
+    assert "pendingRestoreTab" in js
     assert ".evolution-rules-summary" in css
 
 

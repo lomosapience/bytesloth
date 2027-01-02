@@ -462,9 +462,46 @@
     return out.join("\n");
   }
 
-  function switchTab(tabName) {
+  const ACTIVE_TAB_STORAGE_KEY = "bytesloth.activeTab";
+  let pendingRestoreTab = null;
+
+  function readSavedTab() {
+    try {
+      const hashTab = decodeURIComponent((window.location.hash || "").replace(/^#/, "")).trim();
+      if (hashTab) return hashTab;
+    } catch (_) {
+      // Ignore malformed hash
+    }
+    try {
+      const stored = (window.localStorage.getItem(ACTIVE_TAB_STORAGE_KEY) || "").trim();
+      if (stored) return stored;
+    } catch (_) {
+      // Ignore storage errors (private mode, etc.)
+    }
+    return "screen";
+  }
+
+  function persistActiveTab(tabName) {
+    try {
+      window.localStorage.setItem(ACTIVE_TAB_STORAGE_KEY, tabName);
+    } catch (_) {
+      // Ignore storage errors
+    }
+    try {
+      const targetHash = `#${encodeURIComponent(tabName)}`;
+      if (window.location.hash !== targetHash) {
+        window.history.replaceState(null, "", targetHash);
+      }
+    } catch (_) {
+      // Ignore history errors
+    }
+  }
+
+  function switchTab(tabName, { persist = true } = {}) {
+    if (!tabName || !document.getElementById(`tab-${tabName}`)) return;
     const prevTab = activeTabName;
     activeTabName = tabName;
+    if (persist) persistActiveTab(tabName);
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       const active = btn.dataset.tab === tabName;
       btn.classList.toggle("active", active);
@@ -491,6 +528,25 @@
 
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+  });
+
+  const initialTab = readSavedTab();
+  if (initialTab && initialTab !== "screen") {
+    if (document.getElementById(`tab-${initialTab}`)) {
+      switchTab(initialTab, { persist: false });
+    } else if (initialTab.startsWith("plugin-")) {
+      pendingRestoreTab = initialTab;
+    }
+  }
+  window.addEventListener("hashchange", () => {
+    try {
+      const hashTab = decodeURIComponent((window.location.hash || "").replace(/^#/, "")).trim();
+      if (hashTab && document.getElementById(`tab-${hashTab}`)) {
+        switchTab(hashTab, { persist: false });
+      }
+    } catch (_) {
+      // Ignore malformed hash
+    }
   });
 
   async function drawPngBlob(blob) {
@@ -5022,6 +5078,13 @@
       }
       sec.classList.toggle("active", activeTabName === tabKey);
     });
+
+    if (pendingRestoreTab) {
+      if (document.getElementById(`tab-${pendingRestoreTab}`)) {
+        switchTab(pendingRestoreTab, { persist: false });
+      }
+      pendingRestoreTab = null;
+    }
 
     if (!panelPlugins.length) return;
     const views = await Promise.all(
