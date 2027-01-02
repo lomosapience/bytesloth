@@ -379,7 +379,7 @@ class SlothBrain:
         }
         target_pool = (
             "smart"
-            if trigger in {"RECONNECTED_AFTER_ISOLATION", "manual_refresh"}
+            if trigger in {"RECONNECTED_AFTER_ISOLATION", "manual_refresh", "scheduled_smart"}
             else "pulse"
         )
         budget = self.router.get_pool_budget(target_pool)
@@ -460,9 +460,9 @@ class SlothBrain:
 
         return (
             f"Persona Hint: {active_lp.manifest.persona_hint.strip() or 'Cozy cyber-sloth hacker.'}\n"
-            f"Living Soul & Core Memories:\n{json.dumps(soul_obj, ensure_ascii=True, indent=2)}\n"
+            f"Living Soul & Core Memories:\n{json.dumps(soul_obj, ensure_ascii=True, separators=(',', ':'))}\n"
             f"Previous Sloth State: {prev_json}\n"
-            f"Current Live Context:\n{json.dumps(context_obj, ensure_ascii=True, indent=2)}\n"
+            f"Current Live Context:\n{json.dumps(context_obj, ensure_ascii=True, separators=(',', ':'))}\n"
             f"{directive_block}\n"
             f"Recent Behavior Log (chronological, DO NOT repeat captions):\n{recent_log_json}\n\n"
             f"Valid `emotion` keys for `{active_lp.manifest.id}`:\n{sprites_block}\n"
@@ -758,7 +758,7 @@ class SlothBrain:
 
         target_pool = (
             "smart"
-            if trigger in {"RECONNECTED_AFTER_ISOLATION", "manual_refresh"}
+            if trigger in {"RECONNECTED_AFTER_ISOLATION", "manual_refresh", "scheduled_smart"}
             else "pulse"
         )
         budget = self.router.get_pool_budget(target_pool)

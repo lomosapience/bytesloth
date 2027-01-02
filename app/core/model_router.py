@@ -851,6 +851,15 @@ class ModelRouter:
             return None
         return self.pool_router.suggested_pulse_interval_minutes("pulse")
 
+    def get_pool_smart_interval_minutes(self) -> int | None:
+        if not self.pool_cadence_active() or self.pool_router is None:
+            return None
+        if "smart" not in self.pool_router.config.pools:
+            return None
+        if not self.pool_router.has_configured_credentials("smart"):
+            return None
+        return max(1, int(self.pool_router.config.scheduler.smart_interval_minutes))
+
     def get_pool_reflection_cycles(self, refresh_minutes: int, default_cycles: int) -> int:
         """Keep reflection time-based (~`reflection_target_minutes`) so fast cadences don't drain `smart` quota."""
         if not self.pool_cadence_active() or self.pool_router is None:

@@ -155,6 +155,7 @@ class ByteSlothService:
         self._last_provider_name: str = ""
         self._last_used_llm: bool = False
         self._next_refresh_at: datetime | None = None
+        self._last_smart_refresh_mono: float = 0.0
         self._last_apply_skipped_tweaks: list[str] = []
 
         # Animation Ticker state (restored from ./data/runtime_state.json if previously saved)
@@ -506,13 +507,28 @@ class ByteSlothService:
             return max(1, int(pool_minutes))
         return max(1, int(self.settings.refresh_interval_minutes))
 
+    def _should_promote_scheduled_to_smart(self, *, now_mono: float | None = None) -> bool:
+        smart_min = self.model_router.get_pool_smart_interval_minutes()
+        if smart_min is None:
+            return False
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        return (
+            self._last_smart_refresh_mono <= 0.0
+            or (now - self._last_smart_refresh_mono) >= float(smart_min) * 60.0
+        )
+
     async def _brain_loop(self) -> None:
         while True:
             interval = timedelta(minutes=self._effective_refresh_minutes())
             self._next_refresh_at = datetime.now(timezone.utc) + interval
             try:
                 await asyncio.sleep(interval.total_seconds())
-                await self.refresh(source="scheduled")
+                sched_source = (
+                    "scheduled_smart"
+                    if self._should_promote_scheduled_to_smart()
+                    else "scheduled"
+                )
+                await self.refresh(source=sched_source)
                 await self._maybe_run_daily_evolution()
             except asyncio.CancelledError:
                 break
@@ -1376,7 +1392,7 @@ class ByteSlothService:
             active_lp = self.plugin_manager.get_plugin(resolved.active_plugin_id)
             target_pool = (
                 "smart"
-                if source in {"RECONNECTED_AFTER_ISOLATION", "manual_refresh"}
+                if source in {"RECONNECTED_AFTER_ISOLATION", "manual_refresh", "scheduled_smart"}
                 else "pulse"
             )
             target_budget = self.model_router.get_pool_budget(target_pool)
@@ -1396,11 +1412,16 @@ class ByteSlothService:
             )
 
             async with self._lock:
-                if source == "scheduled" and self._interactive_push_seq != start_push_seq:
+                if (
+                    source in {"scheduled", "scheduled_smart"}
+                    and self._interactive_push_seq != start_push_seq
+                ):
                     logger.debug("Skipping scheduled refresh frame apply: superseded by interactive push")
                     return self.get_state_payload()
 
                 if result.used_llm:
+                    if target_pool == "smart":
+                        self._last_smart_refresh_mono = time.monotonic()
                     if self.soul.identity.offline_minutes > 0 or self.soul.identity.cabin_fever > 0:
                         self.soul.clear_short_offline_streak()
                 elif not result.frame_state.is_sleep:
@@ -1410,7 +1431,7 @@ class ByteSlothService:
                     if self.model_router.has_enabled_providers() or not network_online:
                         self.soul.record_offline_cycle(
                             step_minutes=self._effective_refresh_minutes(),
-                            force_step=(source == "scheduled"),
+                            force_step=(source in {"scheduled", "scheduled_smart"}),
                             network_online=network_online,
                         )
                         resolved.ambient_data["cabin_fever"] = self.soul.identity.cabin_fever
